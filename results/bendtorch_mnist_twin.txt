@@ -1,0 +1,2 @@
+mnist twin: blood loss 0.51486576 hits 9108/10000 | torch loss 0.51486576 hits 9108/10000
+mnist twin: loss error 0.001 of tolerance; hits match; PASS

@@ -1,0 +1,4 @@
+tiny grads: 22753 numbers, 4171 bit-identical, worst 0.016 of tolerance
+tiny train 20: 22772 numbers, 1130 bit-identical, worst 0.809 of tolerance
+tiny train 20 vs float64: worst element 0.747 of tolerance
+tiny twin: PASS

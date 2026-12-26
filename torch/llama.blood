@@ -1,0 +1,610 @@
+/// Two-layer character-level Llama matching BendTorch's demo/tiny_llama.bend and
+/// reference/tiny_ref.py: vocab 65, width 32, 4 query / 2 kv heads of 8, FF 64,
+/// sequence 16, batch 2, RoPE base 10000, RMSNorm eps 1e-5, SwiGLU, untied
+/// embedding/head, mean cross-entropy, AdamW(lr 3e-3, wd 0.01).
+namespace torch
+
+pub const LLAMA_V: u64 = 65u64
+pub const LLAMA_D: u64 = 32u64
+pub const LLAMA_H: u64 = 4u64
+pub const LLAMA_KV: u64 = 2u64
+pub const LLAMA_HD: u64 = 8u64
+pub const LLAMA_KVD: u64 = 16u64
+pub const LLAMA_FF: u64 = 64u64
+pub const LLAMA_T: u64 = 16u64
+pub const LLAMA_B: u64 = 2u64
+pub const LLAMA_R: u64 = 32u64
+pub const LLAMA_EPS: f32 = 1e-5f32
+pub const LLAMA_SCALE: f32 = 0.35355339059327373f32
+pub const LLAMA_PARAMS: u64 = 21u64
+pub const LLAMA_FLOATS: u64 = 22_752u64
+
+// Parameter indices: 0 emb, 1 + l*9 + field for layers 0/1, 19 lnf, 20 head.
+pub const LLAMA_EMB: u64 = 0u64
+pub const LLAMA_LNF: u64 = 19u64
+pub const LLAMA_HEAD: u64 = 20u64
+
+pub fn llama_layer_index(layer: u64, field: u64) -> u64 {
+    1u64 + layer * 9u64 + field
+}
+
+pub fn llama_param_size(idx: u64) -> u64 {
+    if idx == LLAMA_EMB || idx == LLAMA_HEAD {
+        return LLAMA_V * LLAMA_D
+    }
+    if idx == LLAMA_LNF {
+        return LLAMA_D
+    }
+    let field = (idx - 1u64) % 9u64
+    if field == 0u64 || field == 5u64 {
+        return LLAMA_D
+    }
+    if field == 1u64 || field == 4u64 {
+        return LLAMA_D * LLAMA_D
+    }
+    if field == 2u64 || field == 3u64 {
+        return LLAMA_KVD * LLAMA_D
+    }
+    if field == 6u64 || field == 7u64 {
+        return LLAMA_FF * LLAMA_D
+    }
+    LLAMA_D * LLAMA_FF
+}
+
+pub fn llama_param_name(idx: u64) -> str {
+    if idx == 0u64 { return "emb" }
+    if idx == 19u64 { return "lnf" }
+    if idx == 20u64 { return "head" }
+    let layer = (idx - 1u64) / 9u64
+    let field = (idx - 1u64) % 9u64
+    if layer == 0u64 { return if field == 0u64 { "b0.ln1" } else if field == 1u64 { "b0.wq" } else if field == 2u64 { "b0.wk" } else if field == 3u64 { "b0.wv" } else if field == 4u64 { "b0.wo" } else if field == 5u64 { "b0.ln2" } else if field == 6u64 { "b0.wg" } else if field == 7u64 { "b0.wu" } else { "b0.wd" } }
+    if field == 0u64 { "b1.ln1" } else if field == 1u64 { "b1.wq" } else if field == 2u64 { "b1.wk" } else if field == 3u64 { "b1.wv" } else if field == 4u64 { "b1.wo" } else if field == 5u64 { "b1.ln2" } else if field == 6u64 { "b1.wg" } else if field == 7u64 { "b1.wu" } else { "b1.wd" }
+}
+
+pub struct Param {
+    pub data: Vec<f32>
+    pub grad: Vec<f32>
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+}
+
+pub struct Llama {
+    pub p: Vec<Param>
+}
+
+pub struct LayerCache {
+    pub h_in: Vec<f32>
+    pub n1: Vec<f32>
+    pub n1z: Vec<f32>
+    pub rstd1: Vec<f32>
+    pub q: Vec<f32>
+    pub k: Vec<f32>
+    pub v: Vec<f32>
+    pub probs: Vec<f32>
+    pub attn_core: Vec<f32>
+    pub h1: Vec<f32>
+    pub n2: Vec<f32>
+    pub n2z: Vec<f32>
+    pub rstd2: Vec<f32>
+    pub g: Vec<f32>
+    pub u: Vec<f32>
+    pub sig: Vec<f32>
+    pub m: Vec<f32>
+}
+
+pub struct Cache {
+    pub x: Vec<u64>
+    pub y: Vec<u64>
+    pub emb_out: Vec<f32>
+    pub layers: Vec<LayerCache>
+    pub h_final: Vec<f32>
+    pub nf: Vec<f32>
+    pub nfz: Vec<f32>
+    pub rstdf: Vec<f32>
+    pub probs: Vec<f32>
+    pub loss: f32
+}
+
+pub fn Llama.from_init_bytes(bytes: [u8]) -> Llama requires bytes.len() == LLAMA_FLOATS * 4u64 {
+    let params: Vec<Param> = []
+    let off: u64 = 0
+    for idx in 0..LLAMA_PARAMS {
+        let n = llama_param_size(idx)
+        let data = Vec.with_capacity(n)
+        for i in 0..n {
+            let at = off + i * 4u64
+            let w = bytes[at].to_u32()
+                | (bytes[at + 1u64].to_u32() << 8u32)
+                | (bytes[at + 2u64].to_u32() << 16u32)
+                | (bytes[at + 3u64].to_u32() << 24u32)
+            data.push(std.f32.from_bits(w))
+        }
+        off += n * 4u64
+        params.push(Param {
+            data,
+            grad: Vec.filled(n, 0.0f32),
+            m: Vec.filled(n, 0.0f32),
+            v: Vec.filled(n, 0.0f32),
+        })
+    }
+    Llama { p: params }
+}
+
+pub fn Llama.zero_grad(mut model: Llama) {
+    for pi in 0..LLAMA_PARAMS {
+        let n = model.p[pi].grad.len()
+        let i: u64 = 0
+        while i < n {
+            model.p[pi].grad[i] = 0.0f32
+            i += 1
+        }
+    }
+}
+
+priv fn add_param_grad(mut model: Llama, idx: u64, contrib: [f32]) {
+    let n = contrib.len()
+    let i: u64 = 0
+    while i < n {
+        let c = contrib[i]
+        model.p[idx].grad[i] += c
+        i += 1
+    }
+}
+
+pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
+    let sf = step.to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(beta1, sf)
+    let bc2 = 1.0f32 - std.f32.pow(beta2, sf)
+    for pi in 0..LLAMA_PARAMS {
+        let n = model.p[pi].data.len()
+        let i: u64 = 0
+        while i < n {
+            let g = model.p[pi].grad[i]
+            let mprev = model.p[pi].m[i]
+            let vprev = model.p[pi].v[i]
+            let mi = beta1 * mprev + (1.0f32 - beta1) * g
+            let vi = beta2 * vprev + (1.0f32 - beta2) * g * g
+            model.p[pi].m[i] = mi
+            model.p[pi].v[i] = vi
+            let mhat = mi / bc1
+            let vhat = vi / bc2
+            let cur = model.p[pi].data[i]
+            let update = lr * (mhat / (std.f32.sqrt(vhat) + eps) + wd * cur)
+            model.p[pi].data[i] = cur - update
+            i += 1
+        }
+    }
+}
+
+// --- primitives -----------------------------------------------------------------
+
+priv fn linear_fwd(x: [f32], w: [f32], rows: u64, in_dim: u64, out_dim: u64) -> Vec<f32> {
+    let out = Vec.filled(rows * out_dim, 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        let xr = x[r * in_dim .. (r + 1u64) * in_dim]
+        for o in 0..out_dim {
+            let wr = w[o * in_dim .. (o + 1u64) * in_dim]
+            ov[r * out_dim + o] = dot_f32(xr, wr)
+        }
+    }
+    out
+}
+
+/// Returns `(dx, dw)`.
+priv fn linear_bwd(dy: [f32], x: [f32], w: [f32], rows: u64, in_dim: u64, out_dim: u64) -> (Vec<f32>, Vec<f32>) {
+    let dx = Vec.filled(rows * in_dim, 0.0f32)
+    let dw = Vec.filled(out_dim * in_dim, 0.0f32)
+    let dxv = dx.view_of_mut()
+    let dwv = dw.view_of_mut()
+    for r in 0..rows {
+        for o in 0..out_dim {
+            let g = dy[r * out_dim + o]
+            let xbase = r * in_dim
+            let wbase = o * in_dim
+            for i in 0..in_dim {
+                dxv[xbase + i] += g * w[wbase + i]
+            }
+        }
+    }
+    for r in 0..rows {
+        for o in 0..out_dim {
+            let g = dy[r * out_dim + o]
+            let xbase = r * in_dim
+            let wbase = o * in_dim
+            for i in 0..in_dim {
+                dwv[wbase + i] += g * x[xbase + i]
+            }
+        }
+    }
+    (dx, dw)
+}
+
+/// RMSNorm forward: returns `(y = z * g, z, rstd)`. `z` is the normalized input before gamma.
+priv fn rmsnorm_fwd(x: [f32], g: [f32], rows: u64, d: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let y = Vec.filled(rows * d, 0.0f32)
+    let z = Vec.filled(rows * d, 0.0f32)
+    let rstd = Vec.filled(rows, 0.0f32)
+    let yv = y.view_of_mut()
+    let zv = z.view_of_mut()
+    let rv = rstd.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let ss: f32 = 0.0f32
+        for i in 0..d {
+            let v = x[base + i]
+            ss += v * v
+        }
+        let rs = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + LLAMA_EPS)
+        rv[r] = rs
+        for i in 0..d {
+            let zi = x[base + i] * rs
+            zv[base + i] = zi
+            yv[base + i] = zi * g[i]
+        }
+    }
+    (y, z, rstd)
+}
+
+/// RMSNorm backward: returns `(dx, dgamma)`.
+priv fn rmsnorm_bwd(dy: [f32], z: [f32], rstd: [f32], g: [f32], rows: u64, d: u64) -> (Vec<f32>, Vec<f32>) {
+    let dx = Vec.filled(rows * d, 0.0f32)
+    let dg = Vec.filled(d, 0.0f32)
+    let dxv = dx.view_of_mut()
+    let dgv = dg.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let rs = rstd[r]
+        let mean: f32 = 0.0f32
+        for i in 0..d {
+            let dzi = dy[base + i] * g[i]
+            mean += dzi * z[base + i]
+        }
+        mean = mean / d.to_f32()
+        for i in 0..d {
+            let dzi = dy[base + i] * g[i]
+            dxv[base + i] = rs * (dzi - z[base + i] * mean)
+            dgv[i] += dy[base + i] * z[base + i]
+        }
+    }
+    (dx, dg)
+}
+
+priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
+    let out = Vec.filled(LLAMA_R * heads * LLAMA_HD, 0.0f32)
+    let ov = out.view_of_mut()
+    let inv: [f32; 4] = [0.0f32; 4]
+    let base: f32 = 10000.0f32
+    for j in 0..4u64 {
+        let exp = (2.0f32 * j.to_f32()) / LLAMA_HD.to_f32()
+        inv[j] = 1.0f32 / std.f32.pow(base, exp)
+    }
+    for r in 0..LLAMA_R {
+        let pos = (r % LLAMA_T).to_f32()
+        for j in 0..4u64 {
+            let ang = inv[j] * pos
+            let c = std.f32.cos(ang)
+            let s = std.f32.sin(ang)
+            for h in 0..heads {
+                let off = (r * heads + h) * LLAMA_HD + j
+                let a = x[off]
+                let b = x[off + 4u64]
+                if invert {
+                    ov[off] = a * c + b * s
+                    ov[off + 4u64] = -a * s + b * c
+                } else {
+                    ov[off] = a * c - b * s
+                    ov[off + 4u64] = a * s + b * c
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Causal grouped-query attention forward: returns `(core [R, D], probs [B*H*T*T])`.
+priv fn attention_fwd(q: [f32], k: [f32], v: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let core = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+    let probs = Vec.filled(LLAMA_B * LLAMA_H * LLAMA_T * LLAMA_T, 0.0f32)
+    let cv = core.view_of_mut()
+    let pv = probs.view_of_mut()
+    for b in 0..LLAMA_B {
+        for h in 0..LLAMA_H {
+            let kvh = h / 2u64
+            for i in 0..LLAMA_T {
+                let qrow = b * LLAMA_T + i
+                let scores: [f32; 16] = [0.0f32; 16]
+                let mx: f32 = -1.0e30f32
+                let j: u64 = 0
+                while j <= i {
+                    let krow = b * LLAMA_T + j
+                    let qbase = qrow * LLAMA_D + h * LLAMA_HD
+                    let kbase = krow * LLAMA_KVD + kvh * LLAMA_HD
+                    let dot: f32 = 0.0f32
+                    for d in 0..LLAMA_HD {
+                        dot += q[qbase + d] * k[kbase + d]
+                    }
+                    let sc = dot * LLAMA_SCALE
+                    scores[j] = sc
+                    if sc > mx { mx = sc }
+                    j += 1
+                }
+                let sum: f32 = 0.0f32
+                j = 0
+                while j <= i {
+                    let e = std.f32.exp(scores[j] - mx)
+                    scores[j] = e
+                    sum += e
+                    j += 1
+                }
+                let inv = 1.0f32 / sum
+                let pbase = ((b * LLAMA_H + h) * LLAMA_T + i) * LLAMA_T
+                j = 0
+                while j <= i {
+                    let p = scores[j] * inv
+                    pv[pbase + j] = p
+                    let krow = b * LLAMA_T + j
+                    let vbase = krow * LLAMA_KVD + kvh * LLAMA_HD
+                    let obase = qrow * LLAMA_D + h * LLAMA_HD
+                    for d in 0..LLAMA_HD {
+                        cv[obase + d] += p * v[vbase + d]
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    (core, probs)
+}
+
+/// Attention forward+backward helpers; returns `(dq_rope, dk_rope, dv)`.
+priv fn attention_bwd(da: [f32], q: [f32], k: [f32], v: [f32], probs: [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let dq = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+    let dk = Vec.filled(LLAMA_R * LLAMA_KVD, 0.0f32)
+    let dv = Vec.filled(LLAMA_R * LLAMA_KVD, 0.0f32)
+    let dqv = dq.view_of_mut()
+    let dkv = dk.view_of_mut()
+    let dvv = dv.view_of_mut()
+    for b in 0..LLAMA_B {
+        for h in 0..LLAMA_H {
+            let kvh = h / 2u64
+            for i in 0..LLAMA_T {
+                let qrow = b * LLAMA_T + i
+                let qbase = qrow * LLAMA_D + h * LLAMA_HD
+                let pbase = ((b * LLAMA_H + h) * LLAMA_T + i) * LLAMA_T
+                let dp: [f32; 16] = [0.0f32; 16]
+                let dotp: f32 = 0.0f32
+                let j: u64 = 0
+                while j <= i {
+                    let krow = b * LLAMA_T + j
+                    let vbase = krow * LLAMA_KVD + kvh * LLAMA_HD
+                    let s: f32 = 0.0f32
+                    for d in 0..LLAMA_HD {
+                        s += da[qbase + d] * v[vbase + d]
+                    }
+                    dp[j] = s
+                    dotp += probs[pbase + j] * s
+                    j += 1
+                }
+                j = 0
+                while j <= i {
+                    let p = probs[pbase + j]
+                    let ds = p * (dp[j] - dotp) * LLAMA_SCALE
+                    let krow = b * LLAMA_T + j
+                    let kbase = krow * LLAMA_KVD + kvh * LLAMA_HD
+                    for d in 0..LLAMA_HD {
+                        dqv[qbase + d] += ds * k[kbase + d]
+                        dkv[kbase + d] += ds * q[qbase + d]
+                        dvv[kbase + d] += p * da[qbase + d]
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    (dq, dk, dv)
+}
+
+// --- forward / backward -----------------------------------------------------------
+
+pub fn Llama.forward(model: Llama, x: [u64], y: [u64]) -> Cache fails { Error }
+    requires x.len() == LLAMA_R && y.len() == LLAMA_R {
+    let h = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+    let hv = h.view_of_mut()
+    let emb = model.p[LLAMA_EMB].data.view_of()
+    for r in 0..LLAMA_R {
+        let tok = x[r]
+        for i in 0..LLAMA_D {
+            hv[r * LLAMA_D + i] = emb[tok * LLAMA_D + i]
+        }
+    }
+    let emb_out = h.clone()
+    let layers: Vec<LayerCache> = []
+    for l in 0..2u64 {
+        let h_in = h.clone()
+        let ln1_idx = llama_layer_index(l, 0u64)
+        let wq_idx = llama_layer_index(l, 1u64)
+        let wk_idx = llama_layer_index(l, 2u64)
+        let wv_idx = llama_layer_index(l, 3u64)
+        let wo_idx = llama_layer_index(l, 4u64)
+        let ln2_idx = llama_layer_index(l, 5u64)
+        let wg_idx = llama_layer_index(l, 6u64)
+        let wu_idx = llama_layer_index(l, 7u64)
+        let wd_idx = llama_layer_index(l, 8u64)
+
+        let (n1, n1z, rstd1) = rmsnorm_fwd(h.view_of(), model.p[ln1_idx].data.view_of(), LLAMA_R, LLAMA_D)
+        let q_lin = linear_fwd(n1.view_of(), model.p[wq_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
+        let k_lin = linear_fwd(n1.view_of(), model.p[wk_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
+        let v_lin = linear_fwd(n1.view_of(), model.p[wv_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
+        let q = rope_apply(q_lin.view_of(), LLAMA_H, false)
+        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false)
+        let (attn_core, probs) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of())
+        let attn_proj = linear_fwd(attn_core.view_of(), model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
+        let h1 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let h1v = h1.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { h1v[i] = h[i] + attn_proj[i] }
+
+        let (n2, n2z, rstd2) = rmsnorm_fwd(h1.view_of(), model.p[ln2_idx].data.view_of(), LLAMA_R, LLAMA_D)
+        let g = linear_fwd(n2.view_of(), model.p[wg_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_FF)
+        let u = linear_fwd(n2.view_of(), model.p[wu_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_FF)
+        let sig = Vec.filled(LLAMA_R * LLAMA_FF, 0.0f32)
+        let s = Vec.filled(LLAMA_R * LLAMA_FF, 0.0f32)
+        let m = Vec.filled(LLAMA_R * LLAMA_FF, 0.0f32)
+        let sgv = sig.view_of_mut()
+        let sv = s.view_of_mut()
+        let mv = m.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_FF {
+            let sigv = 1.0f32 / (1.0f32 + std.f32.exp(-g[i]))
+            sgv[i] = sigv
+            let si = g[i] * sigv
+            sv[i] = si
+            mv[i] = si * u[i]
+        }
+        let dproj = linear_fwd(m.view_of(), model.p[wd_idx].data.view_of(), LLAMA_R, LLAMA_FF, LLAMA_D)
+        let h2 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let h2v = h2.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { h2v[i] = h1[i] + dproj[i] }
+        layers.push(LayerCache {
+            h_in, n1, n1z, rstd1,
+            q, k, v: v_lin, probs, attn_core, h1,
+            n2, n2z, rstd2, g, u, sig, m,
+        })
+        h = h2
+    }
+    let h_final = h.clone()
+    let (nf, nfz, rstdf) = rmsnorm_fwd(h.view_of(), model.p[LLAMA_LNF].data.view_of(), LLAMA_R, LLAMA_D)
+    let logits = linear_fwd(nf.view_of(), model.p[LLAMA_HEAD].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_V)
+    let probs = Vec.filled(LLAMA_R * LLAMA_V, 0.0f32)
+    let tgt: Vec<u64> = y.to_vec()
+    let loss = cross_entropy_f32(logits.view_of(), tgt.view_of(), mut probs.view_of_mut(), LLAMA_R, LLAMA_V)?
+    Cache {
+        x: x.to_vec(),
+        y: y.to_vec(),
+        emb_out,
+        layers,
+        h_final,
+        nf,
+        nfz,
+        rstdf,
+        probs,
+        loss,
+    }
+}
+
+pub fn Llama.backward(mut model: Llama, cache: Cache) {
+    // dlogits = (probs - onehot) / R
+    let dlogits = Vec.filled(LLAMA_R * LLAMA_V, 0.0f32)
+    let dlv = dlogits.view_of_mut()
+    let inv_r = 1.0f32 / LLAMA_R.to_f32()
+    for r in 0..LLAMA_R {
+        let tgt = cache.y[r]
+        for c in 0..LLAMA_V {
+            let p = cache.probs[r * LLAMA_V + c]
+            let one: f32 = if c == tgt { 1.0f32 } else { 0.0f32 }
+            dlv[r * LLAMA_V + c] = (p - one) * inv_r
+        }
+    }
+    let head_w = model.p[LLAMA_HEAD].data.view_of()
+    let (dnf, dhead) = linear_bwd(dlogits.view_of(), cache.nf.view_of(), head_w, LLAMA_R, LLAMA_D, LLAMA_V)
+    add_param_grad(mut model, LLAMA_HEAD, dhead.view_of())
+    let lnf_w = model.p[LLAMA_LNF].data.view_of()
+    let (dh_final, dlnf) = rmsnorm_bwd(dnf.view_of(), cache.nfz.view_of(), cache.rstdf.view_of(), lnf_w, LLAMA_R, LLAMA_D)
+    add_param_grad(mut model, LLAMA_LNF, dlnf.view_of())
+    let dh = dh_final
+
+    let li = 2u64
+    while li > 0u64 {
+        li -= 1u64
+        let n1_v = cache.layers[li].n1.view_of()
+        let n1z_v = cache.layers[li].n1z.view_of()
+        let rstd1_v = cache.layers[li].rstd1.view_of()
+        let q_v = cache.layers[li].q.view_of()
+        let k_v = cache.layers[li].k.view_of()
+        let v_v = cache.layers[li].v.view_of()
+        let probs_v = cache.layers[li].probs.view_of()
+        let core_v = cache.layers[li].attn_core.view_of()
+        let n2_v = cache.layers[li].n2.view_of()
+        let n2z_v = cache.layers[li].n2z.view_of()
+        let rstd2_v = cache.layers[li].rstd2.view_of()
+        let g_v = cache.layers[li].g.view_of()
+        let u_v = cache.layers[li].u.view_of()
+        let sig_v = cache.layers[li].sig.view_of()
+        let m_v = cache.layers[li].m.view_of()
+
+        // MLP residual: h2 = h1 + dproj; dh is gradient w.r.t. h2.
+        let wd_idx = llama_layer_index(li, 8u64)
+        let (dm, dwd) = linear_bwd(dh.view_of(), m_v, model.p[wd_idx].data.view_of(), LLAMA_R, LLAMA_FF, LLAMA_D)
+        add_param_grad(mut model, wd_idx, dwd.view_of())
+
+        // SwiGLU: s = silu(g), m = s * u.
+        let du = Vec.filled(LLAMA_R * LLAMA_FF, 0.0f32)
+        let dg = Vec.filled(LLAMA_R * LLAMA_FF, 0.0f32)
+        let duv = du.view_of_mut()
+        let dgv = dg.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_FF {
+            let dmi = dm[i]
+            let gv = g_v[i]
+            let sigv = sig_v[i]
+            let sval = gv * sigv
+            duv[i] = dmi * sval
+            let dsilu = sigv * (1.0f32 + gv * (1.0f32 - sigv))
+            dgv[i] = dmi * u_v[i] * dsilu
+        }
+        let wg_idx = llama_layer_index(li, 6u64)
+        let wu_idx = llama_layer_index(li, 7u64)
+        let (dn2g, dwg) = linear_bwd(dg.view_of(), n2_v, model.p[wg_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_FF)
+        let (dn2u, dwu) = linear_bwd(du.view_of(), n2_v, model.p[wu_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_FF)
+        add_param_grad(mut model, wg_idx, dwg.view_of())
+        add_param_grad(mut model, wu_idx, dwu.view_of())
+        let dn2 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let dn2v = dn2.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { dn2v[i] = dn2g[i] + dn2u[i] }
+        let ln2_idx = llama_layer_index(li, 5u64)
+        let (dh1_ln2, dln2) = rmsnorm_bwd(dn2.view_of(), n2z_v, rstd2_v, model.p[ln2_idx].data.view_of(), LLAMA_R, LLAMA_D)
+        add_param_grad(mut model, ln2_idx, dln2.view_of())
+
+        // h1 = h_in + attn_proj: dh1 combines the residual and ln2 branches.
+        let dh1 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let dh1v = dh1.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { dh1v[i] = dh[i] + dh1_ln2[i] }
+
+        let wo_idx = llama_layer_index(li, 4u64)
+        let (da_core, dwo) = linear_bwd(dh1.view_of(), core_v, model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
+        add_param_grad(mut model, wo_idx, dwo.view_of())
+
+        let (dq_rope, dk_rope, dv) = attention_bwd(da_core.view_of(), q_v, k_v, v_v, probs_v)
+        let dq = rope_apply(dq_rope.view_of(), LLAMA_H, true)
+        let dk = rope_apply(dk_rope.view_of(), LLAMA_KV, true)
+        let wq_idx = llama_layer_index(li, 1u64)
+        let wk_idx = llama_layer_index(li, 2u64)
+        let wv_idx = llama_layer_index(li, 3u64)
+        let (dn1q, dwq) = linear_bwd(dq.view_of(), n1_v, model.p[wq_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
+        let (dn1k, dwk) = linear_bwd(dk.view_of(), n1_v, model.p[wk_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
+        let (dn1w, dwv) = linear_bwd(dv.view_of(), n1_v, model.p[wv_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
+        add_param_grad(mut model, wq_idx, dwq.view_of())
+        add_param_grad(mut model, wk_idx, dwk.view_of())
+        add_param_grad(mut model, wv_idx, dwv.view_of())
+        let dn1 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let dn1v = dn1.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { dn1v[i] = dn1q[i] + dn1k[i] + dn1w[i] }
+        let ln1_idx = llama_layer_index(li, 0u64)
+        let (dx_ln1, dln1) = rmsnorm_bwd(dn1.view_of(), n1z_v, rstd1_v, model.p[ln1_idx].data.view_of(), LLAMA_R, LLAMA_D)
+        add_param_grad(mut model, ln1_idx, dln1.view_of())
+
+        let dh_prev = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
+        let dhpv = dh_prev.view_of_mut()
+        for i in 0..LLAMA_R * LLAMA_D { dhpv[i] = dh1[i] + dx_ln1[i] }
+        dh = dh_prev
+    }
+
+    // Embedding: scatter-add row gradients into the embedding table.
+    let demb = Vec.filled(LLAMA_V * LLAMA_D, 0.0f32)
+    let dembv = demb.view_of_mut()
+    for r in 0..LLAMA_R {
+        let tok = cache.x[r]
+        for i in 0..LLAMA_D {
+            dembv[tok * LLAMA_D + i] += dh[r * LLAMA_D + i]
+        }
+    }
+    add_param_grad(mut model, LLAMA_EMB, demb.view_of())
+}

@@ -95,3 +95,27 @@ pub fn init_normal_vec(mut rng: std.rand.Rng, n: u64, scale: f32) -> Vec<f32> {
     for _ in 0..n { out.push(rng.normal_f32() * scale) }
     out
 }
+
+/// Plain SGD: `param -= lr * grad`.
+@derive(Copy)
+pub struct SGD {
+    pub lr: f32 = 0.1f32
+}
+
+pub fn SGD.new(lr: f32) -> SGD {
+    SGD { lr }
+}
+
+pub fn SGD.step(opt: SGD, mut t: Tape, params: [u64]) {
+    for k in 0..params.len() {
+        let pid = params[k]
+        let n = t.nodes[pid].value.len()
+        let j: u64 = 0
+        while j < n {
+            let g = t.nodes[pid].grad[j]
+            let cur = t.nodes[pid].value[j]
+            t.nodes[pid].value[j] = cur - opt.lr * g
+            j += 1
+        }
+    }
+}

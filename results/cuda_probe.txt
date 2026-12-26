@@ -1,0 +1,6 @@
+NVRTC 12.9, cubin 9800 bytes
+device: NVIDIA GeForce RTX 5060 Laptop GPU
+64x784x128: 476.9 GFLOP/s (naive shared-memory tile, includes copy+sync)
+784x64x128: 655.4 GFLOP/s (naive shared-memory tile, includes copy+sync)
+512x512x512: 1287.3 GFLOP/s (naive shared-memory tile, includes copy+sync)
+1024x1024x1024: 1430.3 GFLOP/s (naive shared-memory tile, includes copy+sync)

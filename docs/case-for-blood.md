@@ -167,6 +167,49 @@ Reading:
   frequency/load), but the relative ratios were stable. Always compare within
   one paired run.
 
+### 5.3 BendTorch twins (same weights, same batches)
+
+BendTorch's data (`data/mnist/init.bin`, `data/tiny/{init.bin,batches.bin}`) was
+copied into `data/bendtorch/` and its PyTorch twin scripts into `reference/`
+(MIT). bloodTorch reproduces the models directly from those files:
+
+- **MNIST MLP** (`demos/mnist_twin.blood`): same init (transposed to bloodTorch's
+  row-major layout), file-order batches of 100, SGD lr 0.1, 600 batches:
+  `train_loss=0.51486576`, `test_correct=9108/10000`; PyTorch twin
+  `0.51486576`, `9108/10000` — **0.001 of the tolerance**, hits match. 0.64 s wall.
+- **Two-layer Llama** (`demos/tiny_llama.blood`): Tiny Shakespeare, vocab 65,
+  width 32, 4 query / 2 kv heads of 8, FF 64, T=16, B=2, RoPE, RMSNorm, SwiGLU,
+  untied head, AdamW(3e-3, wd 0.01):
+  - grads (batch 0): 22,753 numbers, 4,171 bit-identical, worst **0.016** of
+    tolerance against `reference/tiny_ref.py` (PyTorch f32 CPU);
+  - 20 AdamW steps: 22,772 numbers, 1,130 bit-identical, worst **0.809** of
+    tolerance vs PyTorch f32; worst **0.747** vs PyTorch float64 (same 2x-RMS
+    rule as BendTorch's `test_tiny.py`);
+  - 500 steps: first loss identical (`4.228060`), mean of last 50 losses 2.627
+    (Blood) vs 2.632 (PyTorch); fp32 drift near `sqrt(v)` is expected.
+  - Speed: the Blood binary runs 500 steps in 0.24 s wall (including process
+    start); the PyTorch reference process takes 2.8 s wall.
+
+This is the strongest correctness evidence so far: the same gradients, optimizer
+steps and loss trajectory on an architecture with RoPE, grouped-query causal
+attention and SwiGLU, checked against the exact PyTorch twin BendTorch uses.
+
+### 5.4 CUDA learning step
+
+The machine has an RTX 5060 Laptop GPU (sm_120, 8 GiB, driver 620.85). The local
+`torch 2.14.1+cu126` wheel has no sm_120 kernels, so a PyTorch GPU baseline is
+blocked on a cu130 wheel, but CUDA itself works: NVRTC 12.9 (pip package) compiles
+CUDA C to a CUBIN with `--gpu-architecture=sm_120`, and the CUDA driver API
+(`libcuda.so.1`, via ctypes in `scripts/cuda_probe.py`) loads and launches it —
+no `nvcc` binary is installed (pip `cuda_nvcc` only ships `ptxas`).
+
+A first naive 16x16 shared-memory tiled f32 matmul (including host to device copy,
+launch, synchronize and copy back) measured 477 / 655 / 1,287 / 1,430 GFLOP/s on
+64x784x128 / 784x64x128 / 512³ / 1024³, and matched NumPy within 1e-3. The next
+CUDA step is a Blood `extern service` FFI wrapper around the driver API (or
+NVRTC + `cuLaunchKernel`) and better kernels (register tiling, vectorized loads,
+async copies).
+
 ## 6. Why Blood might be better (the honest pitch)
 
 1. **Deterministic by construction.** Parallel and sequential training are
@@ -223,6 +266,10 @@ Reading:
 
 ## 8. Next tracks
 
+0. **BendTorch twins**: extend `demos/tiny_llama.blood` with `sample` greedy
+generation and checkpoint save/resume to run the rest of BendTorch's
+`test_tiny.py`; add `softmax/layernorm/gelu/gather/transpose` Tape ops for a
+generic transformer and mirror Bend-lab's experiment layer/results.
 1. **Kernel quality**: close the single-thread gap (loop unrolling/blocking
    experiments, check elimination), reuse backward scratch buffers, fuse
    softmax-CE, test `--lto thin`/PGO; tune parallel matmul chunking for small
@@ -232,8 +279,9 @@ Reading:
    character text and compare with a PyTorch twin (loss curve, tokens/s).
 3. **Quantized GGUF inference**: `pkg/gguf` + `i8x16.sdot` Q8_0 GEMV on a
    tiny Llama model; measure tokens/s.
-4. **GPU track**: CUDA/cuBLAS FFI backend (or wgpu compute via `pkg/gpu`),
-   then compare with PyTorch once its CUDA build supports sm_120.
+4. **GPU track**: wrap the CUDA driver API / NVRTC through Blood `extern service`
+   FFI (`scripts/cuda_probe.py` proves the pipeline), add GPU matmul/LLM kernels,
+   and install a cu130 PyTorch wheel for the GPU baseline.
 5. **Use more of Blood**: `pkg/blas/cblas` with a vendored OpenBLAS,
    `pkg/verify` property tests, `@budget(max_heap_allocs: 0)` on hot kernels.
 6. **Upstream Blood**: turn the local ledger entries into minimal repros and
