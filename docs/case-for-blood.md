@@ -1,6 +1,6 @@
 # The case for Blood in ML
 
-Status: third slice, 2026-12-26. This is what we have learned by reading
+Status: fourth slice, 2026-12-26. This is what we have learned by reading
 Blood 0.0.23, building `bloodTorch`, optimizing its kernels, and measuring it
 against PyTorch / NumPy on the same machine. Every number comes from a command
 in this repo; laptop timings drift with CPU state, so compare paired runs.
@@ -69,7 +69,7 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `scripts/make_charts.py` builds the README SVGs; `scripts/fetch_mnist.sh`.
 - `docs/case-for-blood.md`, `README.md`, `docs/assets/*.svg`, `results/*.md`.
 
-22 tests pass (18 `torch` + 4 `cuda`), `blood lint` reports 0 findings. `torch/`
+28 tests pass (20 `torch` + 6 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
 has no `unsafe` and no FFI; `cuda/` is the FFI boundary and uses `std.Unsafe` only
 for the host kernel-argument array. Parallel and sequential training produce
 bitwise-identical loss and accuracy (row chunks preserve every output element's
@@ -334,6 +334,81 @@ launch + sync) it is ~10-17× faster than single-thread Blood CPU and 1.6-7× fa
 than 28-thread `PoolTasks` CPU matmul. Four CUDA tests pass. The local PyTorch wheel
 has no sm_120 kernels, so a PyTorch GPU comparison is pending a cu130+ wheel.
 
+### 5.10 Bend-lab looped transformer
+
+`demos/looped_transformer.blood` ports Bend-lab's `examples/looped_transformer`
+(burn-lab/looped): four stored blocks (prelude, two shared middle blocks looped
+`passes` times, coda), `d=32`, 4 heads, FF=64, vocab 39, seq len 66, batch 8,
+RoPE, RMSNorm, SwiGLU, answer-only cross-entropy, BendTorch's uniform
+`[-0.5, 0.5)` `rand_f32` init (seed 12345) and exact parameter order. New Tape
+ops: `RMSNorm`, `RoPE`, `LinearNB`, `GatherRows`, and `Attention` generalized to
+arbitrary `seq_len` (all gradient-checked vs finite differences).
+
+| engine | arm | passes | train s | eval s | final loss | seen 1-8 | unseen 9-12 | hop 1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Blood | plain | 1 | 32.50 | 1.28 | 2.0886402 | 16.50% | 18.55% | 20.31% |
+| PyTorch 1t | plain | 1 | 17.85 | 0.00 | 2.0886402 | 16.50% | 18.55% | 20.31% |
+| Blood | looped | 4 | 84.21 | 3.29 | 2.1453705 | 16.11% | 19.53% | 20.31% |
+| PyTorch 1t | looped | 4 | 47.42 | 0.00 | 2.1453705 | 16.11% | 19.53% | 20.31% |
+
+- Blood's first two non-zero losses match Bend-lab's REPORT exactly: `3.7129683`
+  and `3.8758838` vs `3.712968` and `3.8758836`.
+- Gradients on batch 0: 43,777 numbers (loss + 40 parameter gradients), 1,873
+  bit-identical, worst 0.104 of tolerance vs PyTorch; 20 AdamW steps worst 0.014.
+- Plain 2000-step final loss `2.0886402` matches Bend-lab's reported `2.0886405`,
+  and the eval numbers match Bend-lab's REPORT (`16.5%`, `18.6%`, `20.3%`) and our
+  PyTorch twin exactly.
+- Blood is ~1.8x slower than PyTorch 1-thread on this small model.
+- The looped arm matches our PyTorch twin bit for bit (2.1453705 / 16.11% /
+  19.53%), which differs from Bend-lab's single-run REPORT row (2.2999907 / 10.3%
+  / 10.7%); likely a seed or code-state difference in that recorded run.
+
+### 5.11 More Bend-lab classical tasks
+
+`scripts/classical_compare.py` (`results/classical_compare.txt`):
+
+| task | Blood | NumPy | Bend-lab record | gate |
+|---|---:|---:|---:|---|
+| wine-kmeans inertia / sizes | 50645.645 / [2384, 990, 3123] | 50645.5625 / same | 50645.644560 / same | 1.0 |
+| cancer-naive-bayes accuracy | 0.98540145 | 0.985401459854 | 0.985401459854 | 1e-6 |
+| iris-crossval mean accuracy (seed 42) | 0.93333334 | 0.93333333 | 0.9333333 (Bend seed 42) | 1e-5 |
+| cancer-knn accuracy | 0.978102189781 | 0.978102189781 | 0.978102189781 | 1e-6 |
+| wine-pca explained variance | 0.275442604414 | 0.275442604414 | 0.275442604414 | 1e-3 |
+| iris-mlp accuracy | 0.9866667 | 0.9866667 | 0.9733333 | 0.06 |
+
+### 5.12 GPU MNIST MLP training and cuBLAS
+
+`cuda/` now has `DeviceTensor` and cuBLAS wrappers (`sgemm_nn`, `sgemm_tn`,
+`sgemm_nt`, all tested against scalar references). `cuda_demo mnist` trains the
+784-128-10 ReLU MLP with all matrix products in cuBLAS and all element-wise work
+in NVRTC-compiled CUDA kernels, launched from Blood:
+
+| engine | train ms (1 epoch) | loss | test acc |
+|---|---:|---:|---:|
+| Blood GPU (RTX 5060) | 214 | 0.3395316 | 94.10% |
+| Blood CPU parallel (28t) | 942 | 0.3394596 | 94.11% |
+| PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
+
+GPU training is 4.4x faster than 28-thread Blood CPU on this small MLP; GPU
+evaluation takes 10 ms. The two `cuda_demo` tests compare GPU forward logits and
+one complete AdamW step against a scalar CPU reference (both pass). A real demo
+bug (Adam step index not incremented per batch) was caught by the PyTorch twin
+comparison (93.59% before fix, 94.10% after).
+
+### 5.13 Kernel benchmarks, profiling and build flags
+
+- Latest paired kernel numbers are in `README.md` and `results/bench_compare.md`
+  (Blood 1t ~92-102 GFLOP/s, 28t up to ~808 GFLOP/s on 1024³; cross-entropy and
+  softmax are ~4-5x slower than PyTorch 1t on 64x65, Adam is faster).
+- `blood profile` works with the SIGPROF fallback (`tools/prof/build.sh`, set
+  `PROF_DIR`). On the MNIST demo the top self-time functions were `demos.train`
+  24.5%, `torch.matmul_f32_packed` 19.1%, libc 11.1%, `demos.load_images` 9.5%,
+  `torch.accum_grad` 8.8%; static findings flagged 17 loop traps in
+  `matmul_f32_packed` and 102 in `backward_small` (`results/profile_mnist.txt`).
+- `--lto thin` and `--lto full` build and run correctly but measured no speedup on
+  our hot loops (within run-to-run noise). PGO could not be tested because
+  `llvm-profdata` is not installed.
+
 ## 6. Why Blood might be better (the honest pitch)
 
 1. **Deterministic by construction.** Parallel and sequential training are
@@ -406,13 +481,14 @@ has no sm_120 kernels, so a PyTorch GPU comparison is pending a cu130+ wheel.
 
 1. **Kernel quality**: close the single-thread gap (PyTorch ~120 vs Blood ~95-105
    GFLOP/s), eliminate the last inner-loop bounds branches, reuse backward scratch
-   buffers, tune parallel chunking for small shapes, test `--lto thin`/PGO.
-2. **CUDA completeness**: device-resident tensor and memory reuse, cuBLAS binding
-   and comparison, vectorized/double-buffered kernels, GPU Tape ops, and a PyTorch
-   GPU baseline once a cu130+ wheel is installed.
-3. **More Bend-lab ports**: looped transformer (needs our generic attention and
-   loop wiring), vision / Mamba-style sequence examples, and a Bend-lab-style
-   experiment manifest/report layer.
+   buffers, tune parallel chunking for small shapes and speed up cross-entropy/
+   softmax (currently ~4-5x slower than PyTorch 1t at 64x65).
+2. **CUDA completeness**: streams and async copies, vectorized/double-buffered
+   kernels, a GPU backend for the generic Tape, and a PyTorch GPU baseline once a
+   cu130+ wheel is installed.
+3. **More Bend-lab ports**: vision / Mamba-style sequence examples; the report
+   generator (`scripts/report.py`) now writes `results/report.json`,
+   `results/index.md` and `results/summary.svg`.
 4. **Upstream Blood**: turn the local HTML ledger entries into minimal repros and
    issues (Blood accepts issues, not outside PRs), after maintainer review.
 
@@ -420,12 +496,15 @@ has no sm_120 kernels, so a PyTorch GPU comparison is pending a cu130+ wheel.
 
 Blood is already usable for real CPU and entry-level GPU ML experiments: a
 pure-Blood tensor/autograd/transformer stack reproduces BendTorch's MNIST and
-two-layer Llama twins, Bend-lab's flow-2d (within 8e-6), classical tasks and
-diffusion-digits (first loss within 6.4e-6), trains MNIST at ~96.5% in the same
-range as single-thread PyTorch, with bitwise-deterministic parallelism, ~1 s
-edit-check-test cycles, kernels reaching ~100 GFLOP/s single-thread and ~800
-GFLOP/s with `PoolTasks`, and a pure-Blood CUDA FFI path that compiles and runs
-kernels on an sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only. It is not yet a
+two-layer Llama twins, Bend-lab's flow-2d (within 8e-6), classical tasks,
+diffusion-digits (first loss within 6.4e-6) and the looped transformer (exact
+first losses, same plain-arm final loss and evaluation as Bend-lab and PyTorch),
+trains MNIST at ~96.5% in the same range as single-thread PyTorch, with
+bitwise-deterministic parallelism, ~1 s edit-check-test cycles, kernels reaching
+~100 GFLOP/s single-thread and ~800 GFLOP/s with `PoolTasks`, and a pure-Blood
+CUDA FFI path (driver API + NVRTC + cuBLAS) that compiles and runs kernels on an
+sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only and trains MNIST 4.4x faster
+than 28-thread CPU Blood. It is not yet a
 GPU training platform: the shared tensor ecosystem, device-resident GPU tensors,
 cuBLAS/cuDNN, bounds-check-free kernels, and a PyTorch-competitive GPU baseline
 are the real work ahead. The fundamentals — LLVM + SIMD + FMA, first-class tasks,

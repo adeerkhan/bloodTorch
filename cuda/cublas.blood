@@ -1,0 +1,140 @@
+/// cuBLAS bindings and row-major SGEMM wrappers.
+namespace cuda
+
+pub const OP_N: i32 = 0i32
+pub const OP_T: i32 = 1i32
+
+pub shareable extern service Cublas {
+    pub fn cublasCreate_v2(mut handle: u64) -> i32 = "cublasCreate_v2";
+    pub fn cublasDestroy_v2(handle: u64) -> i32 = "cublasDestroy_v2";
+    pub fn cublasSetStream_v2(handle: u64, stream: u64) -> i32 = "cublasSetStream_v2";
+    pub fn cublasSgemm_v2(
+        handle: u64,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        mut alpha: f32,
+        a: u64,
+        lda: i32,
+        b: u64,
+        ldb: i32,
+        mut beta: f32,
+        c: u64,
+        ldc: i32,
+    ) -> i32 = "cublasSgemm_v2";
+}
+
+pub fn cublas_check(code: i32, op: str) fails { Error } {
+    if code != 0i32 { fail Error.Driver { code, op: op.clone() } }
+}
+
+pub fn cublas_handle_create() -> u64 needs { Cublas } fails { Error } {
+    let h: u64 = 0u64
+    cublas_check(Cublas.cublasCreate_v2(mut h), "cublasCreate_v2")?
+    h
+}
+
+pub fn cublas_handle_destroy(h: u64) needs { Cublas } {
+    let _ = Cublas.cublasDestroy_v2(h)
+}
+
+/// Row-major `C[m, n] = A[m, k] @ B[k, n]`, all pointers to device f32.
+pub fn sgemm_nn(
+    handle: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { Cublas } fails { Error } {
+    let alpha: f32 = 1.0f32
+    let beta: f32 = 0.0f32
+    cublas_check(
+        Cublas.cublasSgemm_v2(
+            handle,
+            OP_N,
+            OP_N,
+            n.to_i32(),
+            m.to_i32(),
+            k.to_i32(),
+            mut alpha,
+            b,
+            n.to_i32(),
+            a,
+            k.to_i32(),
+            mut beta,
+            c,
+            n.to_i32(),
+        ),
+        "cublasSgemm_v2(NN)",
+    )?
+}
+
+/// Row-major `C[m, n] = A[k, m]^T @ B[k, n]`.
+pub fn sgemm_tn(
+    handle: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { Cublas } fails { Error } {
+    let alpha: f32 = 1.0f32
+    let beta: f32 = 0.0f32
+    cublas_check(
+        Cublas.cublasSgemm_v2(
+            handle,
+            OP_N,
+            OP_T,
+            n.to_i32(),
+            m.to_i32(),
+            k.to_i32(),
+            mut alpha,
+            b,
+            n.to_i32(),
+            a,
+            m.to_i32(),
+            mut beta,
+            c,
+            n.to_i32(),
+        ),
+        "cublasSgemm_v2(TN)",
+    )?
+}
+
+/// Row-major `C[m, n] = A[m, k] @ B[n, k]^T`.
+pub fn sgemm_nt(
+    handle: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { Cublas } fails { Error } {
+    let alpha: f32 = 1.0f32
+    let beta: f32 = 0.0f32
+    cublas_check(
+        Cublas.cublasSgemm_v2(
+            handle,
+            OP_T,
+            OP_N,
+            n.to_i32(),
+            m.to_i32(),
+            k.to_i32(),
+            mut alpha,
+            b,
+            k.to_i32(),
+            a,
+            k.to_i32(),
+            mut beta,
+            c,
+            n.to_i32(),
+        ),
+        "cublasSgemm_v2(NT)",
+    )?
+}

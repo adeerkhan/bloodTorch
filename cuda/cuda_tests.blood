@@ -87,3 +87,103 @@ test "cuda.Matmul runs the 64x64 tile and matches the scalar reference" {
         }
     }
 }
+
+test "DeviceTensor round-trips host data" {
+    provide { cuda.Driver } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let host: Vec<f32> = [1.5f32, -2.0f32, 3.25f32, 0.0f32]
+        let dev = cuda.DeviceTensor.from_host(host.view_of())?
+        defer dev.free()
+        assert dev.len() == 4u64
+        let back = dev.to_host()?
+        assert back.view_of() == [1.5f32, -2.0f32, 3.25f32, 0.0f32]
+        let more: Vec<f32> = [7.0f32, 8.0f32]
+        dev.copy_from(more.view_of())?
+        let out = Vec.filled(2u64, 0.0f32)
+        dev.copy_to(mut out.view_of_mut())?
+        assert out.view_of() == [7.0f32, 8.0f32]
+    }
+}
+
+test "cuBLAS sgemm_nn, sgemm_tn and sgemm_nt match scalar references" {
+    provide { cuda.Driver, cuda.Cublas } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let handle = cuda.cublas_handle_create()?
+        defer cuda.cublas_handle_destroy(handle)
+        // A: 3x4, B: 4x5, C = A @ B -> 3x5
+        let av: Vec<f32> = [
+            1.0f32, -2.0f32, 0.5f32, 3.0f32,
+            0.25f32, 4.0f32, -1.5f32, 2.0f32,
+            -0.5f32, 0.75f32, 2.5f32, -3.0f32,
+        ]
+        let bv: Vec<f32> = [
+            0.5f32, 1.0f32, -1.0f32, 2.0f32, 0.25f32,
+            -0.5f32, 2.0f32, 0.75f32, -1.5f32, 3.0f32,
+            1.5f32, -0.25f32, 0.5f32, 0.5f32, -2.0f32,
+            2.0f32, 0.5f32, -0.75f32, 1.0f32, 0.5f32,
+        ]
+        let da = cuda.DeviceTensor.from_host(av.view_of())?
+        defer da.free()
+        let db = cuda.DeviceTensor.from_host(bv.view_of())?
+        defer db.free()
+        let dc = cuda.DeviceTensor.zeros(15u64)?
+        defer dc.free()
+        cuda.sgemm_nn(handle, da.ptr, db.ptr, dc.ptr, 3, 4, 5)?
+        let c = dc.to_host()?
+        for i in 0..3u64 {
+            for j in 0..5u64 {
+                let want: f32 = 0.0
+                for p in 0..4u64 { want += av[i * 4 + p] * bv[p * 5 + j] }
+                assert (c.view_of()[i * 5 + j] - want).abs() < 1e-5f32
+            }
+        }
+        // TN: C[4,5] = A[3,4]^T @ B[3,5] where B2 is 3x5
+        let b2: Vec<f32> = [
+            0.5f32, 1.0f32, -1.0f32, 2.0f32, 0.25f32,
+            -0.5f32, 2.0f32, 0.75f32, -1.5f32, 3.0f32,
+            1.5f32, -0.25f32, 0.5f32, 0.5f32, -2.0f32,
+        ]
+        let db2 = cuda.DeviceTensor.from_host(b2.view_of())?
+        defer db2.free()
+        let dc2 = cuda.DeviceTensor.zeros(20u64)?
+        defer dc2.free()
+        cuda.sgemm_tn(handle, da.ptr, db2.ptr, dc2.ptr, 4, 3, 5)?
+        let c2 = dc2.to_host()?
+        for i in 0..4u64 {
+            for j in 0..5u64 {
+                let want: f32 = 0.0
+                for p in 0..3u64 { want += av[p * 4 + i] * b2[p * 5 + j] }
+                assert (c2.view_of()[i * 5 + j] - want).abs() < 1e-5f32
+            }
+        }
+        // NT: C[3,4] = A2[3,5] @ B2[4,5]^T
+        let a2: Vec<f32> = [
+            0.5f32, 1.0f32, -1.0f32, 2.0f32, 0.25f32,
+            -0.5f32, 2.0f32, 0.75f32, -1.5f32, 3.0f32,
+            1.5f32, -0.25f32, 0.5f32, 0.5f32, -2.0f32,
+        ]
+        let b3: Vec<f32> = [
+            1.0f32, -2.0f32, 0.5f32, 3.0f32, 0.75f32,
+            0.25f32, 4.0f32, -1.5f32, 2.0f32, -0.5f32,
+            -0.5f32, 0.75f32, 2.5f32, -3.0f32, 1.25f32,
+            2.0f32, 0.5f32, -0.75f32, 1.0f32, -1.0f32,
+        ]
+        let da2 = cuda.DeviceTensor.from_host(a2.view_of())?
+        defer da2.free()
+        let db3 = cuda.DeviceTensor.from_host(b3.view_of())?
+        defer db3.free()
+        let dc3 = cuda.DeviceTensor.zeros(12u64)?
+        defer dc3.free()
+        cuda.sgemm_nt(handle, da2.ptr, db3.ptr, dc3.ptr, 3, 5, 4)?
+        let c3 = dc3.to_host()?
+        for i in 0..3u64 {
+            for j in 0..4u64 {
+                let want: f32 = 0.0
+                for p in 0..5u64 { want += a2[i * 5 + p] * b3[j * 5 + p] }
+                assert (c3.view_of()[i * 4 + j] - want).abs() < 1e-5f32
+            }
+        }
+    }
+}

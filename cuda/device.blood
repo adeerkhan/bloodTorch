@@ -1,0 +1,52 @@
+/// Device-resident f32 buffers: allocate once, copy in/out, reuse across steps.
+namespace cuda
+
+/// A buffer of `len` f32 values in device memory (`ptr` is a `CUdeviceptr`).
+@derive(Eq, Show, Copy)
+pub struct DeviceTensor {
+    pub ptr: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+/// Allocate `n` zero-initialised f32 values on the device.
+pub fn DeviceTensor.zeros(n: u64) -> DeviceTensor needs { Driver } fails { Error } {
+    if n == 0u64 { fail Error.BadInput }
+    let ptr = mem_alloc(n * 4u64)?
+    DeviceTensor { ptr, len: n }
+}
+
+/// Allocate a device buffer and copy `data` into it.
+pub fn DeviceTensor.from_host(data: [f32]) -> DeviceTensor needs { Driver } fails { Error } {
+    let ptr = mem_alloc(data.len() * 4u64)?
+    let rc = Driver.cuMemcpyHtoD_f32(ptr, data, data.len() * 4u64)
+    if rc != 0i32 {
+        mem_free(ptr)
+        fail Error.Driver { code: rc, op: "cuMemcpyHtoD_v2" }
+    }
+    DeviceTensor { ptr, len: data.len() }
+}
+
+/// Read the device buffer back into a fresh host vector.
+pub fn DeviceTensor.to_host(t: DeviceTensor) -> Vec<f32> needs { Driver } fails { Error } {
+    let out = Vec.filled(t.len, 0.0f32)
+    driver_check(Driver.cuMemcpyDtoH_f32(mut out.view_of_mut(), t.ptr, t.len * 4u64), "cuMemcpyDtoH_v2")?
+    out
+}
+
+/// Copy host values into the first `src.len()` entries of the device buffer.
+pub fn DeviceTensor.copy_from(t: DeviceTensor, src: [f32]) needs { Driver } fails { Error }
+    requires src.len() <= t.len {
+    driver_check(Driver.cuMemcpyHtoD_f32(t.ptr, src, src.len() * 4u64), "cuMemcpyHtoD_v2")?
+}
+
+/// Copy the first `dst.len()` entries of the device buffer to host memory.
+pub fn DeviceTensor.copy_to(t: DeviceTensor, mut dst: [f32]) needs { Driver } fails { Error }
+    requires dst.len() <= t.len {
+    driver_check(Driver.cuMemcpyDtoH_f32(mut dst, t.ptr, dst.len() * 4u64), "cuMemcpyDtoH_v2")?
+}
+
+pub fn DeviceTensor.free(t: DeviceTensor) needs { Driver } {
+    if t.ptr != 0u64 { mem_free(t.ptr) }
+}
+
+pub fn DeviceTensor.len(t: DeviceTensor) -> u64 { t.len }

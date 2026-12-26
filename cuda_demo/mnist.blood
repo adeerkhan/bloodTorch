@@ -1,0 +1,468 @@
+/// GPU MNIST MLP training in Blood: 784 -> 128 (ReLU) -> 10, batch 64, AdamW
+/// (lr 1e-3, wd 0.01), all matrix products on the GPU through cuBLAS and all
+/// element-wise work through NVRTC-compiled CUDA kernels. Loads the same IDX files
+/// as `demos/mnist.blood` and the same init.bin as `demos/mnist_twin.blood`.
+namespace cuda_demo
+
+priv const IN_DIM: u64 = 784u64
+priv const HIDDEN: u64 = 128u64
+priv const CLASSES: u64 = 10u64
+priv const MAX_BATCH: u64 = 1024u64
+priv const LR: f32 = 0.001f32
+priv const BETA1: f32 = 0.9f32
+priv const BETA2: f32 = 0.999f32
+priv const ADAM_EPS: f32 = 1.0e-8f32
+priv const WD: f32 = 0.01f32
+
+priv fn kernel_source() -> str {
+    let lines: Vec<str> = [
+        "extern \"C\" __global__ void bias_relu_fwd(const float* z, const float* b, float* out, int rows, int cols) {",
+        "int idx = blockIdx.x * blockDim.x + threadIdx.x;",
+        "int total = rows * cols;",
+        "if (idx < total) { int c = idx % cols; float v = z[idx] + b[c]; out[idx] = v > 0.0f ? v : 0.0f; }",
+        "}",
+        "extern \"C\" __global__ void bias_fwd(const float* z, const float* b, float* out, int rows, int cols) {",
+        "int idx = blockIdx.x * blockDim.x + threadIdx.x;",
+        "int total = rows * cols;",
+        "if (idx < total) { int c = idx % cols; out[idx] = z[idx] + b[c]; }",
+        "}",
+        "extern \"C\" __global__ void relu_bwd(const float* dh, const float* z, const float* b, float* dz, int rows, int cols) {",
+        "int idx = blockIdx.x * blockDim.x + threadIdx.x;",
+        "int total = rows * cols;",
+        "if (idx < total) { int c = idx % cols; dz[idx] = (z[idx] + b[c] > 0.0f) ? dh[idx] : 0.0f; }",
+        "}",
+        "extern \"C\" __global__ void colsum(const float* g, float* out, int rows, int cols) {",
+        "int c = blockIdx.x * blockDim.x + threadIdx.x;",
+        "if (c < cols) { float s = 0.0f; for (int r = 0; r < rows; ++r) s += g[r * cols + c]; out[c] = s; }",
+        "}",
+        "extern \"C\" __global__ void adamw(float* w, const float* g, float* m, float* v, int n, float lr, float b1, float b2, float bc1, float bc2, float eps, float wd) {",
+        "int idx = blockIdx.x * blockDim.x + threadIdx.x;",
+        "if (idx < n) {",
+        "float gv = g[idx];",
+        "float mv = b1 * m[idx] + (1.0f - b1) * gv;",
+        "float vv = b2 * v[idx] + (1.0f - b2) * gv * gv;",
+        "m[idx] = mv; v[idx] = vv;",
+        "float mhat = mv / bc1; float vhat = vv / bc2;",
+        "w[idx] = w[idx] * (1.0f - lr * wd) - lr * mhat / (sqrtf(vhat) + eps);",
+        "}",
+        "}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+@derive(Copy)
+pub struct Kernels {
+    pub module: u64
+    pub bias_relu_fwd: u64
+    pub bias_fwd: u64
+    pub relu_bwd: u64
+    pub colsum: u64
+    pub adamw: u64
+}
+
+pub fn Kernels.new() -> Kernels needs { cuda.Driver, cuda.Nvrtc } fails { cuda.Error } {
+    let arch = cuda.arch_option(0i32)?
+    let cubin = cuda.compile_cubin(kernel_source(), "mnist.cu", arch)?
+    let module = cuda.module_load(cubin.view_of())?
+    Kernels {
+        module,
+        bias_relu_fwd: cuda.function_get(module, "bias_relu_fwd")?,
+        bias_fwd: cuda.function_get(module, "bias_fwd")?,
+        relu_bwd: cuda.function_get(module, "relu_bwd")?,
+        colsum: cuda.function_get(module, "colsum")?,
+        adamw: cuda.function_get(module, "adamw")?,
+    }
+}
+
+pub struct GpuMlp {
+    pub kernels: Kernels
+    pub handle: u64
+    pub params: Vec<cuda.DeviceTensor>
+    pub grads: Vec<cuda.DeviceTensor>
+    pub m: Vec<cuda.DeviceTensor>
+    pub v: Vec<cuda.DeviceTensor>
+    pub xb: cuda.DeviceTensor
+    pub z1: cuda.DeviceTensor
+    pub h1: cuda.DeviceTensor
+    pub z2: cuda.DeviceTensor
+    pub logits: cuda.DeviceTensor
+    pub dlogits: cuda.DeviceTensor
+    pub dh1: cuda.DeviceTensor
+    pub dz1: cuda.DeviceTensor
+}
+
+priv fn be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+pub fn load_images(path: str) -> (Vec<f32>, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 16u64 { fail std.Malformed { at: 0 } }
+    if be_u32(bytes.view_of(), 0u64) != 2051u32 { fail std.Malformed { at: 0 } }
+    let n = be_u32(bytes.view_of(), 4u64).to_u64()
+    let rows = be_u32(bytes.view_of(), 8u64).to_u64()
+    let cols = be_u32(bytes.view_of(), 12u64).to_u64()
+    let dim = rows * cols
+    if bytes.len() != 16u64 + n * dim { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity(n * dim)
+    let bv = bytes.view_of()
+    for i in 0..n * dim { out.push(bv[16u64 + i].to_f32() / 255.0f32) }
+    (out, n)
+}
+
+pub fn load_labels(path: str) -> (Vec<u64>, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 8u64 { fail std.Malformed { at: 0 } }
+    if be_u32(bytes.view_of(), 0u64) != 2049u32 { fail std.Malformed { at: 0 } }
+    let n = be_u32(bytes.view_of(), 4u64).to_u64()
+    if bytes.len() != 8u64 + n { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity(n)
+    let bv = bytes.view_of()
+    for i in 0..n { out.push(bv[8u64 + i].to_u64()) }
+    (out, n)
+}
+
+/// Read BendTorch's MNIST init.bin and transpose w1 [128,784] -> [784,128],
+/// w2 [10,128] -> [128,10] into bloodTorch's [in, out] layout.
+pub fn load_init(path: str) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != 101_770u64 * 4u64 { fail std.Malformed { at: 0 } }
+    let all = Vec.with_capacity(101_770u64)
+    for i in 0..101_770u64 {
+        let at = i * 4u64
+        let w = bytes[at].to_u32()
+            | (bytes[at + 1u64].to_u32() << 8u32)
+            | (bytes[at + 2u64].to_u32() << 16u32)
+            | (bytes[at + 3u64].to_u32() << 24u32)
+        all.push(std.f32.from_bits(w))
+    }
+    let av = all.view_of()
+    // w1 from [128, 784] -> [784, 128]
+    let w1 = Vec.filled(IN_DIM * HIDDEN, 0.0f32)
+    let w1v = w1.view_of_mut()
+    for o in 0..HIDDEN {
+        for i in 0..IN_DIM {
+            w1v[i * HIDDEN + o] = av[o * IN_DIM + i]
+        }
+    }
+    let b1 = av[100_352u64..100_480u64].to_vec()
+    // w2 from [10, 128] -> [128, 10]
+    let w2 = Vec.filled(HIDDEN * CLASSES, 0.0f32)
+    let w2v = w2.view_of_mut()
+    for o in 0..CLASSES {
+        for i in 0..HIDDEN {
+            w2v[i * CLASSES + o] = av[100_480u64 + o * HIDDEN + i]
+        }
+    }
+    let b2 = av[101_760u64..101_770u64].to_vec()
+    (w1, b1, w2, b2)
+}
+
+pub fn GpuMlp.new(kernels: Kernels, handle: u64, w1: [f32], b1: [f32], w2: [f32], b2: [f32])
+    -> GpuMlp needs { cuda.Driver } fails { cuda.Error } {
+    let params: Vec<cuda.DeviceTensor> = []
+    params.push(cuda.DeviceTensor.from_host(w1)?)
+    params.push(cuda.DeviceTensor.from_host(b1)?)
+    params.push(cuda.DeviceTensor.from_host(w2)?)
+    params.push(cuda.DeviceTensor.from_host(b2)?)
+    let grads: Vec<cuda.DeviceTensor> = []
+    let m: Vec<cuda.DeviceTensor> = []
+    let v: Vec<cuda.DeviceTensor> = []
+    for pp in params.view_of() {
+        grads.push(cuda.DeviceTensor.zeros(pp.len)?)
+        m.push(cuda.DeviceTensor.zeros(pp.len)?)
+        v.push(cuda.DeviceTensor.zeros(pp.len)?)
+    }
+    GpuMlp {
+        kernels,
+        handle,
+        params,
+        grads,
+        m,
+        v,
+        xb: cuda.DeviceTensor.zeros(MAX_BATCH * IN_DIM)?,
+        z1: cuda.DeviceTensor.zeros(MAX_BATCH * HIDDEN)?,
+        h1: cuda.DeviceTensor.zeros(MAX_BATCH * HIDDEN)?,
+        z2: cuda.DeviceTensor.zeros(MAX_BATCH * CLASSES)?,
+        logits: cuda.DeviceTensor.zeros(MAX_BATCH * CLASSES)?,
+        dlogits: cuda.DeviceTensor.zeros(MAX_BATCH * CLASSES)?,
+        dh1: cuda.DeviceTensor.zeros(MAX_BATCH * HIDDEN)?,
+        dz1: cuda.DeviceTensor.zeros(MAX_BATCH * HIDDEN)?,
+    }
+}
+
+pub fn GpuMlp.free(mut lm: GpuMlp) needs { cuda.Driver } {
+    for p in lm.params.view_of() { p.free() }
+    for p in lm.grads.view_of() { p.free() }
+    for p in lm.m.view_of() { p.free() }
+    for p in lm.v.view_of() { p.free() }
+    lm.xb.free()
+    lm.z1.free()
+    lm.h1.free()
+    lm.z2.free()
+    lm.logits.free()
+    lm.dlogits.free()
+    lm.dh1.free()
+    lm.dz1.free()
+}
+
+priv fn launch_bias_relu(k: u64, z: cuda.DeviceTensor, b: cuda.DeviceTensor, out: cuda.DeviceTensor, rows: u64, cols: u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let total = rows * cols
+    let grid = ((total + 255u64) / 256u64).to_u32()
+    let args: Vec<u64> = [z.ptr, b.ptr, out.ptr, rows, cols]
+    cuda.launch(k, grid, 1u32, 1u32, 256u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+}
+
+priv fn launch_bias(k: u64, z: cuda.DeviceTensor, b: cuda.DeviceTensor, out: cuda.DeviceTensor, rows: u64, cols: u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let total = rows * cols
+    let grid = ((total + 255u64) / 256u64).to_u32()
+    let args: Vec<u64> = [z.ptr, b.ptr, out.ptr, rows, cols]
+    cuda.launch(k, grid, 1u32, 1u32, 256u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+}
+
+priv fn launch_relu_bwd(k: u64, dh: cuda.DeviceTensor, z: cuda.DeviceTensor, b: cuda.DeviceTensor, dz: cuda.DeviceTensor, rows: u64, cols: u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let total = rows * cols
+    let grid = ((total + 255u64) / 256u64).to_u32()
+    let args: Vec<u64> = [dh.ptr, z.ptr, b.ptr, dz.ptr, rows, cols]
+    cuda.launch(k, grid, 1u32, 1u32, 256u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+}
+
+priv fn launch_colsum(k: u64, g: cuda.DeviceTensor, out: cuda.DeviceTensor, rows: u64, cols: u64)
+    needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let grid = ((cols + 127u64) / 128u64).to_u32()
+    let args: Vec<u64> = [g.ptr, out.ptr, rows, cols]
+    cuda.launch(k, grid, 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+}
+
+priv fn launch_adamw(
+    k: u64,
+    w: cuda.DeviceTensor,
+    g: cuda.DeviceTensor,
+    m: cuda.DeviceTensor,
+    v: cuda.DeviceTensor,
+    lr: f32,
+    bc1: f32,
+    bc2: f32,
+) needs { cuda.Driver, std.Unsafe } fails { cuda.Error } {
+    let n = w.len
+    let grid = ((n + 127u64) / 128u64).to_u32()
+    let args: Vec<u64> = [
+        w.ptr, g.ptr, m.ptr, v.ptr, n,
+        lr.to_bits().to_u64(), BETA1.to_bits().to_u64(), BETA2.to_bits().to_u64(),
+        bc1.to_bits().to_u64(), bc2.to_bits().to_u64(),
+        ADAM_EPS.to_bits().to_u64(), WD.to_bits().to_u64(),
+    ]
+    cuda.launch(k, grid, 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+}
+
+/// Run forward on `rows` rows in `xb` and write logits into `lm.logits`.
+pub fn forward_device(lm: GpuMlp, rows: u64) needs { cuda.Driver, cuda.Cublas, std.Unsafe } fails { cuda.Error } {
+    let w1 = lm.params[0]
+    let b1 = lm.params[1]
+    let w2 = lm.params[2]
+    let b2 = lm.params[3]
+    cuda.sgemm_nn(lm.handle, lm.xb.ptr, w1.ptr, lm.z1.ptr, rows, IN_DIM, HIDDEN)?
+    launch_bias_relu(lm.kernels.bias_relu_fwd, lm.z1, b1, lm.h1, rows, HIDDEN)?
+    cuda.sgemm_nn(lm.handle, lm.h1.ptr, w2.ptr, lm.z2.ptr, rows, HIDDEN, CLASSES)?
+    launch_bias(lm.kernels.bias_fwd, lm.z2, b2, lm.logits, rows, CLASSES)?
+}
+
+/// Copy `rows` training rows starting at `start` into `lm.xb`, in order `order` when given.
+pub fn gather_rows(mut lm: GpuMlp, x: [f32], order: [u64], start: u64, rows: u64)
+    needs { cuda.Driver } fails { cuda.Error } {
+    let host = Vec.filled(rows * IN_DIM, 0.0f32)
+    let hv = host.view_of_mut()
+    let use_order = order.len() == x.len() / IN_DIM
+    for r in 0..rows {
+        let idx = if use_order { order[start + r] } else { start + r }
+        for d in 0..IN_DIM { hv[r * IN_DIM + d] = x[idx * IN_DIM + d] }
+    }
+    lm.xb.copy_from(hv)?
+}
+
+/// One epoch of AdamW training over `train_x` with `batch`-sized batches. Returns the mean loss.
+pub fn GpuMlp.train_epoch(
+    mut lm: GpuMlp,
+    train_x: [f32],
+    train_y: [u64],
+    order: [u64],
+    batch: u64,
+    start_step: u64,
+    limit_batches: u64,
+) -> f32 needs { cuda.Driver, cuda.Cublas, std.Unsafe } fails { cuda.Error } {
+    let n = train_y.len()
+    let nb = (n + batch - 1u64) / batch
+    let run_nb = if limit_batches > 0u64 && limit_batches < nb { limit_batches } else { nb }
+    let total_loss: f64 = 0.0
+    let seen: u64 = 0u64
+    let logits_host = Vec.filled(batch * CLASSES, 0.0f32)
+    let dlogits_host = Vec.filled(batch * CLASSES, 0.0f32)
+    for bi in 0..run_nb {
+        let start = bi * batch
+        let rows = std.num.min(batch, n - start)
+        gather_rows(mut lm, train_x, order, start, rows)?
+        let loss = lm.loss_backward(rows, start, train_y, order, mut logits_host.view_of_mut(), mut dlogits_host.view_of_mut(), start_step + bi)?
+        total_loss += loss.to_f64() * rows.to_f64()
+        seen += rows
+    }
+    (total_loss / seen.to_f64()).to_f32()
+}
+
+/// Forward, loss/grad on the host, backward matmuls, bias grads and AdamW for one batch.
+pub fn GpuMlp.loss_backward(
+    mut lm: GpuMlp,
+    rows: u64,
+    start: u64,
+    train_y: [u64],
+    order: [u64],
+    mut logits_host: [f32],
+    mut dlogits_host: [f32],
+    step_index: u64,
+) -> f32 needs { cuda.Driver, cuda.Cublas, std.Unsafe } fails { cuda.Error } {
+    forward_device(lm, rows)?
+    lm.logits.copy_to(mut logits_host)?
+    let b1 = lm.params[1]
+    let w2 = lm.params[2]
+    let dw1 = lm.grads[0]
+    let db1 = lm.grads[1]
+    let dw2 = lm.grads[2]
+    let db2 = lm.grads[3]
+    let use_order = order.len() == train_y.len()
+    // CPU softmax + cross-entropy and dlogits = (p - onehot) / rows
+    let total_loss: f32 = 0.0f32
+    let inv_rows = 1.0f32 / rows.to_f32()
+    for r in 0..rows {
+        let base = r * CLASSES
+        let mx: f32 = logits_host[base]
+        for c in 1..CLASSES {
+            let v = logits_host[base + c]
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0f32
+        for c in 0..CLASSES {
+            let e = std.f32.exp(logits_host[base + c] - mx)
+            dlogits_host[base + c] = e
+            sum += e
+        }
+        let idx = if use_order { order[start + r] } else { start + r }
+        let label = train_y[idx]
+        total_loss += (mx + std.f32.ln(sum)) - logits_host[base + label]
+        let inv = 1.0f32 / sum
+        for c in 0..CLASSES {
+            let one: f32 = if c == label { 1.0f32 } else { 0.0f32 }
+            dlogits_host[base + c] = (dlogits_host[base + c] * inv - one) * inv_rows
+        }
+    }
+    lm.dlogits.copy_from(dlogits_host)?
+    // dw2 = h1^T @ dlogits [128, 10]
+    cuda.sgemm_tn(lm.handle, lm.h1.ptr, lm.dlogits.ptr, dw2.ptr, HIDDEN, rows, CLASSES)?
+    // dh1 = dlogits @ w2^T [rows, 128]
+    cuda.sgemm_nt(lm.handle, lm.dlogits.ptr, w2.ptr, lm.dh1.ptr, rows, CLASSES, HIDDEN)?
+    // dz1 = relu'(z1 + b1) * dh1
+    launch_relu_bwd(lm.kernels.relu_bwd, lm.dh1, lm.z1, b1, lm.dz1, rows, HIDDEN)?
+    // dw1 = xb^T @ dz1 [784, 128]
+    cuda.sgemm_tn(lm.handle, lm.xb.ptr, lm.dz1.ptr, dw1.ptr, IN_DIM, rows, HIDDEN)?
+    // db2 = colsum(dlogits), db1 = colsum(dz1)
+    launch_colsum(lm.kernels.colsum, lm.dlogits, db2, rows, CLASSES)?
+    launch_colsum(lm.kernels.colsum, lm.dz1, db1, rows, HIDDEN)?
+    // AdamW with bias correction for step `step_index + 1`
+    let sf = (step_index + 1u64).to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(BETA1, sf)
+    let bc2 = 1.0f32 - std.f32.pow(BETA2, sf)
+    for pi in 0..4u64 {
+        launch_adamw(lm.kernels.adamw, lm.params[pi], lm.grads[pi], lm.m[pi], lm.v[pi], LR, bc1, bc2)?
+    }
+    total_loss * inv_rows
+}
+
+/// Count how many of `n` test rows are classified right.
+pub fn GpuMlp.eval_accuracy(
+    mut lm: GpuMlp,
+    test_x: [f32],
+    test_y: [u64],
+    n: u64,
+    batch: u64,
+) -> u64 needs { cuda.Driver, cuda.Cublas, std.Unsafe } fails { cuda.Error } {
+    let correct: u64 = 0u64
+    let nb = (n + batch - 1u64) / batch
+    let logits_host = Vec.filled(batch * CLASSES, 0.0f32)
+    for bi in 0..nb {
+        let start = bi * batch
+        let rows = std.num.min(batch, n - start)
+        let host = Vec.filled(rows * IN_DIM, 0.0f32)
+        let hv = host.view_of_mut()
+        for r in 0..rows {
+            for d in 0..IN_DIM { hv[r * IN_DIM + d] = test_x[(start + r) * IN_DIM + d] }
+        }
+        lm.xb.copy_from(hv)?
+        forward_device(lm, rows)?
+        lm.logits.copy_to(mut logits_host)?
+        for r in 0..rows {
+            let base = r * CLASSES
+            let best: u64 = 0u64
+            let bestv = logits_host[base]
+            for c in 1..CLASSES {
+                let v = logits_host[base + c]
+                if v > bestv {
+                    bestv = v
+                    best = c
+                }
+            }
+            if best == test_y[start + r] { correct += 1u64 }
+        }
+    }
+    correct
+}
+
+/// Run the GPU MNIST MLP for `epochs` epochs. Returns 0 on success.
+pub fn run_mnist(epochs: u64, data_dir: str, limit_batches: u64) -> u8
+    needs { cuda.Driver, cuda.Cublas, cuda.Nvrtc, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { cuda.Error, std.sys.IoError, std.Malformed } {
+    let dev_name = cuda.device_name(0i32)?
+    let ctx = cuda.context_create()?
+    defer cuda.context_destroy(ctx)
+    let kernels = Kernels.new()?
+    let handle = cuda.cublas_handle_create()?
+    defer cuda.cublas_handle_destroy(handle)
+
+    let (w1, b1, w2, b2) = load_init(std.path.join(data_dir, "init.bin"))?
+    let (train_x, train_n) = load_images(std.path.join(data_dir, "train-images-idx3-ubyte"))?
+    let (train_y, _) = load_labels(std.path.join(data_dir, "train-labels-idx1-ubyte"))?
+    let (test_x, test_n) = load_images(std.path.join(data_dir, "t10k-images-idx3-ubyte"))?
+    let (test_y, _) = load_labels(std.path.join(data_dir, "t10k-labels-idx1-ubyte"))?
+    let lm = GpuMlp.new(kernels, handle, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())?
+    defer lm.free()
+
+    std.sys.Stdio.write_out("device: $dev_name\n")?
+    std.sys.Stdio.write_out("train=$train_n test=$test_n batch=64 epochs=$epochs\n")?
+    let rng = std.rand.seeded(0u64)
+    let global_step: u64 = 0u64
+    let t_all = std.perf.now_ns()
+    for epoch in 0..epochs {
+        let order = Vec.with_capacity(train_n)
+        for i in 0..train_n { order.push(i) }
+        rng.shuffle(mut order.view_of_mut())
+        let t0 = std.perf.now_ns()
+        let mean_loss = lm.train_epoch(train_x.view_of(), train_y.view_of(), order.view_of(), 64u64, global_step, limit_batches)?
+        // one epoch is 60000/64 = 938 batches, each one AdamW step
+        global_step += (train_n + 63u64) / 64u64
+        let train_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        let t1 = std.perf.now_ns()
+        let correct = lm.eval_accuracy(test_x.view_of(), test_y.view_of(), test_n, 1000u64)?
+        let eval_ms = (std.perf.now_ns() - t1) / 1_000_000u64
+        let acc = correct.to_f32() * 100.0f32 / test_n.to_f32()
+        std.sys.Stdio.write_out("epoch ${epoch + 1}/$epochs loss=$mean_loss test_acc=${acc}% train_ms=$train_ms eval_ms=$eval_ms\n")?
+    }
+    let total_ms = (std.perf.now_ns() - t_all) / 1_000_000u64
+    std.sys.Stdio.write_out("total_ms=$total_ms\n")?
+    0
+}

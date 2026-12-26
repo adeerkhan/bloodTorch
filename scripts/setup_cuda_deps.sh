@@ -31,6 +31,23 @@ for f in "$nvrtc_dir"/libnvrtc*; do
     ln -sf "$f" "$deps/$base"
 done
 ln -sf "$nvrtc_dir/libnvrtc.so.12" "$deps/libnvrtc.so"
+cublas_dir="${CUBLAS_LIB_DIR:-}"
+if [ -z "$cublas_dir" ]; then
+    for d in "$HOME/.local/lib/python3.15/site-packages/nvidia/cublas/lib" \
+             "$HOME/.local/lib/python3.14/site-packages/nvidia/cublas/lib" \
+             "$HOME/.local/lib/python3.13/site-packages/nvidia/cublas/lib" \
+             "$HOME/.local/lib/python3.12/site-packages/nvidia/cublas/lib"; do
+        if [ -f "$d/libcublas.so.12" ]; then cublas_dir="$d"; break; fi
+    done
+fi
+if [ -n "$cublas_dir" ] && [ -f "$cublas_dir/libcublas.so.12" ]; then
+    for f in "$cublas_dir"/libcublas*; do
+        [ -e "$f" ] || continue
+        base=$(basename "$f")
+        ln -sf "$f" "$deps/$base"
+    done
+    ln -sf "$cublas_dir/libcublas.so.12" "$deps/libcublas.so"
+fi
 if [ "${1:-}" = "--eval" ]; then
     echo "export LIBRARY_PATH=\"$deps:\${LIBRARY_PATH:-}\""
     echo "export LD_LIBRARY_PATH=\"$deps:\${LD_LIBRARY_PATH:-}\""

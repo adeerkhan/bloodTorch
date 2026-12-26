@@ -1,0 +1,213 @@
+/// GPU MLP checks: cuBLAS forward and one full training step (forward, loss,
+/// backward matmuls, bias gradients, ReLU backward, AdamW) against a scalar CPU
+/// reference on the same small batch.
+namespace cuda_demo.tests
+
+priv fn fill(mut sink: Vec<f32>, n: u64, mul: f32) {
+    for i in 0..n { sink.push(std.f32.sin(i.to_f32() * mul) * 0.05f32) }
+}
+
+priv fn cpu_reference_logits(
+    w1: [f32],
+    b1: [f32],
+    w2: [f32],
+    b2: [f32],
+    x: [f32],
+    rows: u64,
+) -> Vec<f32> {
+    let out = Vec.filled(rows * 10u64, 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        let h = Vec.filled(128u64, 0.0f32)
+        let hv = h.view_of_mut()
+        for o in 0..128u64 {
+            let acc: f32 = b1[o]
+            for j in 0..784u64 { acc += x[r * 784u64 + j] * w1[j * 128u64 + o] }
+            hv[o] = if acc > 0.0f32 { acc } else { 0.0f32 }
+        }
+        for c in 0..10u64 {
+            let acc: f32 = b2[c]
+            for o in 0..128u64 { acc += hv[o] * w2[o * 10u64 + c] }
+            ov[r * 10u64 + c] = acc
+        }
+    }
+    out
+}
+
+test "GPU MLP forward matches scalar CPU logits" {
+    provide { cuda.Driver, cuda.Cublas, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let kernels = cuda_demo.Kernels.new()?
+        let handle = cuda.cublas_handle_create()?
+        defer cuda.cublas_handle_destroy(handle)
+        let w1: Vec<f32> = []
+        let b1: Vec<f32> = []
+        let w2: Vec<f32> = []
+        let b2: Vec<f32> = []
+        fill(mut w1, 784u64 * 128u64, 0.013f32)
+        fill(mut b1, 128u64, 0.11f32)
+        fill(mut w2, 128u64 * 10u64, 0.017f32)
+        fill(mut b2, 10u64, 0.19f32)
+        let lm = cuda_demo.GpuMlp.new(kernels, handle, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())?
+        defer lm.free()
+        let rows: u64 = 4u64
+        let x: Vec<f32> = []
+        fill(mut x, rows * 784u64, 0.007f32)
+        cuda_demo.gather_rows(mut lm, x.view_of(), [], 0u64, rows)?
+        cuda_demo.forward_device(lm, rows)?
+        let got = Vec.filled(rows * 10u64, 0.0f32)
+        lm.logits.copy_to(mut got.view_of_mut())?
+        let want = cpu_reference_logits(w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of(), x.view_of(), rows)
+        for i in 0..rows * 10u64 {
+            assert (got.view_of()[i] - want.view_of()[i]).abs() < 1e-3f32
+        }
+    }
+}
+
+test "GPU MLP one AdamW step matches scalar CPU gradients and update" {
+    provide { cuda.Driver, cuda.Cublas, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let kernels = cuda_demo.Kernels.new()?
+        let handle = cuda.cublas_handle_create()?
+        defer cuda.cublas_handle_destroy(handle)
+        let w1: Vec<f32> = []
+        let b1: Vec<f32> = []
+        let w2: Vec<f32> = []
+        let b2: Vec<f32> = []
+        fill(mut w1, 784u64 * 128u64, 0.013f32)
+        fill(mut b1, 128u64, 0.11f32)
+        fill(mut w2, 128u64 * 10u64, 0.017f32)
+        fill(mut b2, 10u64, 0.19f32)
+        let lm = cuda_demo.GpuMlp.new(kernels, handle, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())?
+        defer lm.free()
+        let rows: u64 = 4u64
+        let x: Vec<f32> = []
+        fill(mut x, rows * 784u64, 0.007f32)
+        let y: Vec<u64> = [1u64, 4u64, 7u64, 2u64]
+        cuda_demo.gather_rows(mut lm, x.view_of(), [], 0u64, rows)?
+        let logits_host = Vec.filled(rows * 10u64, 0.0f32)
+        let dlogits_host = Vec.filled(rows * 10u64, 0.0f32)
+        let loss = lm.loss_backward(rows, 0u64, y.view_of(), [], mut logits_host.view_of_mut(), mut dlogits_host.view_of_mut(), 0u64)?
+
+        // CPU reference: forward, CE loss, backward, AdamW step 1.
+        let logits = cpu_reference_logits(w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of(), x.view_of(), rows)
+        let lv = logits.view_of()
+        let want_loss: f32 = 0.0f32
+        let dl = Vec.filled(rows * 10u64, 0.0f32)
+        let dlv = dl.view_of_mut()
+        let inv_rows = 1.0f32 / rows.to_f32()
+        for r in 0..rows {
+            let base = r * 10u64
+            let mx: f32 = lv[base]
+            for c in 1..10u64 {
+                if lv[base + c] > mx { mx = lv[base + c] }
+            }
+            let sum: f32 = 0.0f32
+            for c in 0..10u64 {
+                let e = std.f32.exp(lv[base + c] - mx)
+                dlv[base + c] = e
+                sum += e
+            }
+            want_loss += (mx + std.f32.ln(sum)) - lv[base + y[r]]
+            let inv = 1.0f32 / sum
+            for c in 0..10u64 {
+                let one: f32 = if c == y[r] { 1.0f32 } else { 0.0f32 }
+                dlv[base + c] = (dlv[base + c] * inv - one) * inv_rows
+            }
+        }
+        want_loss = want_loss * inv_rows
+        assert (loss - want_loss).abs() < 1e-3f32
+
+        // CPU grads
+        let h = Vec.filled(rows * 128u64, 0.0f32)
+        let hv = h.view_of_mut()
+        for r in 0..rows {
+            for o in 0..128u64 {
+                let acc: f32 = b1[o]
+                for j in 0..784u64 { acc += x[r * 784u64 + j] * w1[j * 128u64 + o] }
+                hv[r * 128u64 + o] = if acc > 0.0f32 { acc } else { 0.0f32 }
+            }
+        }
+        let dw2 = Vec.filled(128u64 * 10u64, 0.0f32)
+        let dw2v = dw2.view_of_mut()
+        let db2 = Vec.filled(10u64, 0.0f32)
+        let db2v = db2.view_of_mut()
+        for o in 0..128u64 {
+            for c in 0..10u64 {
+                let acc: f32 = 0.0f32
+                for r in 0..rows { acc += hv[r * 128u64 + o] * dlv[r * 10u64 + c] }
+                dw2v[o * 10u64 + c] = acc
+            }
+        }
+        for r in 0..rows {
+            for c in 0..10u64 { db2v[c] += dlv[r * 10u64 + c] }
+        }
+        let dz = Vec.filled(rows * 128u64, 0.0f32)
+        let dzv = dz.view_of_mut()
+        for r in 0..rows {
+            for o in 0..128u64 {
+                let dh: f32 = 0.0f32
+                for c in 0..10u64 { dh += dlv[r * 10u64 + c] * w2[o * 10u64 + c] }
+                let pre: f32 = b1[o]
+                for j in 0..784u64 { pre += x[r * 784u64 + j] * w1[j * 128u64 + o] }
+                dzv[r * 128u64 + o] = if pre > 0.0f32 { dh } else { 0.0f32 }
+            }
+        }
+        let dw1 = Vec.filled(784u64 * 128u64, 0.0f32)
+        let dw1v = dw1.view_of_mut()
+        let db1 = Vec.filled(128u64, 0.0f32)
+        let db1v = db1.view_of_mut()
+        for j in 0..784u64 {
+            for o in 0..128u64 {
+                let acc: f32 = 0.0f32
+                for r in 0..rows { acc += x[r * 784u64 + j] * dzv[r * 128u64 + o] }
+                dw1v[j * 128u64 + o] = acc
+            }
+        }
+        for r in 0..rows {
+            for o in 0..128u64 { db1v[o] += dzv[r * 128u64 + o] }
+        }
+        // AdamW first step: m = (1-b1) g, v = (1-b2) g^2, bc1 = 1-b1, bc2 = 1-b2
+        let gpu_w1 = lm.params[0].to_host()?
+        let gpu_b1 = lm.params[1].to_host()?
+        let gpu_w2 = lm.params[2].to_host()?
+        let gpu_b2 = lm.params[3].to_host()?
+        let beta1 = 0.9f32
+        let beta2 = 0.999f32
+        let bc1 = 1.0f32 - beta1
+        let bc2 = 1.0f32 - beta2
+        let lr = 0.001f32
+        let eps = 1.0e-8f32
+        let wd = 0.01f32
+        for i in [0u64, 123u64, 9999u64, 100351u64] {
+            let g = dw1v[i]
+            let m = (1.0f32 - beta1) * g
+            let v = (1.0f32 - beta2) * g * g
+            let want = w1[i] * (1.0f32 - lr * wd) - lr * (m / bc1) / (std.f32.sqrt(v / bc2) + eps)
+            assert (gpu_w1.view_of()[i] - want).abs() < 1e-4f32
+        }
+        for i in [0u64, 7u64, 127u64] {
+            let g = db1v[i]
+            let m = (1.0f32 - beta1) * g
+            let v = (1.0f32 - beta2) * g * g
+            let want = b1[i] * (1.0f32 - lr * wd) - lr * (m / bc1) / (std.f32.sqrt(v / bc2) + eps)
+            assert (gpu_b1.view_of()[i] - want).abs() < 1e-4f32
+        }
+        for i in [0u64, 17u64, 1279u64] {
+            let g = dw2v[i]
+            let m = (1.0f32 - beta1) * g
+            let v = (1.0f32 - beta2) * g * g
+            let want = w2[i] * (1.0f32 - lr * wd) - lr * (m / bc1) / (std.f32.sqrt(v / bc2) + eps)
+            assert (gpu_w2.view_of()[i] - want).abs() < 1e-4f32
+        }
+        for i in 0..10u64 {
+            let g = db2v[i]
+            let m = (1.0f32 - beta1) * g
+            let v = (1.0f32 - beta2) * g * g
+            let want = b2[i] * (1.0f32 - lr * wd) - lr * (m / bc1) / (std.f32.sqrt(v / bc2) + eps)
+            assert (gpu_b2.view_of()[i] - want).abs() < 1e-4f32
+        }
+    }
+}

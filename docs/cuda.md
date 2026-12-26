@@ -25,8 +25,12 @@ compiles CUDA C at run time with NVRTC and launches it with the CUDA driver API.
 | `cuda/package.blood` | FFI symbol list and `linux: Link { libs: ["cuda", "nvrtc"] }` |
 | `cuda/driver.blood` | `extern service Driver` (cuInit, cuDeviceGet/Name/Attribute, cuCtxCreate/Destroy, cuModuleLoadData/GetFunction, cuMemAlloc/Free, cuMemcpyHtoD/DtoH, cuLaunchKernel, cuCtxSynchronize, malloc/free) and `extern service Nvrtc` (nvrtcCreateProgram, nvrtcCompileProgram, nvrtcGetProgramLog*, nvrtcGetCUBIN*, nvrtcDestroyProgram), plus safe wrappers: `context_create`, `device_name`, `device_compute_capability`, `arch_option`, `compile_cubin`, `module_load`, `function_get`, `mem_alloc`, `mem_free`, `copy_htod_f32`, `copy_dtoh_f32`, `launch` |
 | `cuda/matmul.blood` | CUDA C source for two tiled f32 matmul kernels (`matmul64`: 64×64 block tile, 16×16 threads, 4×4 per thread; `matmul32`: 32×32 tile, 2×2 per thread), `Matmul.new()` (NVRTC → CUBIN → module → function), `Matmul.run` (copies + launch + sync) and `Matmul.run_device_only` (repeated launches without copies) |
-| `cuda/cuda_tests.blood` | 4 tests: device info/arch; NVRTC compile + simple `scale` kernel; `matmul32` vs scalar reference; `matmul64` vs scalar reference |
-| `cuda_demo/main.blood` | Standalone demo: builds both kernels, verifies against CPU, prints CPU vs parallel-CPU vs GPU timings |
+| `cuda/device.blood` | `DeviceTensor` (allocate once, `from_host`, `to_host`, `copy_from`, `copy_to`, `free`) for device-resident buffers |
+| `cuda/cublas.blood` | `extern service Cublas` (`cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasSgemm_v2`) and row-major wrappers `sgemm_nn`, `sgemm_tn`, `sgemm_nt` (tested against scalar references) |
+| `cuda/cuda_tests.blood` | 6 tests: device info/arch; NVRTC compile + simple `scale` kernel; `matmul32`; `matmul64`; `DeviceTensor` round trip; cuBLAS NN/TN/NT vs scalar references |
+| `cuda_demo/main.blood` | Standalone demo: `cuda_demo` runs the matmul demo (NVRTC kernels, cuBLAS, CPU), `cuda_demo mnist [epochs] [limit_batches]` runs GPU MNIST MLP training |
+| `cuda_demo/mnist.blood` | Full GPU MNIST MLP training: cuBLAS for all matrix products, NVRTC kernels for bias/ReLU/colsum/AdamW, 784-128-10, batch 64, AdamW lr 1e-3 wd 0.01 |
+| `cuda_demo/mnist_tests.blood` | 2 tests: GPU MLP forward logits and one complete AdamW step (forward, backward matmuls, bias grads, ReLU backward, AdamW) vs a scalar CPU reference |
 
 `launch` takes a `[u64]` of kernel arguments (device pointers, integers, or `f32`
 bit patterns) and builds the `void** kernelParams` array the driver expects in
@@ -40,7 +44,8 @@ into `launch` through `needs`; the `torch` package itself remains unsafe-free.
 export PATH="$HOME/.blood/bin:$PATH"
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"   # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test cuda/                                  # 4 CUDA tests (needs the env above)
+blood test cuda/                                  # 6 CUDA tests (needs the env above)
+blood test cuda_demo/                             # 2 GPU MLP tests
 blood build --release cuda_demo.main -o /tmp/cuda_demo
 LD_LIBRARY_PATH="$PWD/.deps/cuda/lib:${LD_LIBRARY_PATH:-}" /tmp/cuda_demo
 ```
@@ -54,12 +59,19 @@ requirement, recorded as a finding because a workspace test run links everything
 `cuda_demo` (`results/cuda_matmul.txt`), RTX 5060 Laptop, `sm_120`,
 inputs from sin/cos, `max_err` against CPU `torch.matmul_f32`:
 
-| Shape | max err | CPU 1t | CPU par | GPU end-to-end (copies + launch + sync) | GPU device-only |
-|---|---|---:|---:|---:|---:|
-| 64x784x128 | 0.0 | 0.151 ms / 85 GF/s | 0.146 ms / 88 GF/s | 0.182 ms / 71 GF/s | 0.039 ms / 328 GF/s |
-| 784x64x128 | 0.0 | 0.135 ms / 95 GF/s | 0.126 ms / 102 GF/s | 0.307 ms / 42 GF/s | 0.0048 ms / 2663 GF/s |
-| 512³ | 0.0 | 2.86 ms / 94 GF/s | 0.636 ms / 422 GF/s | 0.585 ms / 459 GF/s | 0.065 ms / 4141 GF/s |
-| 1024³ | 0.0 | 24.87 ms / 86 GF/s | 4.28 ms / 502 GF/s | 2.60 ms / 827 GF/s | 0.421 ms / 5103 GF/s |
+Latest run (`results/cuda_matmul.txt`, `cuda_demo`), all with `max_err=0.0`
+against CPU:
+
+| Shape | CPU 1t | CPU par (28t) | GPU e2e | GPU device-only | cuBLAS device-only |
+|---|---:|---:|---:|---:|---:|
+| 64x784x128 | 0.203 ms / 63 GF/s | 0.129 ms / 100 GF/s | 0.123 ms / 104 GF/s | 0.074 ms / 173 GF/s | 0.0166 ms / 775 GF/s |
+| 784x64x128 | 0.160 ms / 80 GF/s | 0.143 ms / 90 GF/s | 0.126 ms / 102 GF/s | 0.0050 ms / 2557 GF/s | 0.0123 ms / 1048 GF/s |
+| 512³ | 3.57 ms / 75 GF/s | 0.647 ms / 415 GF/s | 1.119 ms / 240 GF/s | 0.0827 ms / 3247 GF/s | 0.154 ms / 1742 GF/s |
+| 1024³ | 29.13 ms / 74 GF/s | 3.74 ms / 574 GF/s | 3.12 ms / 688 GF/s | 0.712 ms / 3015 GF/s | 1.345 ms / 1596 GF/s |
+
+An earlier run of the same binary took 0.421 ms (5103 GF/s) on 1024³ and 0.585 ms
+end-to-end for 512³: GPU clock/thermal state moves absolute numbers by ~1.5-2x.
+Always compare cells inside one run.
 
 Reading:
 
@@ -89,12 +101,49 @@ Reading:
    kernel library (memory management, streams, kernels for all Tape ops,
    cuBLAS/cuDNN bindings, a PyTorch GPU baseline with a cu13x wheel).
 
-## 6. Next CUDA steps
+## 6. What remains
 
-1. Device-resident `Tensor`/`DeviceTensor` type in `cuda` (allocation, copy once,
-   reuse), streams and asynchronous copies.
-2. Vectorized loads (`float4`), double-buffered shared memory, register tiling;
-   compare against `cuBLAS` `cublasSgemm` (bind through FFI) on the same shapes.
-3. Kernel set for the Tape ops needed by MNIST/char-LM (linear, ReLU/SiLU,
-   softmax, cross-entropy, layer norm, AdamW) and a GPU training demo.
-4. Install a cu130 PyTorch wheel for a PyTorch GPU baseline.
+1. Streams and asynchronous copies; overlap host transfers with kernels.
+2. Vectorized loads (`float4`), double-buffered shared memory and wider register
+   tiling in our NVRTC kernels (cuBLAS still wins on small shapes; our kernel wins
+   on 512³/1024³ device-only in the measured run).
+3. A GPU backend for the generic `torch.Tape` (so `demos/char_lm.blood`,
+   `demos/flow2d.blood` etc. can switch devices), plus GPU kernels for softmax,
+   layer norm, RoPE and cross-entropy.
+4. A GPU char-LM/MNIST benchmark against PyTorch GPU once a cu130+ PyTorch wheel
+   is installed (the local cu126 wheel has no sm_120 kernels).
+
+## 7. GPU MNIST MLP training in Blood
+
+`cuda_demo mnist [epochs] [limit_batches]` trains 784-128-10 ReLU MLP a batch of
+64, AdamW (lr 1e-3, wd 0.01), all matrix products on the GPU through cuBLAS and all
+element-wise work through NVRTC-compiled CUDA kernels:
+
+- forward: `sgemm_nn` (x@w1), `bias_relu_fwd` (z1+b1, ReLU), `sgemm_nn` (h@w2),
+  `bias_fwd` (z2+b2)
+- loss and dlogits: on the host over 64x10 logits (640 floats), then copied back
+- backward: `sgemm_tn` (dw2 = h^T @ dlogits), `sgemm_nt` (dh1 = dlogits @ w2^T),
+  `relu_bwd` (dz1), `sgemm_tn` (dw1 = x^T @ dz1), `colsum` (db2, db1)
+- optimizer: `adamw` kernel over all 4 parameter tensors
+
+The data and init are the same as `demos/mnist.blood --bend-init` (BendTorch's
+`data/mnist/init.bin`, same seeded shuffle `std.rand.seeded(0)`); the PyTorch twin
+is in `scripts/cuda_mnist_compare.py`.
+
+| engine | train ms (1 epoch) | loss | test acc |
+|---|---:|---:|---:|
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 214 | 0.3395316 | 94.10% |
+| Blood CPU parallel (28t PoolTasks) | 942 | 0.3394596 | 94.11% |
+| PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
+
+GPU evaluation (10k test rows) takes 10 ms. GPU training is 4.4x faster than the
+28-thread Blood CPU run on this small MLP; the remaining cost is dominated by
+per-batch host transfers and launch latency (938 batches).
+
+The two `cuda_demo` tests check GPU forward logits and one full AdamW step against
+a scalar CPU reference (both pass). During development, comparing the 10-batch
+mean loss against PyTorch caught a real bug in our demo: the Adam bias-correction
+step index was not incremented per batch (`start_step` instead of
+`start_step + bi`), which made the first GPU epoch drift to 93.59% accuracy; after
+the fix the 10-batch mean loss matched PyTorch to 7 digits (2.08515) and the full
+epoch matched CPU (94.10% vs 94.11%).

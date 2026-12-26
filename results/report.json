@@ -1,0 +1,113 @@
+{
+  "project": "bloodTorch",
+  "generated_at": "2026-12-26T16:51:31.709330+00:00",
+  "git": {
+    "commit": "cd8d108",
+    "branch": "master"
+  },
+  "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
+  "machine": {
+    "platform": "Linux-7.3.10-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "processor": "",
+    "python": "3.15.3",
+    "cpus": 28
+  },
+  "evidence": [
+    {
+      "file": "bendtorch_mnist_twin.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "BendTorch MNIST twin (4 optimizers, batch sizes, invalid args, full epoch)",
+      "command": "python3 scripts/mnist_twin_compare.py",
+      "last_line": "mnist twin: PASS"
+    },
+    {
+      "file": "bendtorch_tiny_twin.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "BendTorch two-layer Llama twin (grads, 20 AdamW steps vs f32/f64, generation, checkpoint)",
+      "command": "python3 scripts/tiny_twin_compare.py",
+      "last_line": "tiny twin: PASS"
+    },
+    {
+      "file": "flow2d_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab flow-2d twin vs PyTorch and Bend-lab record",
+      "command": "python3 scripts/flow2d_compare.py 6000",
+      "last_line": "flow-2d twin: PASS"
+    },
+    {
+      "file": "classical_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab classical tasks (cancer-knn, wine-pca, iris-mlp, wine-kmeans, cancer-naive-bayes, iris-crossval)",
+      "command": "python3 scripts/classical_compare.py",
+      "last_line": "classical twins: PASS"
+    },
+    {
+      "file": "char_lm_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Generic 2-layer causal char transformer twin vs PyTorch",
+      "command": "python3 scripts/char_lm_compare.py",
+      "last_line": "char_lm twin: PASS"
+    },
+    {
+      "file": "diffusion_digits_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab diffusion-digits twin vs NumPy and Bend record",
+      "command": "python3 scripts/diffusion_digits_compare.py",
+      "last_line": "diffusion-digits twin: PASS"
+    },
+    {
+      "file": "looped_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab looped transformer port: grads, 20 steps, 2000-step plain/looped + eval-all vs PyTorch",
+      "command": "python3 scripts/looped_compare.py --full",
+      "last_line": "looped transformer twin: PASS"
+    },
+    {
+      "file": "bench_compare.md",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "Blood vs PyTorch/NumPy kernel benchmarks (fresh-process thread configs)",
+      "command": "python3 scripts/bench_compare.py",
+      "last_line": "Torch default threads=20; Python torch measurements in fresh processes (see docstring)."
+    },
+    {
+      "file": "mnist_compare.md",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default",
+      "command": "python3 scripts/mnist_compare.py",
+      "last_line": "| batch=256 | PyTorch default | 1604 | 93.56% | 0.4435 |"
+    },
+    {
+      "file": "cuda_matmul.txt",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "CUDA matmul demo: NVRTC kernels vs cuBLAS vs CPU (Blood/parallel)",
+      "command": "LD_LIBRARY_PATH=.deps/cuda/lib .../cuda_demo",
+      "last_line": "shape=1024x1024x1024 max_err=0.0 cpu_ms=29.130988 cpu_gflops=73.71818793101009 par_ms=3.741951 par_gflops=573.8941124563096 gpu_ms=3.119768 gpu_gflops=688.3472258193558 gpu_device_ms=0.7122284 gpu_device_gflops=3015.1614959470867 cublas_ms=1.34535375 cublas_gflops=1596.2222932072698"
+    },
+    {
+      "file": "cuda_mnist_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs CPU Blood and PyTorch",
+      "command": "python3 scripts/cuda_mnist_compare.py",
+      "last_line": "cuda mnist: PASS"
+    },
+    {
+      "file": "profile_mnist.txt",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "blood profile fallback (libprof.so) hot functions and static findings",
+      "command": "PROF_DIR=/tmp/opencode/prof blood profile --release --lines demos.main -- --epochs 1 --bend-init --data data/bendtorch/mnist",
+      "last_line": "  ... (+10 more; pass --json for full list)"
+    }
+  ]
+}

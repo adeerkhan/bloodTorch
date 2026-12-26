@@ -34,11 +34,15 @@ Package {
             "nvrtcGetCUBINSize",
             "nvrtcGetCUBIN",
             "nvrtcDestroyProgram",
+            "cublasCreate_v2",
+            "cublasDestroy_v2",
+            "cublasSetStream_v2",
+            "cublasSgemm_v2",
             "malloc",
             "free"
         ]
         linux: Link {
-            libs: ["cuda", "nvrtc"]
+            libs: ["cuda", "nvrtc", "cublas"]
         }
     }
 }

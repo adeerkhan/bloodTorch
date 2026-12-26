@@ -11,6 +11,8 @@ priv struct Config {
     seed: u64 = 0
     train_limit: u64 = 0
     parallel: bool = true
+    bend_init: bool = false
+    wd: f32 = 0.0f32
 }
 
 priv fn parse_args(args: [str]) -> Config {
@@ -42,6 +44,13 @@ priv fn parse_args(args: [str]) -> Config {
             i += 1
         } else if a == "--seq" {
             cfg.parallel = false
+        } else if a == "--bend-init" {
+            cfg.bend_init = true
+            cfg.wd = 0.01f32
+        } else if a == "--wd" && i + 1 < args.len() {
+            let parsed = std.num.parse_f64(args[i + 1]) ?? cfg.wd.to_f64()
+            cfg.wd = parsed.to_f32()
+            i += 1
         }
         i += 1
     }
@@ -84,6 +93,44 @@ priv fn load_labels(path: str) -> (Vec<u64>, u64)
     let bv = bytes.view_of()
     for i in 0..n { out.push(bv[8u64 + i].to_u64()) }
     (out, n)
+}
+
+priv fn load_f32_file(path: str, count: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != count * 4u64 { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity(count)
+    let bv = bytes.view_of()
+    for i in 0..count {
+        let at = i * 4u64
+        let w = bv[at].to_u32()
+            | (bv[at + 1u64].to_u32() << 8u32)
+            | (bv[at + 2u64].to_u32() << 16u32)
+            | (bv[at + 3u64].to_u32() << 24u32)
+        out.push(std.f32.from_bits(w))
+    }
+    out
+}
+
+/// BendTorch's init.bin layout: w1 [128, 784], b1 [128], w2 [10, 128], b2 [10].
+/// Returns bloodTorch [784, 128] w1, b1, [128, 10] w2, b2.
+priv fn load_bend_init(path: str) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = load_f32_file(path, 101_770u64)?
+    let av = all.view_of()
+    let w1 = Vec.filled(784u64 * 128u64, 0.0f32)
+    let w1v = w1.view_of_mut()
+    for o in 0..128u64 {
+        for i in 0..784u64 { w1v[i * 128u64 + o] = av[o * 784u64 + i] }
+    }
+    let b1 = av[100_352u64..100_480u64].to_vec()
+    let w2 = Vec.filled(128u64 * 10u64, 0.0f32)
+    let w2v = w2.view_of_mut()
+    for o in 0..10u64 {
+        for i in 0..128u64 { w2v[i * 10u64 + o] = av[100_480u64 + o * 128u64 + i] }
+    }
+    let b2 = av[101_760u64..101_770u64].to_vec()
+    (w1, b1, w2, b2)
 }
 
 priv fn evaluate(
@@ -144,12 +191,26 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     let scale1 = std.f32.sqrt(2.0f32 / dim.to_f32())
     let scale2 = std.f32.sqrt(2.0f32 / hidden.to_f32())
     let tape = torch.Tape.new()
-    let w1 = tape.param(torch.init_normal_vec(mut rng, dim * hidden, scale1), [dim, hidden])?
-    let b1 = tape.param(Vec.filled(hidden, 0.0f32), [hidden])?
-    let w2 = tape.param(torch.init_normal_vec(mut rng, hidden * classes, scale2), [hidden, classes])?
-    let b2 = tape.param(Vec.filled(classes, 0.0f32), [classes])?
+    let w1: u64 = 0u64
+    let b1: u64 = 0u64
+    let w2: u64 = 0u64
+    let b2: u64 = 0u64
+    if cfg.bend_init {
+        if dim != 784u64 || hidden != 128u64 || classes != 10u64 { fail std.Malformed { at: 0 } }
+        let (iw1, ib1, iw2, ib2) = load_bend_init(std.path.join(cfg.data_dir, "init.bin"))?
+        w1 = tape.param(iw1, [dim, hidden])?
+        b1 = tape.param(ib1, [hidden])?
+        w2 = tape.param(iw2, [hidden, classes])?
+        b2 = tape.param(ib2, [classes])?
+    } else {
+        w1 = tape.param(torch.init_normal_vec(mut rng, dim * hidden, scale1), [dim, hidden])?
+        b1 = tape.param(Vec.filled(hidden, 0.0f32), [hidden])?
+        w2 = tape.param(torch.init_normal_vec(mut rng, hidden * classes, scale2), [hidden, classes])?
+        b2 = tape.param(Vec.filled(classes, 0.0f32), [classes])?
+    }
     let params = tape.params.clone()
     let adam = torch.Adam.new(cfg.lr)
+    adam.wd = cfg.wd
     adam.prepare(tape, params.view_of())
     for epoch in 0..cfg.epochs {
         let ph_gather: u64 = 0
