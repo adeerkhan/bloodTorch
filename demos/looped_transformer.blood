@@ -37,7 +37,6 @@ priv const ADAM_EPS: f32 = 1.0e-8f32
 priv const WD: f32 = 0.1f32
 priv const SEED: u64 = 12345u64
 
-@derive(Copy)
 pub struct Block {
     pub ln1: u64
     pub wq: u64
