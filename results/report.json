@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-26T16:58:38.467100+00:00",
+  "generated_at": "2026-12-26T16:58:49.806410+00:00",
   "git": {
-    "commit": "657c87f",
+    "commit": "8bbd4b9",
     "branch": "master"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",

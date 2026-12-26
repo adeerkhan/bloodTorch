@@ -2,7 +2,7 @@
 <title>bloodTorch summary</title>
 <rect width="860" height="700" rx="14" fill="#ffffff"/>
 <text x="28" y="38" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#111827">bloodTorch — evidence summary</text>
-<text x="28" y="60" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">commit 657c87f · blood 0.0.23 (#304e45c1, store vintage #ce5d0f30) · x86_64 · generated 2026-12-26T16:58:38Z</text>
+<text x="28" y="60" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">commit 8bbd4b9 · blood 0.0.23 (#304e45c1, store vintage #ce5d0f30) · x86_64 · generated 2026-12-26T16:58:49Z</text>
 <text x="28" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">Twins and suites</text>
 <circle cx="36" cy="110" r="5" fill="#15803d"/>
 <text x="52" y="114" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">BendTorch MNIST twin (4 optimizers, batch sizes, invalid args, full epoch)</text>
