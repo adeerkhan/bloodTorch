@@ -1,0 +1,100 @@
+/// First principal component of the wine dataset by power iteration, a port of
+/// Bend-lab's examples/unsupervised/pca/main.bend: standardise the 11 features,
+/// covariance matrix, 100 power iterations starting from [1..11]/norm, explained
+/// variance ratio.
+namespace demos.wine_pca
+
+priv const DIM: u64 = 11u64
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("data/bendtorch/classical/wine_train.csv")?
+    let lines = text.lines()
+    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
+    let rows = lines.len() - 1u64
+    let raw = Vec.with_capacity(rows * DIM)
+    for li in 1..lines.len() {
+        let cells = lines[li].split(",")
+        if cells.len() < DIM + 2u64 { fail std.Malformed { at: li } }
+        for j in 0..DIM {
+            raw.push((std.num.parse_f64(cells[j]) ?? 0.0f64))
+        }
+    }
+    let rv = raw.view_of()
+    let x = Vec.filled(rows * DIM, 0.0f64)
+    let xv = x.view_of_mut()
+    for j in 0..DIM {
+        let sum: f64 = 0.0
+        for i in 0..rows { sum += rv[i * DIM + j] }
+        let mu = sum / rows.to_f64()
+        let v: f64 = 0.0
+        for i in 0..rows {
+            let diff = rv[i * DIM + j] - mu
+            v += diff * diff
+        }
+        let sd = std.f64.sqrt(v / rows.to_f64())
+        for i in 0..rows {
+            xv[i * DIM + j] = (rv[i * DIM + j] - mu) / sd
+        }
+    }
+    // Covariance [11, 11] = X^T X / rows.
+    let cov = Vec.filled(DIM * DIM, 0.0f64)
+    let cv = cov.view_of_mut()
+    for i in 0..DIM {
+        for j in 0..DIM {
+            let acc: f64 = 0.0
+            for r in 0..rows {
+                acc += xv[r * DIM + i] * xv[r * DIM + j]
+            }
+            cv[i * DIM + j] = acc / rows.to_f64()
+        }
+    }
+    // Start vector [1..11] normalised.
+    let vec = Vec.with_capacity(DIM)
+    let norm0: f64 = 0.0
+    for i in 0..DIM {
+        let v = (i + 1u64).to_f64()
+        vec.push(v)
+        norm0 += v * v
+    }
+    let inv0 = 1.0f64 / std.f64.sqrt(norm0)
+    for i in 0..DIM {
+        let v = vec.view_of_mut()
+        v[i] = v[i] * inv0
+    }
+    // 100 power iterations.
+    for _ in 0..100u64 {
+        let w = Vec.filled(DIM, 0.0f64)
+        let wv = w.view_of_mut()
+        let v = vec.view_of()
+        for i in 0..DIM {
+            let acc: f64 = 0.0
+            for j in 0..DIM { acc += cv[i * DIM + j] * v[j] }
+            wv[i] = acc
+        }
+        let norm: f64 = 0.0
+        for i in 0..DIM { norm += wv[i] * wv[i] }
+        let inv = 1.0f64 / std.f64.max(std.f64.sqrt(norm), 0.000000001f64)
+        let vmut = vec.view_of_mut()
+        for i in 0..DIM { vmut[i] = wv[i] * inv }
+    }
+    // ratio = (v^T cov v) / trace(cov)
+    let v = vec.view_of()
+    let vcv: f64 = 0.0
+    for i in 0..DIM {
+        let acc: f64 = 0.0
+        for j in 0..DIM { acc += cv[i * DIM + j] * v[j] }
+        vcv += v[i] * acc
+    }
+    let tr: f64 = 0.0
+    for i in 0..DIM { tr += cv[i * DIM + i] }
+    let ratio = vcv / tr
+    std.sys.Stdio.write_out("explained variance ratio: ${ratio}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

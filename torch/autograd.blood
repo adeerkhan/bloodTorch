@@ -15,6 +15,14 @@ pub enum Op {
     CrossEntropy
     Silu
     MSE
+    Softmax
+    SoftmaxCausal
+    LayerNorm
+    GELU
+    Embedding
+    Transpose
+    RowBias
+    Attention
 }
 
 pub struct Node {
@@ -30,6 +38,8 @@ pub struct Node {
     pub param: bool = false
     pub targets: Vec<u64> = []
     pub saved: Vec<f32> = []
+    pub saved2: Vec<f32> = []
+    pub saved_dims: Vec<u64> = []
 }
 
 pub struct Tape {
@@ -220,6 +230,262 @@ pub fn Tape.tanh(mut t: Tape, a: u64) -> u64 fails { Error } {
     id
 }
 
+/// Row-wise softmax over a rank-2 tensor `[rows, cols]`. Saves the probabilities.
+pub fn Tape.softmax(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if rows == 0u64 || cols == 0u64 { fail Error.ZeroDim }
+    let probs = Vec.filled(rows * cols, 0.0f32)
+    let pv = probs.view_of_mut()
+    let xv = t.nodes[a].value.view_of()
+    for r in 0..rows {
+        let base = r * cols
+        let mx: f32 = xv[base]
+        for c in 1..cols {
+            let v = xv[base + c]
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0f32
+        for c in 0..cols {
+            let e = std.f32.exp(xv[base + c] - mx)
+            pv[base + c] = e
+            sum += e
+        }
+        let inv = 1.0f32 / sum
+        for c in 0..cols { pv[base + c] *= inv }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let value = probs.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Softmax, a, value, shape, saved: probs })
+    id
+}
+
+/// Causal row-wise softmax over `[batch * seq_len, seq_len]`: row `r` allows columns
+/// `0..=(r % seq_len)` and sets later columns to probability 0.
+pub fn Tape.softmax_causal(mut t: Tape, a: u64, seq_len: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if seq_len == 0u64 || cols != seq_len { fail Error.BadShape }
+    if rows == 0u64 { fail Error.ZeroDim }
+    let probs = Vec.filled(rows * cols, 0.0f32)
+    let pv = probs.view_of_mut()
+    let xv = t.nodes[a].value.view_of()
+    for r in 0..rows {
+        let base = r * cols
+        let limit = (r % seq_len) + 1u64
+        let mx: f32 = xv[base]
+        for c in 1..limit {
+            let v = xv[base + c]
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0f32
+        for c in 0..limit {
+            let e = std.f32.exp(xv[base + c] - mx)
+            pv[base + c] = e
+            sum += e
+        }
+        let inv = 1.0f32 / sum
+        for c in 0..limit { pv[base + c] *= inv }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let value = probs.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .SoftmaxCausal, a, value, shape, saved: probs })
+    id
+}
+
+/// LayerNorm over `[rows, d]` with learnable `gamma` and `beta` (`[d]` each) and `eps`.
+/// Saves the normalised input in `saved` and `1/sqrt(var + eps)` per row in `saved2`.
+pub fn Tape.layer_norm(mut t: Tape, a: u64, gamma: u64, beta: u64, eps: f32) -> u64 fails { Error } {
+    if a >= t.nodes.len() || gamma >= t.nodes.len() || beta >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let d = t.nodes[a].shape[1]
+    if t.nodes[gamma].value.len() != d || t.nodes[beta].value.len() != d { fail Error.ShapeMismatch }
+    if rows == 0u64 || d == 0u64 { fail Error.ZeroDim }
+    let xv = t.nodes[a].value.view_of()
+    let gv = t.nodes[gamma].value.view_of()
+    let bv = t.nodes[beta].value.view_of()
+    let xhat = Vec.filled(rows * d, 0.0f32)
+    let rstd = Vec.filled(rows, 0.0f32)
+    let out = Vec.filled(rows * d, 0.0f32)
+    let xhv = xhat.view_of_mut()
+    let rv = rstd.view_of_mut()
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let mean: f32 = 0.0f32
+        for c in 0..d { mean += xv[base + c] }
+        mean = mean / d.to_f32()
+        let var: f32 = 0.0f32
+        for c in 0..d {
+            let diff = xv[base + c] - mean
+            var += diff * diff
+        }
+        let rs = 1.0f32 / std.f32.sqrt(var / d.to_f32() + eps)
+        rv[r] = rs
+        for c in 0..d {
+            let xh = (xv[base + c] - mean) * rs
+            xhv[base + c] = xh
+            ov[base + c] = xh * gv[c] + bv[c]
+        }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .LayerNorm, a, b: gamma, c: beta, value: out, shape, saved: xhat, saved2: rstd })
+    id
+}
+
+/// Exact GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+pub fn Tape.gelu(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let av = t.nodes[a].value.view_of()
+    let out = Vec.filled(av.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    let inv_sqrt2 = 0.7071067811865476f32
+    for i in 0..av.len() {
+        let x = av[i]
+        ov[i] = 0.5f32 * x * (1.0f32 + std.f32.erf(x * inv_sqrt2))
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .GELU, a, value: out, shape })
+    id
+}
+
+/// Row lookup from `table[vocab, dim]` at `indices`; output shape `[indices.len(), dim]`.
+pub fn Tape.embedding(mut t: Tape, table: u64, indices: [u64]) -> u64 fails { Error } {
+    if table >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[table].shape.len() != 2 { fail Error.NotMatrix }
+    let vocab = t.nodes[table].shape[0]
+    let dim = t.nodes[table].shape[1]
+    if dim == 0u64 || indices.len() == 0u64 { fail Error.ZeroDim }
+    let tv = t.nodes[table].value.view_of()
+    let out = Vec.filled(indices.len() * dim, 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..indices.len() {
+        let tok = indices[r]
+        if tok >= vocab { fail Error.BadTarget }
+        for c in 0..dim {
+            ov[r * dim + c] = tv[tok * dim + c]
+        }
+    }
+    let shape: Vec<u64> = [indices.len(), dim]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Embedding, a: table, targets: indices.to_vec(), value: out, shape })
+    id
+}
+
+/// Transpose of a rank-2 tensor.
+pub fn Tape.transpose(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if rows == 0u64 || cols == 0u64 { fail Error.ZeroDim }
+    let out = Vec.filled(rows * cols, 0.0f32)
+    transpose_f32(t.nodes[a].value.view_of(), mut out.view_of_mut(), rows, cols)
+    let shape: Vec<u64> = [cols, rows]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Transpose, a, value: out, shape })
+    id
+}
+
+/// Add a `[cols]` bias to every row of a `[rows, cols]` tensor.
+pub fn Tape.row_bias(mut t: Tape, a: u64, bias: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || bias >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if t.nodes[bias].value.len() != cols { fail Error.ShapeMismatch }
+    if rows == 0u64 || cols == 0u64 { fail Error.ZeroDim }
+    let av = t.nodes[a].value.view_of()
+    let bv = t.nodes[bias].value.view_of()
+    let out = Vec.filled(rows * cols, 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        for c in 0..cols {
+            ov[r * cols + c] = av[r * cols + c] + bv[c]
+        }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .RowBias, a, b: bias, value: out, shape })
+    id
+}
+
+/// Multi-head causal self-attention: `q`, `k`, `v` are `[batch * seq_len, d]` with
+/// `d % heads == 0`; returns `[batch * seq_len, d]`. Scores are scaled by
+/// `1 / sqrt(d / heads)`. Saves the attention probabilities
+/// `[batch * heads * seq_len * seq_len]`.
+pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: u64, heads: u64) -> u64 fails { Error } {
+    if q >= t.nodes.len() || k >= t.nodes.len() || v >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[q].shape.len() != 2 || t.nodes[k].shape.len() != 2 || t.nodes[v].shape.len() != 2 {
+        fail Error.NotMatrix
+    }
+    let rows = batch * seq_len
+    let d = t.nodes[q].shape[1]
+    if t.nodes[q].shape[0] != rows || t.nodes[k].shape[0] != rows || t.nodes[v].shape[0] != rows {
+        fail Error.ShapeMismatch
+    }
+    if t.nodes[k].shape[1] != d || t.nodes[v].shape[1] != d { fail Error.ShapeMismatch }
+    if heads == 0u64 || d % heads != 0u64 { fail Error.ZeroDim }
+    if rows == 0u64 || d == 0u64 || seq_len == 0u64 { fail Error.ZeroDim }
+    let hd = d / heads
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let probs = Vec.filled(batch * heads * seq_len * seq_len, 0.0f32)
+    let out = Vec.filled(rows * d, 0.0f32)
+    let pv = probs.view_of_mut()
+    let ov = out.view_of_mut()
+    let qv = t.nodes[q].value.view_of()
+    let kv = t.nodes[k].value.view_of()
+    let vv = t.nodes[v].value.view_of()
+    for bi in 0..batch {
+        for hi in 0..heads {
+            for i in 0..seq_len {
+                let qrow = bi * seq_len + i
+                let qbase = qrow * d + hi * hd
+                let pbase = ((bi * heads + hi) * seq_len + i) * seq_len
+                let scores: [f32; 16] = [0.0f32; 16]
+                let mx: f32 = -1.0e30f32
+                for j in 0..=i {
+                    let krow = bi * seq_len + j
+                    let kbase = krow * d + hi * hd
+                    let dot: f32 = 0.0f32
+                    for dd in 0..hd { dot += qv[qbase + dd] * kv[kbase + dd] }
+                    let sc = dot * scale
+                    scores[j] = sc
+                    if sc > mx { mx = sc }
+                }
+                let sum: f32 = 0.0f32
+                for j in 0..=i {
+                    let e = std.f32.exp(scores[j] - mx)
+                    scores[j] = e
+                    sum += e
+                }
+                let inv = 1.0f32 / sum
+                for j in 0..=i {
+                    let p = scores[j] * inv
+                    pv[pbase + j] = p
+                    let vrow = bi * seq_len + j
+                    let vbase = vrow * d + hi * hd
+                    for dd in 0..hd { ov[qbase + dd] += p * vv[vbase + dd] }
+                }
+            }
+        }
+    }
+    // Supports seq_len <= 16 (scores are a fixed 16-element stack array).
+    let shape = t.nodes[q].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Attention, a: q, b: k, c: v, alpha: scale, value: out, shape, saved: probs, saved_dims: [batch, seq_len, heads] })
+    id
+}
+
 /// Element-wise SiLU (`x * sigmoid(x)`), saving the sigmoid for backward.
 pub fn Tape.silu(mut t: Tape, a: u64) -> u64 fails { Error } {
     if a >= t.nodes.len() { fail Error.BadShape }
@@ -317,6 +583,124 @@ priv fn seed_backward(mut t: Tape, root: u64) -> () fails { Error } {
     let rn = t.nodes[root].value.len()
     t.nodes[root].grad = Vec.filled(rn, 1.0f32)
     t.nodes[root].has_grad = true
+}
+
+priv fn softmax_backward(mut t: Tape, idx: u64, causal: bool, seq_len: u64) {
+    let a = t.nodes[idx].a
+    let rows = t.nodes[idx].shape[0]
+    let cols = t.nodes[idx].shape[1]
+    let g = t.nodes[idx].grad.clone()
+    let p = t.nodes[idx].saved.clone()
+    let dx = Vec.filled(rows * cols, 0.0f32)
+    let dxv = dx.view_of_mut()
+    for r in 0..rows {
+        let base = r * cols
+        let limit = if causal { (r % seq_len) + 1u64 } else { cols }
+        let dot: f32 = 0.0f32
+        for c in 0..limit { dot += g[base + c] * p[base + c] }
+        for c in 0..limit { dxv[base + c] = p[base + c] * (g[base + c] - dot) }
+    }
+    accum_grad(mut t, a, dx.view_of())
+}
+
+priv fn layer_norm_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let gamma = t.nodes[idx].b
+    let beta = t.nodes[idx].c
+    let rows = t.nodes[idx].shape[0]
+    let d = t.nodes[idx].shape[1]
+    let g = t.nodes[idx].grad.clone()
+    let xhat = t.nodes[idx].saved.clone()
+    let rstd = t.nodes[idx].saved2.clone()
+    let gv = t.nodes[gamma].value.clone()
+    let dx = Vec.filled(rows * d, 0.0f32)
+    let dgamma = Vec.filled(d, 0.0f32)
+    let dbeta = Vec.filled(d, 0.0f32)
+    let dxv = dx.view_of_mut()
+    let dgv = dgamma.view_of_mut()
+    let dbv = dbeta.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let rs = rstd[r]
+        let mean1: f32 = 0.0f32
+        let mean2: f32 = 0.0f32
+        for c in 0..d {
+            let xh = xhat[base + c]
+            let dy = g[base + c]
+            let dxhat = dy * gv[c]
+            mean1 += dxhat
+            mean2 += dxhat * xh
+            dgv[c] += dy * xh
+            dbv[c] += dy
+        }
+        mean1 = mean1 / d.to_f32()
+        mean2 = mean2 / d.to_f32()
+        for c in 0..d {
+            let dxhat = g[base + c] * gv[c]
+            let xh = xhat[base + c]
+            dxv[base + c] = rs * (dxhat - mean1 - xh * mean2)
+        }
+    }
+    accum_grad(mut t, a, dx.view_of())
+    accum_grad(mut t, gamma, dgamma.view_of())
+    accum_grad(mut t, beta, dbeta.view_of())
+}
+
+priv fn attention_backward_generic(mut t: Tape, idx: u64) {
+    let q = t.nodes[idx].a
+    let k = t.nodes[idx].b
+    let v = t.nodes[idx].c
+    let batch = t.nodes[idx].saved_dims[0]
+    let seq_len = t.nodes[idx].saved_dims[1]
+    let heads = t.nodes[idx].saved_dims[2]
+    let rows = batch * seq_len
+    let d = t.nodes[q].shape[1]
+    let hd = d / heads
+    let scale = t.nodes[idx].alpha
+    let g = t.nodes[idx].grad.clone()
+    let probs = t.nodes[idx].saved.clone()
+    let qv = t.nodes[q].value.clone()
+    let kv = t.nodes[k].value.clone()
+    let vv = t.nodes[v].value.clone()
+    let dq = Vec.filled(rows * d, 0.0f32)
+    let dk = Vec.filled(rows * d, 0.0f32)
+    let dv = Vec.filled(rows * d, 0.0f32)
+    let dqv = dq.view_of_mut()
+    let dkv = dk.view_of_mut()
+    let dvv = dv.view_of_mut()
+    for bi in 0..batch {
+        for hi in 0..heads {
+            for i in 0..seq_len {
+                let qrow = bi * seq_len + i
+                let qbase = qrow * d + hi * hd
+                let pbase = ((bi * heads + hi) * seq_len + i) * seq_len
+                let dp: [f32; 16] = [0.0f32; 16]
+                let dotp: f32 = 0.0f32
+                for j in 0..=i {
+                    let vrow = bi * seq_len + j
+                    let vbase = vrow * d + hi * hd
+                    let s: f32 = 0.0f32
+                    for dd in 0..hd { s += g[qbase + dd] * vv[vbase + dd] }
+                    dp[j] = s
+                    dotp += probs[pbase + j] * s
+                }
+                for j in 0..=i {
+                    let p = probs[pbase + j]
+                    let ds = p * (dp[j] - dotp) * scale
+                    let krow = bi * seq_len + j
+                    let kbase = krow * d + hi * hd
+                    for dd in 0..hd {
+                        dqv[qbase + dd] += ds * kv[kbase + dd]
+                        dkv[kbase + dd] += ds * qv[qbase + dd]
+                        dvv[kbase + dd] += p * g[qbase + dd]
+                    }
+                }
+            }
+        }
+    }
+    accum_grad(mut t, q, dq.view_of())
+    accum_grad(mut t, k, dk.view_of())
+    accum_grad(mut t, v, dv.view_of())
 }
 
 /// Backpropagate every op except `Matmul` and `Linear`. Returns false for those two.
@@ -436,6 +820,86 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
                 ov[i] = (pv[i] - tv[i]) * scale
             }
             accum_grad(mut t, a, ov)
+            true
+        }
+        .Softmax => {
+            let rows = t.nodes[idx].shape[0]
+            let cols = t.nodes[idx].shape[1]
+            let _ = rows
+            softmax_backward(mut t, idx, false, cols)
+            true
+        }
+        .SoftmaxCausal => {
+            let seq_len = t.nodes[idx].shape[1]
+            softmax_backward(mut t, idx, true, seq_len)
+            true
+        }
+        .LayerNorm => {
+            layer_norm_backward(mut t, idx)
+            true
+        }
+        .GELU => {
+            let a = t.nodes[idx].a
+            let g = t.nodes[idx].grad.clone()
+            let av = t.nodes[a].value.clone()
+            let out = Vec.filled(g.len(), 0.0f32)
+            let ov = out.view_of_mut()
+            let inv_sqrt2 = 0.7071067811865476f32
+            let inv_sqrt_2pi = 0.3989422804014327f32
+            for i in 0..g.len() {
+                let x = av[i]
+                let cdf = 0.5f32 * (1.0f32 + std.f32.erf(x * inv_sqrt2))
+                let pdf = inv_sqrt_2pi * std.f32.exp(-0.5f32 * x * x)
+                ov[i] = g[i] * (cdf + x * pdf)
+            }
+            accum_grad(mut t, a, ov)
+            true
+        }
+        .Embedding => {
+            let table = t.nodes[idx].a
+            let dim = t.nodes[idx].shape[1]
+            let g = t.nodes[idx].grad.clone()
+            let ids = t.nodes[idx].targets.clone()
+            let dtable = Vec.filled(t.nodes[table].value.len(), 0.0f32)
+            let dtv = dtable.view_of_mut()
+            for r in 0..ids.len() {
+                let tok = ids[r]
+                for c in 0..dim {
+                    dtv[tok * dim + c] += g[r * dim + c]
+                }
+            }
+            accum_grad(mut t, table, dtable.view_of())
+            true
+        }
+        .Transpose => {
+            let a = t.nodes[idx].a
+            let rows = t.nodes[idx].shape[1]
+            let cols = t.nodes[idx].shape[0]
+            let g = t.nodes[idx].grad.clone()
+            let da = Vec.filled(g.len(), 0.0f32)
+            transpose_f32(g.view_of(), mut da.view_of_mut(), rows, cols)
+            accum_grad(mut t, a, da.view_of())
+            true
+        }
+        .RowBias => {
+            let a = t.nodes[idx].a
+            let bias = t.nodes[idx].b
+            let rows = t.nodes[idx].shape[0]
+            let cols = t.nodes[idx].shape[1]
+            let g = t.nodes[idx].grad.clone()
+            let db = Vec.filled(cols, 0.0f32)
+            let dbv = db.view_of_mut()
+            for r in 0..rows {
+                for c in 0..cols {
+                    dbv[c] += g[r * cols + c]
+                }
+            }
+            accum_grad(mut t, a, g.view_of())
+            accum_grad(mut t, bias, dbv)
+            true
+        }
+        .Attention => {
+            attention_backward_generic(mut t, idx)
             true
         }
         .Matmul => false,

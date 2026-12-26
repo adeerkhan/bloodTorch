@@ -1,0 +1,261 @@
+/// A 2-layer causal character transformer on Tiny Shakespeare, built from the
+/// generic Tape ops (`embedding`, `layer_norm`, `linear`, `attention`, `gelu`,
+/// `mul`, `add`, `cross_entropy`) and a PyTorch twin.
+///
+///   grads                   loss and every gradient on batch 0
+///   train <steps>         train with AdamW, printing each step's loss bits
+///
+/// Architecture: vocab 65, d=32, 2 heads (hd=16), T=16, B=4, FF=64, 2 layers,
+/// pre-LN, GELU, untied embedding/head, mean cross-entropy. AdamW lr=1e-3, wd=0.01.
+namespace demos.char_lm
+
+priv const V: u64 = 65u64
+priv const D: u64 = 32u64
+priv const HEADS: u64 = 2u64
+priv const T: u64 = 16u64
+priv const B: u64 = 4u64
+priv const R: u64 = 64u64
+priv const FF: u64 = 64u64
+priv const STEPS: u64 = 200u64
+priv const BATCH_BYTES: u64 = 68u64 // B=4 * (T+1=17)
+priv const N_PARAMS: u64 = 41u64
+priv const LR: f32 = 1.0e-3f32
+priv const WD: f32 = 0.01f32
+
+// fields within a layer's parameter list
+priv const F_LN1_G: u64 = 0u64
+priv const F_LN1_B: u64 = 1u64
+priv const F_WQ: u64 = 2u64
+priv const F_BQ: u64 = 3u64
+priv const F_WK: u64 = 4u64
+priv const F_BK: u64 = 5u64
+priv const F_WV: u64 = 6u64
+priv const F_BV: u64 = 7u64
+priv const F_WO: u64 = 8u64
+priv const F_BO: u64 = 9u64
+priv const F_LN2_G: u64 = 10u64
+priv const F_LN2_B: u64 = 11u64
+priv const F_WG: u64 = 12u64
+priv const F_BG: u64 = 13u64
+priv const F_WU: u64 = 14u64
+priv const F_BU: u64 = 15u64
+priv const F_WD: u64 = 16u64
+priv const F_BD: u64 = 17u64
+
+pub struct CharLm {
+    pub tape: torch.Tape
+    pub params: Vec<u64>
+    pub emb: u64
+    pub layers: Vec<Vec<u64>>
+    pub lnf_g: u64
+    pub lnf_b: u64
+    pub head_w: u64
+    pub head_b: u64
+}
+
+priv fn f32_at(bytes: [u8], float_index: u64) -> f32 {
+    let at = float_index * 4u64
+    let w = bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(w)
+}
+
+priv fn take_param(mut lm: CharLm, bytes: [u8], at: u64, n: u64, move shape: Vec<u64>) -> u64 fails { torch.Error } {
+    let data = Vec.with_capacity(n)
+    for i in 0..n { data.push(f32_at(bytes, at + i)) }
+    let id = lm.tape.param(move data, shape)?
+    lm.params.push(id)
+    id
+}
+
+pub fn CharLm.from_init_bytes(bytes: [u8]) -> CharLm fails { torch.Error }
+    requires bytes.len() == 25_601u64 * 4u64 {
+    let lm = CharLm {
+        tape: torch.Tape.new(),
+        params: [],
+        emb: 0,
+        layers: [],
+        lnf_g: 0,
+        lnf_b: 0,
+        head_w: 0,
+        head_b: 0,
+    }
+    let at: u64 = 0
+    lm.emb = take_param(mut lm, bytes, at, V * D, [V, D])?
+    at += V * D
+    for _ in 0..2u64 {
+        let lp: Vec<u64> = []
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // ln1_g
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // ln1_b
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D * D, [D, D])?)    // wq
+        at += D * D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // bq
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D * D, [D, D])?)    // wk
+        at += D * D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // bk
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D * D, [D, D])?)    // wv
+        at += D * D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // bv
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D * D, [D, D])?)    // wo
+        at += D * D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // bo
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // ln2_g
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // ln2_b
+        at += D
+        lp.push(take_param(mut lm, bytes, at, D * FF, [D, FF])?)  // wg
+        at += D * FF
+        lp.push(take_param(mut lm, bytes, at, FF, [FF])?)          // bg
+        at += FF
+        lp.push(take_param(mut lm, bytes, at, D * FF, [D, FF])?)  // wu
+        at += D * FF
+        lp.push(take_param(mut lm, bytes, at, FF, [FF])?)          // bu
+        at += FF
+        lp.push(take_param(mut lm, bytes, at, FF * D, [FF, D])?)  // wd
+        at += FF * D
+        lp.push(take_param(mut lm, bytes, at, D, [D])?)            // bd
+        at += D
+        lm.layers.push(lp)
+    }
+    lm.lnf_g = take_param(mut lm, bytes, at, D, [D])?
+    at += D
+    lm.lnf_b = take_param(mut lm, bytes, at, D, [D])?
+    at += D
+    lm.head_w = take_param(mut lm, bytes, at, D * V, [D, V])?
+    at += D * V
+    lm.head_b = take_param(mut lm, bytes, at, V, [V])?
+    lm
+}
+
+pub fn CharLm.param_name(idx: u64) -> str {
+    if idx == 0u64 { return "emb" }
+    if idx == 37u64 { return "lnf_g" }
+    if idx == 38u64 { return "lnf_b" }
+    if idx == 39u64 { return "head_w" }
+    if idx == 40u64 { return "head_b" }
+    let layer = (idx - 1u64) / 18u64
+    let f = (idx - 1u64) % 18u64
+    let suffix: str = if f == 0u64 { "ln1_g" } else if f == 1u64 { "ln1_b" } else if f == 2u64 { "wq" } else if f == 3u64 { "bq" } else if f == 4u64 { "wk" } else if f == 5u64 { "bk" } else if f == 6u64 { "wv" } else if f == 7u64 { "bv" } else if f == 8u64 { "wo" } else if f == 9u64 { "bo" } else if f == 10u64 { "ln2_g" } else if f == 11u64 { "ln2_b" } else if f == 12u64 { "wg" } else if f == 13u64 { "bg" } else if f == 14u64 { "wu" } else if f == 15u64 { "bu" } else if f == 16u64 { "wd" } else { "bd" }
+    if layer == 0u64 {
+        return if f == 0u64 { "b0.ln1_g" } else if f == 1u64 { "b0.ln1_b" } else if f == 2u64 { "b0.wq" } else if f == 3u64 { "b0.bq" } else if f == 4u64 { "b0.wk" } else if f == 5u64 { "b0.bk" } else if f == 6u64 { "b0.wv" } else if f == 7u64 { "b0.bv" } else if f == 8u64 { "b0.wo" } else if f == 9u64 { "b0.bo" } else if f == 10u64 { "b0.ln2_g" } else if f == 11u64 { "b0.ln2_b" } else if f == 12u64 { "b0.wg" } else if f == 13u64 { "b0.bg" } else if f == 14u64 { "b0.wu" } else if f == 15u64 { "b0.bu" } else if f == 16u64 { "b0.wd" } else { "b0.bd" }
+    }
+    let _ = suffix
+    if f == 0u64 { "b1.ln1_g" } else if f == 1u64 { "b1.ln1_b" } else if f == 2u64 { "b1.wq" } else if f == 3u64 { "b1.bq" } else if f == 4u64 { "b1.wk" } else if f == 5u64 { "b1.bk" } else if f == 6u64 { "b1.wv" } else if f == 7u64 { "b1.bv" } else if f == 8u64 { "b1.wo" } else if f == 9u64 { "b1.bo" } else if f == 10u64 { "b1.ln2_g" } else if f == 11u64 { "b1.ln2_b" } else if f == 12u64 { "b1.wg" } else if f == 13u64 { "b1.bg" } else if f == 14u64 { "b1.wu" } else if f == 15u64 { "b1.bu" } else if f == 16u64 { "b1.wd" } else { "b1.bd" }
+}
+
+/// Forward pass over one batch: `x` and `y` have `B * T` entries. Returns the loss node.
+pub fn CharLm.loss(mut lm: CharLm, x: [u64], y: [u64]) -> u64 fails { torch.Error } {
+    let h = lm.tape.embedding(lm.emb, x)?
+    for li in 0..2u64 {
+        let lp = lm.layers[li]
+        let n1 = lm.tape.layer_norm(h, lp[F_LN1_G], lp[F_LN1_B], 1e-5f32)?
+        let q = lm.tape.linear(n1, lp[F_WQ], lp[F_BQ])?
+        let k = lm.tape.linear(n1, lp[F_WK], lp[F_BK])?
+        let v = lm.tape.linear(n1, lp[F_WV], lp[F_BV])?
+        let att = lm.tape.attention(q, k, v, B, T, HEADS)?
+        let proj = lm.tape.linear(att, lp[F_WO], lp[F_BO])?
+        let h1 = lm.tape.add(h, proj)?
+        let n2 = lm.tape.layer_norm(h1, lp[F_LN2_G], lp[F_LN2_B], 1e-5f32)?
+        let g = lm.tape.linear(n2, lp[F_WG], lp[F_BG])?
+        let g2 = lm.tape.gelu(g)?
+        let u = lm.tape.linear(n2, lp[F_WU], lp[F_BU])?
+        let m = lm.tape.mul(g2, u)?
+        let dp = lm.tape.linear(m, lp[F_WD], lp[F_BD])?
+        h = lm.tape.add(h1, dp)?
+    }
+    let nf = lm.tape.layer_norm(h, lm.lnf_g, lm.lnf_b, 1e-5f32)?
+    let logits = lm.tape.linear(nf, lm.head_w, lm.head_b)?
+    lm.tape.cross_entropy(logits, y)?
+}
+
+pub fn load_batch(bytes: [u8], step: u64) -> (Vec<u64>, Vec<u64>) requires bytes.len() >= STEPS * BATCH_BYTES {
+    let off = step * BATCH_BYTES
+    let x = Vec.with_capacity(R)
+    let y = Vec.with_capacity(R)
+    for b in 0..B {
+        let base = off + b * (T + 1u64)
+        for p in 0..T {
+            x.push(bytes[base + p].to_u64())
+            y.push(bytes[base + p + 1u64].to_u64())
+        }
+    }
+    (x, y)
+}
+
+priv fn print_loss(loss: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("loss")
+    b.push_byte(32u8)
+    b.push_u64(loss.to_bits().to_u64())
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let args = std.os.args()
+    if args.len() == 0u64 { fail std.Malformed { at: 0 } }
+    let mode = args[0].clone()
+    let init_bytes = std.sys.Fs.read(std.path.join("data/bendtorch/char_lm", "init.bin"))?
+    let batch_bytes = std.sys.Fs.read(std.path.join("data/bendtorch/char_lm", "batches.bin"))?
+    if init_bytes.len() != 25_601u64 * 4u64 { fail std.Malformed { at: 0 } }
+    if batch_bytes.len() != STEPS * BATCH_BYTES { fail std.Malformed { at: 0 } }
+    let lm = CharLm.from_init_bytes(init_bytes.view_of())?
+    let params = lm.params.clone()
+    let opt = torch.Adam.new(LR)
+    opt.wd = WD
+    opt.prepare(lm.tape, params.view_of())
+
+    if mode == "grads" {
+        let (x, y) = load_batch(batch_bytes.view_of(), 0u64)
+        let loss = lm.loss(x.view_of(), y.view_of())?
+        print_loss(lm.tape.value_of(loss)[0])?
+        lm.tape.backward(loss)?
+        for idx in 0..N_PARAMS {
+            let pid = lm.params[idx]
+            let name = std.text.concat("grad.", CharLm.param_name(idx))
+            print_bits(name, lm.tape.grad_of(pid))?
+        }
+        return 0
+    }
+    if mode == "train" {
+        let steps = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 10u64 } else { 10u64 }
+        if steps > STEPS { fail std.Malformed { at: 0 } }
+        for step in 0..steps {
+            let (x, y) = load_batch(batch_bytes.view_of(), step)
+            let loss = lm.loss(x.view_of(), y.view_of())?
+            let lv = lm.tape.value_of(loss)[0]
+            print_loss(lv)?
+            lm.tape.backward(loss)?
+            opt.step(mut lm.tape, params.view_of())
+            lm.tape.reset()
+        }
+        return 0
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn print_bits(name: str, vals: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(16u64 + vals.len() * 11u64)
+    b.push_str(name)
+    for v in vals {
+        b.push_byte(32u8)
+        b.push_u64(v.to_bits().to_u64())
+    }
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

@@ -85,7 +85,7 @@ def run_torch(steps, hidden=128):
     data = torch.tensor(moons_norm().reshape(-1, 2), dtype=torch.float32)
     n = data.shape[0]
     p = [t.clone().requires_grad_(True) for t in weights_torch(hidden)]
-    opt = torch.optim.AdamW(p, lr=3e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.1)
+    opt = torch.optim.AdamW(p, lr=3e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
     losses = []
     t0 = time.perf_counter()
     for s in range(steps):

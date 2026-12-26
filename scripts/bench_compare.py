@@ -56,6 +56,12 @@ def worker(threads):
     tb = torch.randn(n)
     out["add_ms"] = median_ms(lambda: ta + tb)
 
+    import torch.nn.functional as Fn
+    logits = torch.sin(torch.arange(64 * 65, dtype=torch.float32) * 0.01).reshape(64, 65)
+    targets = torch.arange(64) % 65
+    out["ce_ms"] = median_ms(lambda: Fn.cross_entropy(logits, targets))
+    out["softmax_ms"] = median_ms(lambda: logits.softmax(-1))
+
     p = torch.nn.Parameter(torch.zeros(100_352))
     p.grad = torch.full((100_352,), 0.01)
     opt = torch.optim.Adam([p], lr=1e-3)
@@ -132,6 +138,12 @@ def main():
     print("|---|---:|---:|---:|")
     print(f"| {blood['add_1m']:.3f} | {one['add_ms']:.3f} | {default['add_ms']:.3f} "
           f"| {default['numpy_add_ms']:.3f} |")
+
+    print("\n## Cross-entropy and softmax, 64x65 logits (median ms)\n")
+    print("| Kernel | Blood | PyTorch 1t | PyTorch default |")
+    print("|---|---:|---:|---:|")
+    print(f"| cross_entropy | {blood['cross_entropy_64x65']:.4f} | {one['ce_ms']:.4f} | {default['ce_ms']:.4f} |")
+    print(f"| softmax | {blood['softmax_64x65']:.4f} | {one['softmax_ms']:.4f} | {default['softmax_ms']:.4f} |")
 
     print("\n## Adam step, 100,352 parameters (median ms)\n")
     print("| Blood (Tape + Adam) | PyTorch Adam 1t | PyTorch Adam default |")

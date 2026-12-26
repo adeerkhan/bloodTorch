@@ -1,0 +1,251 @@
+/// Two-layer MLP on iris, a port of Bend-lab's examples/classification/mlp/main.bend:
+/// standardised 150x4 features, 4 -> 8 ReLU -> 3, full-batch cross-entropy,
+/// 400 SGD steps at lr 0.5, deterministic init `((3i + 5j) % 7) * 0.1 - 0.3`.
+/// Prints the same three lines as Bend-lab (`loss before:`, `loss after: `, `accuracy:`).
+namespace demos.iris_mlp
+
+priv const N: u64 = 150u64
+priv const IN_DIM: u64 = 4u64
+priv const HIDDEN: u64 = 8u64
+priv const CLASSES: u64 = 3u64
+
+priv fn cell(i: u64, j: u64) -> f32 {
+    (((3u64 * i + 5u64 * j) % 7u64).to_f32()) * 0.1f32 - 0.3f32
+}
+
+priv fn load_iris() -> (Vec<f32>, Vec<u64>) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let text = std.sys.Fs.read_text("data/bendtorch/classical/iris.data")?
+    let lines = text.lines()
+    let xs = Vec.with_capacity(N * IN_DIM)
+    let ys = Vec.with_capacity(N)
+    for li in 0..N {
+        let cells = lines[li].split(",")
+        if cells.len() < 5u64 { fail std.Malformed { at: li } }
+        for j in 0..IN_DIM {
+            xs.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
+        }
+        let sp = cells[4]
+        if sp == "Iris-setosa" {
+            ys.push(0u64)
+        } else if sp == "Iris-versicolor" {
+            ys.push(1u64)
+        } else {
+            ys.push(2u64)
+        }
+    }
+    (xs, ys)
+}
+
+/// Standardise each column: (x - mean) / sqrt(var + 1e-8).
+priv fn standardise(mut xs: Vec<f32>, rows: u64, cols: u64) {
+    let xv = xs.view_of_mut()
+    for j in 0..cols {
+        let sum: f32 = 0.0f32
+        for i in 0..rows { sum += xv[i * cols + j] }
+        let mu = sum / rows.to_f32()
+        let v: f32 = 0.0f32
+        for i in 0..rows {
+            let diff = xv[i * cols + j] - mu
+            v += diff * diff
+        }
+        let inv = 1.0f32 / std.f32.sqrt(v / rows.to_f32() + 0.00000001f32)
+        for i in 0..rows { xv[i * cols + j] = (xv[i * cols + j] - mu) * inv }
+    }
+}
+
+priv fn softmax_row(vals: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity(vals.len())
+    let mx = vals[0]
+    for v in vals {
+        if v > mx { mx = v }
+    }
+    let sum: f32 = 0.0f32
+    for v in vals {
+        let e = std.f32.exp(v - mx)
+        out.push(e)
+        sum += e
+    }
+    let inv = 1.0f32 / sum
+    let ov = out.view_of_mut()
+    for elem in mut ov { elem *= inv }
+    out
+}
+
+priv fn forward(hidden_out: [f32], w2: [f32], b2: [f32]) -> Vec<f32> {
+    let logits = Vec.filled(N * CLASSES, 0.0f32)
+    let lv = logits.view_of_mut()
+    for r in 0..N {
+        for c in 0..CLASSES {
+            let acc: f32 = b2[c]
+            for h in 0..HIDDEN { acc += hidden_out[r * HIDDEN + h] * w2[h * CLASSES + c] }
+            lv[r * CLASSES + c] = acc
+        }
+    }
+    logits
+}
+
+priv fn loss_of(logits: [f32], labels: [u64]) -> f32 {
+    let total: f32 = 0.0f32
+    for r in 0..N {
+        let row = logits[r * CLASSES .. (r + 1u64) * CLASSES]
+        let mx = row[0]
+        for v in row {
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0f32
+        for v in row { sum += std.f32.exp(v - mx) }
+        let logp = (row[labels[r]] - mx) - std.f32.ln(sum)
+        total += -logp
+    }
+    total / N.to_f32()
+}
+
+priv fn load_state(xs: [f32], labels: [u64], w1: [f32], b1: [f32], w2: [f32], b2: [f32]) -> Vec<f32> {
+    // returns logits [N, 3]
+    let z1 = Vec.filled(N * HIDDEN, 0.0f32)
+    let zv = z1.view_of_mut()
+    for r in 0..N {
+        for h in 0..HIDDEN {
+            let acc: f32 = b1[h]
+            for j in 0..IN_DIM { acc += xs[r * IN_DIM + j] * w1[j * HIDDEN + h] }
+            zv[r * HIDDEN + h] = acc
+        }
+    }
+    let h = Vec.filled(N * HIDDEN, 0.0f32)
+    let hv = h.view_of_mut()
+    for i in 0..N * HIDDEN { hv[i] = if zv[i] > 0.0f32 { zv[i] } else { 0.0f32 } }
+    forward(hv, w2, b2)
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (xs0, ys) = load_iris()?
+    standardise(mut xs0, N, IN_DIM)
+    let xs = xs0.view_of()
+    let ys_v = ys.view_of()
+    let w1 = Vec.filled(IN_DIM * HIDDEN, 0.0f32)
+    for i in 0..IN_DIM {
+        for j in 0..HIDDEN {
+            let w1v = w1.view_of_mut()
+            w1v[i * HIDDEN + j] = cell(i, j)
+        }
+    }
+    let b1 = Vec.filled(HIDDEN, 0.0f32)
+    let w2 = Vec.filled(HIDDEN * CLASSES, 0.0f32)
+    for i in 0..HIDDEN {
+        for j in 0..CLASSES {
+            let w2v = w2.view_of_mut()
+            w2v[i * CLASSES + j] = cell(i, j)
+        }
+    }
+    let b2 = Vec.filled(CLASSES, 0.0f32)
+
+    let initial_logits = load_state(xs, ys_v, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
+    let loss_before = loss_of(initial_logits.view_of(), ys_v)
+    let lr = 0.5f32
+    for _ in 0..400u64 {
+        // forward
+        let z1 = Vec.filled(N * HIDDEN, 0.0f32)
+        let zv = z1.view_of_mut()
+        for r in 0..N {
+            for h in 0..HIDDEN {
+                let acc: f32 = b1[h]
+                for j in 0..IN_DIM { acc += xs[r * IN_DIM + j] * w1[j * HIDDEN + h] }
+                zv[r * HIDDEN + h] = acc
+            }
+        }
+        let h = Vec.filled(N * HIDDEN, 0.0f32)
+        let hv = h.view_of_mut()
+        for i in 0..N * HIDDEN { hv[i] = if zv[i] > 0.0f32 { zv[i] } else { 0.0f32 } }
+        let logits = forward(hv, w2.view_of(), b2.view_of())
+        let lv = logits.view_of()
+        // dlogits = (softmax - onehot) / N
+        let dlogits = Vec.filled(N * CLASSES, 0.0f32)
+        let dlv = dlogits.view_of_mut()
+        let inv_n = 1.0f32 / N.to_f32()
+        for r in 0..N {
+            let probs = softmax_row(lv[r * CLASSES .. (r + 1u64) * CLASSES])
+            for c in 0..CLASSES {
+                let one: f32 = if c == ys_v[r] { 1.0f32 } else { 0.0f32 }
+                dlv[r * CLASSES + c] = (probs.view_of()[c] - one) * inv_n
+            }
+        }
+        // dW2 = h^T dlogits, db2 = colsum dlogits, dh = dlogits W2^T
+        let dw2 = Vec.filled(HIDDEN * CLASSES, 0.0f32)
+        let dw2v = dw2.view_of_mut()
+        let db2 = Vec.filled(CLASSES, 0.0f32)
+        let db2v = db2.view_of_mut()
+        for hh in 0..HIDDEN {
+            for c in 0..CLASSES {
+                let acc: f32 = 0.0f32
+                for r in 0..N { acc += hv[r * HIDDEN + hh] * dlv[r * CLASSES + c] }
+                dw2v[hh * CLASSES + c] = acc
+            }
+        }
+        for r in 0..N {
+            for c in 0..CLASSES { db2v[c] += dlv[r * CLASSES + c] }
+        }
+        let dh = Vec.filled(N * HIDDEN, 0.0f32)
+        let dhv = dh.view_of_mut()
+        for r in 0..N {
+            for hh in 0..HIDDEN {
+                let acc: f32 = 0.0f32
+                for c in 0..CLASSES { acc += dlv[r * CLASSES + c] * w2.view_of()[hh * CLASSES + c] }
+                dhv[r * HIDDEN + hh] = acc
+            }
+        }
+        let dz = Vec.filled(N * HIDDEN, 0.0f32)
+        let dzv = dz.view_of_mut()
+        for i in 0..N * HIDDEN { dzv[i] = if zv[i] > 0.0f32 { dhv[i] } else { 0.0f32 } }
+        // dW1 = x^T dz, db1 = colsum dz
+        let dw1 = Vec.filled(IN_DIM * HIDDEN, 0.0f32)
+        let dw1v = dw1.view_of_mut()
+        for j in 0..IN_DIM {
+            for hh in 0..HIDDEN {
+                let acc: f32 = 0.0f32
+                for r in 0..N { acc += xs[r * IN_DIM + j] * dzv[r * HIDDEN + hh] }
+                dw1v[j * HIDDEN + hh] = acc
+            }
+        }
+        let db1 = Vec.filled(HIDDEN, 0.0f32)
+        let db1v = db1.view_of_mut()
+        for r in 0..N {
+            for hh in 0..HIDDEN { db1v[hh] += dzv[r * HIDDEN + hh] }
+        }
+        let w1m = w1.view_of_mut()
+        for i in 0..w1m.len() { w1m[i] -= lr * dw1v[i] }
+        let b1m = b1.view_of_mut()
+        for i in 0..b1m.len() { b1m[i] -= lr * db1v[i] }
+        let w2m = w2.view_of_mut()
+        for i in 0..w2m.len() { w2m[i] -= lr * dw2v[i] }
+        let b2m = b2.view_of_mut()
+        for i in 0..b2m.len() { b2m[i] -= lr * db2v[i] }
+    }
+    let final_logits = load_state(xs, ys_v, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
+    let loss_after = loss_of(final_logits.view_of(), ys_v)
+    let flv = final_logits.view_of()
+    let correct: u64 = 0
+    for r in 0..N {
+        let best: u64 = 0
+        let bestv = flv[r * CLASSES]
+        for c in 1..CLASSES {
+            let v = flv[r * CLASSES + c]
+            if v > bestv {
+                bestv = v
+                best = c
+            }
+        }
+        if best == ys_v[r] { correct += 1 }
+    }
+    let acc = correct.to_f32() / N.to_f32()
+    std.sys.Stdio.write_out("loss before: ${loss_before}\n")?
+    std.sys.Stdio.write_out("loss after:  ${loss_after}\n")?
+    std.sys.Stdio.write_out("accuracy: ${acc}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

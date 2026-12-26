@@ -1,0 +1,103 @@
+/// Counter-based randomness and schedules, matching Bend-lab's mlbend-generative
+/// (used by the flow-2d and diffusion-digits twins).
+namespace torch
+
+/// Murmur3-style 32-bit finalizer.
+pub fn mix32(z: u32) -> u32 {
+    let z64 = z.to_u64()
+    let a = (z64 ^ (z64 >> 16u64)) & 0xffffffffu64
+    let b = (a * 2246822519u64) & 0xffffffffu64
+    let c = (b ^ (b >> 13u64)) & 0xffffffffu64
+    let e = (c * 3266489917u64) & 0xffffffffu64
+    (e ^ (e >> 16u64)).to_u32()
+}
+
+/// Uniform in `(0, 1]` at counter index `i` for stream `s`.
+pub fn uniform_at(s: u64, i: u64) -> f32 {
+    let k = (s * 2654435769u64) & 0xffffffffu64
+    let h = mix32(((k + i + 305419898u64) & 0xffffffffu64).to_u32())
+    let m = (h.to_u64() & 16777215u64) + 1u64
+    m.to_f32() / 16777216.0f32
+}
+
+/// Box-Muller Gaussian noise: `m` numbers for stream `s`, matching Bend-lab's `G.noise_of`.
+pub fn noise_of(s: u64, m: u64) -> Vec<f32> {
+    let out = Vec.filled(m, 0.0f32)
+    let ov = out.view_of_mut()
+    let j: u64 = 0
+    while j + 2u64 <= m {
+        let u0 = uniform_at(s, j)
+        let u1 = uniform_at(s, j + 1u64)
+        let r = std.f32.sqrt(0.0f32 - 2.0f32 * std.f32.ln(u0))
+        let ang = 6.2831855f32 * u1
+        let (sn, cs) = std.f32.sin_cos(ang)
+        ov[j] = r * cs
+        ov[j + 1u64] = r * sn
+        j += 2u64
+    }
+    if j < m {
+        let u0 = uniform_at(s, j)
+        let u1 = uniform_at(s, j + 1u64)
+        let r = std.f32.sqrt(0.0f32 - 2.0f32 * std.f32.ln(u0))
+        let ang = 6.2831855f32 * u1
+        let (sn, _cs) = std.f32.sin_cos(ang)
+        ov[j] = r * sn
+    }
+    out
+}
+
+/// Sinusoidal time embedding of `t` over `steps` with `k` frequencies
+/// (`0.001, 0.01, 0.1, 1.0` for the first four), returning `2 * k` numbers:
+/// `sin(tau*f), cos(tau*f)` per frequency.
+pub fn temb_of(t: u64, steps: u64, k: u64) -> Vec<f32> {
+    let tau = t.to_f32() / steps.to_f32()
+    let out = Vec.with_capacity(2u64 * k)
+    for p in 0..k {
+        let freq: f32 = if p == 0u64 {
+            0.001f32
+        } else if p == 1u64 {
+            0.01f32
+        } else if p == 2u64 {
+            0.1f32
+        } else {
+            1.0f32
+        }
+        let (sn, cs) = std.f32.sin_cos(tau * freq)
+        out.push(sn)
+        out.push(cs)
+    }
+    out
+}
+
+/// Linear beta schedule: `0.0001 + 0.2799 * (t / steps)`.
+pub fn lin_beta_at(t: u64, steps: u64) -> f32 {
+    0.0001f32 + 0.2799f32 * (t.to_f32() / steps.to_f32())
+}
+
+/// `ᾱ_1 .. ᾱ_steps`: cumulative products of `1 - beta_t` in f32.
+pub fn lin_alphas(steps: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(steps)
+    let acc: f32 = 1.0f32
+    for t in 1..=steps {
+        acc = acc * (1.0f32 - lin_beta_at(t, steps))
+        out.push(acc)
+    }
+    out
+}
+
+/// Rung indices for a strided DDIM walk over `total` steps, descending, anchored at the
+/// top: `range((total-1) % k, total, k)` reversed.
+pub fn rungs(total: u64, k: u64) -> Vec<u64> {
+    let asc = Vec.with_capacity(total / k + 2u64)
+    let i: u64 = (total - 1u64) % k
+    while i < total {
+        asc.push(i)
+        i += k
+    }
+    let desc = Vec.with_capacity(asc.len())
+    let n = asc.len()
+    for q in 0..n {
+        desc.push(asc[n - 1u64 - q])
+    }
+    desc
+}

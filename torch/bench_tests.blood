@@ -88,3 +88,39 @@ pub fn bench_adam_100k(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_cross_entropy_64x65(mut b: std.perf.Bencher) -> u64 {
+    let logits = Vec.with_capacity(64u64 * 65u64)
+    for i in 0..64u64 * 65u64 { logits.push(std.f32.sin(i.to_f32() * 0.01f32)) }
+    let targets = Vec.with_capacity(64u64)
+    for i in 0..64u64 { targets.push(i % 65u64) }
+    let probs = Vec.filled(64u64 * 65u64, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        let loss = torch.cross_entropy_f32(
+            logits.view_of(),
+            targets.view_of(),
+            mut probs.view_of_mut(),
+            64u64,
+            65u64,
+        ) ?? 0.0f32
+        acc = acc.wrapping_add(loss.to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_softmax_64x65(mut b: std.perf.Bencher) -> u64 {
+    let logits = Vec.with_capacity(64u64 * 65u64)
+    for i in 0..64u64 * 65u64 { logits.push(std.f32.sin(i.to_f32() * 0.01f32)) }
+    let probs = Vec.filled(64u64 * 65u64, 0.0f32)
+    let tape = torch.Tape.new()
+    let acc: u64 = 0
+    while b.step() {
+        let id = tape.leaf(logits.clone(), [64u64, 65u64]) ?? break
+        let sm = tape.softmax(id) ?? break
+        acc = acc.wrapping_add(tape.value_of(sm)[0].to_bits().to_u64())
+        tape.reset()
+    }
+    let _ = probs
+    acc
+}

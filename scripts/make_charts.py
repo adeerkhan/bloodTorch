@@ -121,8 +121,8 @@ def main():
         "GFLOP/s, higher is better; representative paired run (see results/bench_compare.md).",
         ["64x784x128", "784x64x128", "512³", "1024³"],
         [
-            ("Blood 1t", RED, [94, 102, 103, 105]),
-            ("PyTorch 1t", SLATE, [122, 116, 123, 124]),
+            ("Blood 1t", RED, [92, 101, 102, 93]),
+            ("PyTorch 1t", SLATE, [122, 116, 122, 121]),
         ],
         "GFLOP/s",
         150,
@@ -133,8 +133,8 @@ def main():
         "GFLOP/s with Blood PoolTasks (28t) vs PyTorch default (20t); representative paired run.",
         ["64x784x128", "784x64x128", "512³", "1024³"],
         [
-            ("Blood PoolTasks", RED, [108, 168, 507, 815]),
-            ("PyTorch default", BLUE, [637, 575, 757, 802]),
+            ("Blood PoolTasks", RED, [123, 221, 592, 809]),
+            ("PyTorch default", BLUE, [321, 405, 720, 250]),
         ],
         "GFLOP/s",
         900,

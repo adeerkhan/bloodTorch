@@ -227,3 +227,165 @@ test "silu and mse gradients match finite differences" {
         assert close_tol(grad[i], num, 2e-2f32)
     }
 }
+
+priv fn ops_loss(xv: [f32], tv: [f32], gv: [f32], bv: [f32], biasv: [f32]) -> f32 {
+    let tape = torch.Tape.new()
+    let x = tape.leaf(xv.to_vec(), [2, 4]) ?? return 0.0f32
+    let table = tape.leaf(tv.to_vec(), [5, 4]) ?? return 0.0f32
+    let gamma = tape.leaf(gv.to_vec(), [4]) ?? return 0.0f32
+    let beta = tape.leaf(bv.to_vec(), [4]) ?? return 0.0f32
+    let bias = tape.leaf(biasv.to_vec(), [4]) ?? return 0.0f32
+    let e = tape.embedding(table, [3, 1]) ?? return 0.0f32
+    let sm = tape.softmax(x) ?? return 0.0f32
+    let a = tape.add(e, sm) ?? return 0.0f32
+    let ln = tape.layer_norm(a, gamma, beta, 1e-5f32) ?? return 0.0f32
+    let gl = tape.gelu(ln) ?? return 0.0f32
+    let rp = tape.row_bias(gl, bias) ?? return 0.0f32
+    let tr = tape.transpose(rp) ?? return 0.0f32
+    let back = tape.transpose(tr) ?? return 0.0f32
+    let att = tape.attention(back, back, back, 1, 2, 2) ?? return 0.0f32
+    let loss = tape.cross_entropy(att, [2, 0]) ?? return 0.0f32
+    tape.value_of(loss)[0]
+}
+
+test "softmax, layernorm, gelu, embedding, transpose, row_bias and attention gradients match finite differences" {
+    let x: Vec<f32> = [0.5f32, -0.3f32, 1.2f32, 0.1f32, -1.0f32, 0.7f32, 0.2f32, -0.4f32]
+    let table: Vec<f32> = [
+        0.1f32, 0.2f32, -0.1f32, 0.3f32,
+        -0.2f32, 0.4f32, 0.5f32, -0.3f32,
+        0.3f32, -0.1f32, 0.2f32, 0.4f32,
+        0.5f32, 0.1f32, -0.4f32, 0.2f32,
+        -0.3f32, 0.2f32, 0.1f32, -0.2f32,
+    ]
+    let gamma: Vec<f32> = [1.0f32, 0.8f32, 1.2f32, 0.9f32]
+    let beta: Vec<f32> = [0.1f32, -0.1f32, 0.05f32, 0.0f32]
+    let bias: Vec<f32> = [0.2f32, -0.2f32, 0.1f32, 0.3f32]
+
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.clone(), [2, 4])?
+    let tid = tape.leaf(table.clone(), [5, 4])?
+    let gid = tape.leaf(gamma.clone(), [4])?
+    let bid = tape.leaf(beta.clone(), [4])?
+    let biasid = tape.leaf(bias.clone(), [4])?
+    let e = tape.embedding(tid, [3, 1])?
+    let sm = tape.softmax(xid)?
+    let a = tape.add(e, sm)?
+    let ln = tape.layer_norm(a, gid, bid, 1e-5f32)?
+    let gl = tape.gelu(ln)?
+    let rp = tape.row_bias(gl, biasid)?
+    let tr = tape.transpose(rp)?
+    let back = tape.transpose(tr)?
+    let att = tape.attention(back, back, back, 1, 2, 2)?
+    let loss = tape.cross_entropy(att, [2, 0])?
+    tape.backward(loss)?
+
+    let eps: f32 = 1e-3f32
+    // check x (8), gamma (4), beta (4), bias (4), and table rows 3 and 1 (8)
+    let gx = tape.grad_of(xid).clone()
+    let gt = tape.grad_of(tid).clone()
+    let gg = tape.grad_of(gid).clone()
+    let gb = tape.grad_of(bid).clone()
+    let gbias = tape.grad_of(biasid).clone()
+
+    for i in 0..8 {
+        let plus = x.clone()
+        let minus = x.clone()
+        let pv = plus.view_of_mut()
+        pv[i] += eps
+        let mv = minus.view_of_mut()
+        mv[i] -= eps
+        let num = (ops_loss(plus.view_of(), table.view_of(), gamma.view_of(), beta.view_of(), bias.view_of())
+            - ops_loss(minus.view_of(), table.view_of(), gamma.view_of(), beta.view_of(), bias.view_of())) / (2.0f32 * eps)
+        assert close_tol(gx[i], num, 2e-2f32)
+    }
+    for i in 0..4 {
+        let plus = gamma.clone()
+        let minus = gamma.clone()
+        let pv = plus.view_of_mut()
+        pv[i] += eps
+        let mv = minus.view_of_mut()
+        mv[i] -= eps
+        let num = (ops_loss(x.view_of(), table.view_of(), plus.view_of(), beta.view_of(), bias.view_of())
+            - ops_loss(x.view_of(), table.view_of(), minus.view_of(), beta.view_of(), bias.view_of())) / (2.0f32 * eps)
+        assert close_tol(gg[i], num, 2e-2f32)
+        let plusb = beta.clone()
+        let minusb = beta.clone()
+        let pbv = plusb.view_of_mut()
+        pbv[i] += eps
+        let mbv = minusb.view_of_mut()
+        mbv[i] -= eps
+        let numb = (ops_loss(x.view_of(), table.view_of(), gamma.view_of(), plusb.view_of(), bias.view_of())
+            - ops_loss(x.view_of(), table.view_of(), gamma.view_of(), minusb.view_of(), bias.view_of())) / (2.0f32 * eps)
+        assert close_tol(gb[i], numb, 2e-2f32)
+        let plusc = bias.clone()
+        let minusc = bias.clone()
+        let pcv = plusc.view_of_mut()
+        pcv[i] += eps
+        let mcv = minusc.view_of_mut()
+        mcv[i] -= eps
+        let numc = (ops_loss(x.view_of(), table.view_of(), gamma.view_of(), beta.view_of(), plusc.view_of())
+            - ops_loss(x.view_of(), table.view_of(), gamma.view_of(), beta.view_of(), minusc.view_of())) / (2.0f32 * eps)
+        assert close_tol(gbias[i], numc, 2e-2f32)
+    }
+    for i in 0..8 {
+        let row = if i < 4u64 { 3u64 } else { 1u64 }
+        let col = i % 4u64
+        let flat = row * 4u64 + col
+        let plus = table.clone()
+        let minus = table.clone()
+        let pv = plus.view_of_mut()
+        pv[flat] += eps
+        let mv = minus.view_of_mut()
+        mv[flat] -= eps
+        let num = (ops_loss(x.view_of(), plus.view_of(), gamma.view_of(), beta.view_of(), bias.view_of())
+            - ops_loss(x.view_of(), minus.view_of(), gamma.view_of(), beta.view_of(), bias.view_of())) / (2.0f32 * eps)
+        assert close_tol(gt[flat], num, 2e-2f32)
+    }
+}
+
+test "causal softmax masks future positions and sums each row to one" {
+    let tape = torch.Tape.new()
+    let x = tape.leaf([0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32], [2, 3])?
+    let y = tape.softmax_causal(x, 3)?
+    let p = tape.value_of(y).clone()
+    assert close_tol(p[0], 1.0f32, 1e-6f32)
+    assert p[1] == 0.0f32 && p[2] == 0.0f32
+    let s1 = p[3] + p[4]
+    assert close_tol(s1, 1.0f32, 1e-6f32)
+    assert p[5] == 0.0f32
+    let loss = tape.cross_entropy(y, [0, 2])?
+    tape.backward(loss)?
+    let gx = tape.grad_of(x).clone()
+    // masked positions get zero gradient
+    assert gx[1] == 0.0f32 && gx[2] == 0.0f32 && gx[5] == 0.0f32
+}
+
+
+priv fn att_loss(qv: [f32]) -> f32 {
+    let tape = torch.Tape.new()
+    let qid = tape.leaf(qv.to_vec(), [2, 3]) ?? return 0.0f32
+    let att = tape.attention(qid, qid, qid, 1, 2, 3) ?? return 0.0f32
+    let l = tape.cross_entropy(att, [1, 0]) ?? return 0.0f32
+    tape.value_of(l)[0]
+}
+
+test "transpose attention gradient matches finite differences" {
+    let q: Vec<f32> = [0.4f32, -0.2f32, 0.1f32, 0.3f32, -0.5f32, 0.6f32]
+    let tape = torch.Tape.new()
+    let qid = tape.leaf(q.clone(), [2, 3])?
+    let att = tape.attention(qid, qid, qid, 1, 2, 3)?
+    let loss = tape.cross_entropy(att, [1, 0])?
+    tape.backward(loss)?
+    let gq = tape.grad_of(qid).clone()
+    let eps: f32 = 1e-3f32
+    for i in 0..6 {
+        let plus = q.clone()
+        let minus = q.clone()
+        let pv = plus.view_of_mut()
+        pv[i] += eps
+        let mv = minus.view_of_mut()
+        mv[i] -= eps
+        let num = (att_loss(plus.view_of()) - att_loss(minus.view_of())) / (2.0f32 * eps)
+        assert close_tol(gq[i], num, 2e-2f32)
+    }
+}

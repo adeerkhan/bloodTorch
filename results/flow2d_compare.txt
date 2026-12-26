@@ -1,19 +1,19 @@
 flow-2d, steps=6000
-blood wall 3.05s; torch train 4.63s
+blood wall 2.63s; torch train 3.83s
 ok   first loss     blood  1.476769  torch  1.476769  delta 3.90e-07  tol 0.001
-ok   final loss     blood  0.846282  torch  0.846501  delta 2.19e-04  tol 0.02
-ok   last100 mean   blood  0.893105  torch  0.893118  delta 1.32e-05  tol 0.02
-ok   sample mean x  blood  0.046830  torch  0.046481  delta 3.48e-04  tol 0.05
-ok   sample mean y  blood -0.071679  torch -0.070689  delta 9.90e-04  tol 0.05
-ok   sample std x   blood  0.601344  torch  0.601092  delta 2.52e-04  tol 0.05
-ok   sample std y   blood  0.656609  torch  0.657692  delta 1.08e-03  tol 0.05
-inside box: blood 108 torch 108 bend-lab record 112
+ok   final loss     blood  0.835961  torch  0.835968  delta 7.22e-06  tol 0.02
+ok   last100 mean   blood  0.885887  torch  0.885885  delta 1.93e-06  tol 0.02
+ok   sample mean x  blood  0.048689  torch  0.048660  delta 2.84e-05  tol 0.05
+ok   sample mean y  blood -0.048121  torch -0.048118  delta 3.49e-06  tol 0.05
+ok   sample std x   blood  0.609662  torch  0.609662  delta 1.75e-07  tol 0.05
+ok   sample std y   blood  0.674812  torch  0.674855  delta 4.28e-05  tol 0.05
+inside box: blood 112 torch 112 bend-lab record 112
 ok   vs bend-lab first loss     blood  1.476769  bend-lab  1.476769  delta 3.00e-07  tol 0.001
-ok   vs bend-lab final loss     blood  0.846282  bend-lab  0.835969  delta 1.03e-02  tol 0.02
-ok   vs bend-lab last100 mean   blood  0.893105  bend-lab  0.885889  delta 7.22e-03  tol 0.02
-ok   vs bend-lab sample mean x  blood  0.046830  bend-lab  0.048676  delta 1.85e-03  tol 0.05
-ok   vs bend-lab sample mean y  blood -0.071679  bend-lab -0.048143  delta 2.35e-02  tol 0.05
-ok   vs bend-lab sample std x   blood  0.601344  bend-lab  0.609646  delta 8.30e-03  tol 0.05
-ok   vs bend-lab sample std y   blood  0.656609  bend-lab  0.674825  delta 1.82e-02  tol 0.05
-curve vs bend-lab: max |delta| 0.0436, mean 0.0070 (over 6000 steps)
+ok   vs bend-lab final loss     blood  0.835961  bend-lab  0.835969  delta 7.70e-06  tol 0.02
+ok   vs bend-lab last100 mean   blood  0.885887  bend-lab  0.885889  delta 1.81e-06  tol 0.02
+ok   vs bend-lab sample mean x  blood  0.048689  bend-lab  0.048676  delta 1.23e-05  tol 0.05
+ok   vs bend-lab sample mean y  blood -0.048121  bend-lab -0.048143  delta 2.16e-05  tol 0.05
+ok   vs bend-lab sample std x   blood  0.609662  bend-lab  0.609646  delta 1.59e-05  tol 0.05
+ok   vs bend-lab sample std y   blood  0.674812  bend-lab  0.674825  delta 1.32e-05  tol 0.05
+curve vs bend-lab: max |delta| 0.0001, mean 0.0000 (over 6000 steps)
 flow-2d twin: PASS

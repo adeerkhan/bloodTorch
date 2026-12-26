@@ -1,0 +1,85 @@
+/// Breast-cancer 3-nearest-neighbours, a port of Bend-lab's
+/// examples/classification/knn/main.bend: standardise all 9 features, first 4/5
+/// train, last 1/5 test, 3 nearest neighbours vote (ties to 1).
+namespace demos.cancer_knn
+
+priv const DIM: u64 = 9u64
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("data/bendtorch/classical/cancer_train.csv")?
+    let lines = text.lines()
+    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
+    let rows = lines.len() - 1u64
+    let raw = Vec.with_capacity(rows * DIM)
+    let labels = Vec.with_capacity(rows)
+    for li in 1..lines.len() {
+        let cells = lines[li].split(",")
+        if cells.len() < DIM + 1u64 { fail std.Malformed { at: li } }
+        for j in 0..DIM {
+            raw.push((std.num.parse_f64(cells[j]) ?? 0.0f64))
+        }
+        let lab = std.num.parse_f64(cells[DIM]) ?? 0.0f64
+        labels.push(if lab == 1.0f64 { 1u64 } else { 0u64 })
+    }
+    // Standardise every column: (x - mean) / sqrt(mean((x - mean)^2)).
+    let x = Vec.filled(rows * DIM, 0.0f64)
+    let xv = x.view_of_mut()
+    let rv = raw.view_of()
+    for j in 0..DIM {
+        let sum: f64 = 0.0
+        for i in 0..rows { sum += rv[i * DIM + j] }
+        let mu = sum / rows.to_f64()
+        let v: f64 = 0.0
+        for i in 0..rows {
+            let diff = rv[i * DIM + j] - mu
+            v += diff * diff
+        }
+        let sd = std.f64.sqrt(v / rows.to_f64())
+        for i in 0..rows {
+            xv[i * DIM + j] = (rv[i * DIM + j] - mu) / sd
+        }
+    }
+    let lv = labels.view_of()
+    let split = rows * 4u64 / 5u64
+    let correct: u64 = 0
+    for ti in split..rows {
+        let d0 = std.f64.INFINITY
+        let d1 = std.f64.INFINITY
+        let d2 = std.f64.INFINITY
+        let l0 = 0u64
+        let l1 = 0u64
+        let l2 = 0u64
+        for ri in 0..split {
+            let dist: f64 = 0.0
+            for j in 0..DIM {
+                let diff = xv[ti * DIM + j] - xv[ri * DIM + j]
+                dist += diff * diff
+            }
+            if dist < d0 {
+                d2 = d1; l2 = l1
+                d1 = d0; l1 = l0
+                d0 = dist; l0 = lv[ri]
+            } else if dist < d1 {
+                d2 = d1; l2 = l1
+                d1 = dist; l1 = lv[ri]
+            } else if dist < d2 {
+                d2 = dist; l2 = lv[ri]
+            }
+        }
+        let zeros: u64 = (if l0 == 0u64 { 1u64 } else { 0u64 })
+            + (if l1 == 0u64 { 1u64 } else { 0u64 })
+            + (if l2 == 0u64 { 1u64 } else { 0u64 })
+        let pred = if zeros > 3u64 - zeros { 0u64 } else { 1u64 }
+        if pred == lv[ti] { correct += 1 }
+    }
+    let acc = correct.to_f64() / (rows - split).to_f64()
+    std.sys.Stdio.write_out("accuracy: ${acc}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

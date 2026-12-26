@@ -1,0 +1,4 @@
+cancer-knn: blood 0.978102189781 numpy 0.978102189781 bend-lab 0.978102189781 PASS
+wine-pca: blood 0.275442604414 numpy 0.275442604414 bend-lab 0.275442604414 PASS
+iris-mlp: blood 0.986666700000 numpy 0.986666666667 bend-lab 0.973333333333 | loss 1.0798371 (1.0798368) -> 0.0421533 (0.0421533) PASS
+classical twins: PASS

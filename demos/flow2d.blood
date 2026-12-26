@@ -121,7 +121,7 @@ priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys
     let b3 = tape.param(Vec.filled(OUT_DIM, 0.0f32), [OUT_DIM])?
     let params = tape.params.clone()
     let opt = torch.Adam.new(0.003f32)
-    opt.wd = 0.1f32
+    opt.wd = 0.0f32
     opt.prepare(tape, params.view_of())
     std.sys.Stdio.write_out("hidden: 128\nsteps: $steps_req\neuler: 32\n")?
 

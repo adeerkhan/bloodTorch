@@ -138,3 +138,22 @@ test "cross entropy matches hand-computed logits" {
     assert close(probs.data[2], p0, 1e-5f32)
     assert close(probs.data[2] + probs.data[1] + probs.data[0], 1.0f32, 1e-5f32)
 }
+
+test "counter noise, temb, lin_alphas and rungs match Bend-lab's reference" {
+    let n = torch.noise_of(0u64, 8u64)
+    let want: [f32; 8] = [0.41034016f32, 1.1026458f32, -0.49504882f32, -0.6494084f32, 0.5551125f32, 0.39549133f32, 0.07851227f32, -0.52161753f32]
+    for i in 0..8 {
+        assert close(n.view_of()[i], want[i], 1e-6f32)
+    }
+    let te = torch.temb_of(1u64, 64u64, 4u64)
+    assert te.len() == 8u64
+    assert close(te.view_of()[0], 0.001f32 + 0.0f32, 1e-6f32) || close(te.view_of()[0], std.f32.sin(0.001f32 / 64.0f32), 1e-6f32)
+    let alphas = torch.lin_alphas(64u64)
+    assert alphas.len() == 64u64
+    assert close(alphas.view_of()[0], 0.99552655f32, 1e-6f32)
+    assert (alphas.view_of()[63] - 0.000040853843f32).abs() < 1e-8f32
+    let rs = torch.rungs(64u64, 4u64)
+    assert rs.len() == 16u64
+    assert rs.view_of()[0] == 63u64
+    assert rs.view_of()[15] == 3u64
+}

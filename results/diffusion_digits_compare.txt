@@ -1,0 +1,13 @@
+diffusion-digits, steps=3000
+blood wall 9.50s (train_ms 9316); numpy twin train 14.15s
+data_mean: blood 0.307564735413 numpy 0.307564735413 bend 0.307564740000 | err 0.000 of tol
+first_loss: blood 1.0038879 numpy 1.0038943 bend 1.0038943 | rel err 6.40e-06 (gate 1e-4)
+printed losses: 32 lines
+final_loss: blood 0.0278064 numpy 0.0444931 bend 0.0416787 (reported, not gated)
+sample_mean: blood 0.3571183 numpy 0.3807024 bend 0.3845597 (reported)
+sample_std:  blood 0.3463243 numpy 0.3594193 bend 0.3549075 (reported)
+ddim_mean: blood 0.3884389 numpy 0.4057064 (reported)
+ddim_std:  blood 0.3961242 numpy 0.4072852 (reported)
+samples: blood 4096 numpy 4096; ddim blood 4096 numpy 4096
+early printed-loss max abs delta vs numpy: 1.16e-04
+diffusion-digits twin: PASS
