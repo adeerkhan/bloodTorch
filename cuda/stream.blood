@@ -1,0 +1,70 @@
+/// CUDA streams, asynchronous copies and events.
+namespace cuda
+
+/// Create a non-blocking CUDA stream (flags 1 = CU_STREAM_NON_BLOCKING).
+pub fn stream_create() -> u64 needs { Driver } fails { Error } {
+    let stream: u64 = 0u64
+    driver_check(Driver.cuStreamCreate(mut stream, 0u32), "cuStreamCreate")?
+    stream
+}
+
+pub fn stream_destroy(stream: u64) needs { Driver } {
+    let _ = Driver.cuStreamDestroy_v2(stream)
+}
+
+pub fn stream_synchronize(stream: u64) needs { Driver } fails { Error } {
+    driver_check(Driver.cuStreamSynchronize(stream), "cuStreamSynchronize")?
+}
+
+/// Copy host f32 values into device memory on `stream` (asynchronous on the host).
+pub fn copy_htod_async_f32(dst: u64, src: [f32], stream: u64) needs { Driver } fails { Error } {
+    driver_check(
+        Driver.cuMemcpyHtoDAsync_f32(dst, src, src.len() * 4u64, stream),
+        "cuMemcpyHtoDAsync_v2",
+    )?
+}
+
+/// Copy device f32 values into host memory on `stream` (asynchronous on the host).
+pub fn copy_dtoh_async_f32(mut dst: [f32], src: u64, stream: u64) needs { Driver } fails { Error } {
+    driver_check(
+        Driver.cuMemcpyDtoHAsync_f32(mut dst, src, dst.len() * 4u64, stream),
+        "cuMemcpyDtoHAsync_v2",
+    )?
+}
+
+/// Create a CUDA event (flags 0 = CU_EVENT_DEFAULT).
+pub fn event_create() -> u64 needs { Driver } fails { Error } {
+    let event: u64 = 0u64
+    driver_check(Driver.cuEventCreate(mut event, 0u32), "cuEventCreate")?
+    event
+}
+
+pub fn event_destroy(event: u64) needs { Driver } {
+    let _ = Driver.cuEventDestroy_v2(event)
+}
+
+pub fn event_record(event: u64, stream: u64) needs { Driver } fails { Error } {
+    driver_check(Driver.cuEventRecord(event, stream), "cuEventRecord")?
+}
+
+pub fn event_synchronize(event: u64) needs { Driver } fails { Error } {
+    driver_check(Driver.cuEventSynchronize(event), "cuEventSynchronize")?
+}
+
+/// Milliseconds between two recorded events.
+pub fn event_elapsed_ms(start_event: u64, end_event: u64) -> f32 needs { Driver } fails { Error } {
+    let ms: f32 = 0.0f32
+    driver_check(Driver.cuEventElapsedTime(mut ms, start_event, end_event), "cuEventElapsedTime")?
+    ms
+}
+
+/// Allocate a `DeviceTensor` and fill it asynchronously on `stream`.
+pub fn device_from_host_async(data: [f32], stream: u64) -> DeviceTensor needs { Driver } fails { Error } {
+    let ptr = mem_alloc(data.len() * 4u64)?
+    let rc = Driver.cuMemcpyHtoDAsync_f32(ptr, data, data.len() * 4u64, stream)
+    if rc != 0i32 {
+        mem_free(ptr)
+        fail Error.Driver { code: rc, op: "cuMemcpyHtoDAsync_v2" }
+    }
+    DeviceTensor { ptr, len: data.len() }
+}

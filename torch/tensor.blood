@@ -230,6 +230,32 @@ pub fn pack_b_panels(b: [f32], k: u64, n: u64) -> Vec<f32>
     packed
 }
 
+/// Pack `b[k, n]` into `out` (reusing its storage when the size matches), so repeated
+/// calls do not allocate.
+@overflow(wrap)
+pub fn pack_b_panels_into(b: [f32], k: u64, n: u64, mut out: Vec<f32>)
+    requires b.len() == k * n {
+    let full_tiles = n / 16u64
+    let need = full_tiles * k * 16u64
+    if out.len() < need {
+        out.reserve(need - out.len())
+        while out.len() < need { out.push(0.0f32) }
+    }
+    let pv = out.view_of_mut()
+    for jt in 0..full_tiles {
+        let j = jt * 16u64
+        let base = jt * k * 16u64
+        for p in 0..k {
+            let src = p * n + j
+            let dst = base + p * 16u64
+            let v0 = std.simd.f32x8.load_slice(b, src)
+            let v1 = std.simd.f32x8.load_slice(b, src + 8)
+            std.simd.f32x8.store_slice(v0, mut pv, dst)
+            std.simd.f32x8.store_slice(v1, mut pv, dst + 8)
+        }
+    }
+}
+
 /// Multiply using pre-packed 16-column panels of `b` (see [[pack_b_panels]]); `b` is
 /// still read for the columns past the last full 16-wide tile.
 @overflow(wrap)
@@ -242,7 +268,7 @@ pub fn matmul_f32_packed(
     k: u64,
     n: u64,
 ) requires a.len() == m * k && b.len() == k * n && c.len() == m * n &&
-    packed.len() == (n / 16u64) * k * 16u64 {
+    packed.len() >= (n / 16u64) * k * 16u64 {
     for idx in 0..m * n { c[idx] = 0.0f32 }
     let full_tiles = n / 16u64
     for jt in 0..full_tiles {
@@ -401,6 +427,44 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
         n,
     )
     out
+}
+
+/// Like [[matmul_f32]], but packs `b` into `scratch` (reused storage).
+pub fn matmul_f32_scratch(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64, mut scratch: Vec<f32>)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    pack_b_panels_into(b, k, n, mut scratch)
+    matmul_f32_packed(a, b, scratch.view_of(), mut c, m, k, n)
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks
+/// handed to `std.tasks.Tasks`, packing `b` into `scratch` once before workers start.
+pub fn matmul_f32_par_scratch(
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    m: u64,
+    k: u64,
+    n: u64,
+    chunk_rows: u64,
+    mut scratch: Vec<f32>,
+) needs { std.tasks.Tasks }
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n && chunk_rows > 0 {
+    pack_b_panels_into(b, k, n, mut scratch)
+    let packed_v = scratch.view_of()
+    let chunk_elems = chunk_rows * n
+    std.tasks.par_for_chunks_mut<f32>(mut c, chunk_elems, { chunk: u64, mut part: [f32] =>
+        let row0 = chunk * chunk_rows
+        let rows = part.len() / n
+        matmul_f32_packed(
+            a[row0 * k .. (row0 + rows) * k],
+            b,
+            packed_v,
+            mut part,
+            rows,
+            k,
+            n,
+        )
+    })
 }
 
 /// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks

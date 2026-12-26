@@ -187,3 +187,89 @@ test "cuBLAS sgemm_nn, sgemm_tn and sgemm_nt match scalar references" {
         }
     }
 }
+
+test "stream async copies, kernel launch and events round-trip" {
+    provide { cuda.Driver, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let stream = cuda.stream_create()?
+        defer cuda.stream_destroy(stream)
+        let arch = cuda.arch_option(0i32)?
+        let src = "extern \"C\" __global__ void add_one(const float* x, float* y, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) y[i] = x[i] + 1.0f; }"
+        let cubin = cuda.compile_cubin(src, "add_one.cu", arch)?
+        let module = cuda.module_load(cubin.view_of())?
+        let func = cuda.function_get(module, "add_one")?
+        let host = Vec.with_capacity(1024u64)
+        for i in 0..1024u64 { host.push(i.to_f32() * 0.5f32) }
+        let dev_in = cuda.device_from_host_async(host.view_of(), stream)?
+        defer dev_in.free()
+        let dev_out = cuda.DeviceTensor.zeros(1024u64)?
+        defer dev_out.free()
+
+        let e0 = cuda.event_create()?
+        defer cuda.event_destroy(e0)
+        let e1 = cuda.event_create()?
+        defer cuda.event_destroy(e1)
+        cuda.event_record(e0, stream)?
+        let args: Vec<u64> = [dev_in.ptr, dev_out.ptr, 1024u64]
+        cuda.launch(func, 4u32, 1u32, 1u32, 256u32, 1u32, 1u32, 0u32, stream, args.view_of())?
+        cuda.event_record(e1, stream)?
+        let out = Vec.filled(1024u64, 0.0f32)
+        cuda.copy_dtoh_async_f32(mut out.view_of_mut(), dev_out.ptr, stream)?
+        cuda.stream_synchronize(stream)?
+        cuda.event_synchronize(e1)?
+        let ms = cuda.event_elapsed_ms(e0, e1)?
+        assert ms >= 0.0f32
+        for i in 0..1024u64 {
+            assert (out.view_of()[i] - (host.view_of()[i] + 1.0f32)).abs() < 1e-6f32
+        }
+    }
+}
+
+test "cuBLAS runs on a non-default stream" {
+    provide { cuda.Driver, cuda.Cublas } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let stream = cuda.stream_create()?
+        defer cuda.stream_destroy(stream)
+        let handle = cuda.cublas_handle_create()?
+        defer cuda.cublas_handle_destroy(handle)
+        cuda.cublas_set_stream(handle, stream)?
+        let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let b: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+        let da = cuda.DeviceTensor.from_host(a.view_of())?
+        defer da.free()
+        let db = cuda.DeviceTensor.from_host(b.view_of())?
+        defer db.free()
+        let dc = cuda.DeviceTensor.zeros(4u64)?
+        defer dc.free()
+        cuda.sgemm_nn(handle, da.ptr, db.ptr, dc.ptr, 2, 2, 2)?
+        cuda.stream_synchronize(stream)?
+        let out = dc.to_host()?
+        assert out.view_of() == [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    }
+}
+
+test "cuda.Matmul vectorized 64x64 kernel matches the scalar reference" {
+    provide { cuda.Driver, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let mm = cuda.Matmul.new()?
+        let m: u64 = 68u64
+        let k: u64 = 23u64
+        let n: u64 = 72u64
+        let a = Vec.with_capacity(m * k)
+        let b = Vec.with_capacity(k * n)
+        for i in 0..m * k { a.push(((i % 11u64).to_f32() - 5.0f32) * 0.05f32) }
+        for i in 0..k * n { b.push(((i % 13u64).to_f32() - 6.0f32) * 0.05f32) }
+        let out = Vec.filled(m * n, 0.0f32)
+        mm.run(a.view_of(), b.view_of(), mut out.view_of_mut(), m, k, n)?
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = 0.0
+                for p in 0..k { want += a[i * k + p] * b[p * n + j] }
+                assert (out[i * n + j] - want).abs() < 1e-4f32
+            }
+        }
+    }
+}

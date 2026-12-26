@@ -41,11 +41,11 @@ different set of trade-offs from the Python + C++/CUDA stack:
 - **Deterministic parallelism is real.** `PoolTasks` row-chunked matmul splits output
   rows only, so the parallel training run produces the **same loss and accuracy** as
   sequential element for element (tests assert gradients match to 1e-5; MNIST runs
-  match exactly). Parallel Blood matmul reached ~800 GFLOP/s on 1024³, matching or
-  beating PyTorch's default threaded CPU matmul in paired runs.
+  match exactly). Parallel Blood matmul reached 473–808 GFLOP/s on 1024³ across runs,
+  matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 28 tests include finite-difference
+  `blood test` run in about a second warm; 31 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,13 +77,14 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 28 tests (20 torch + 6 cuda + 2 cuda_demo)
+blood test                                         # 31 tests (20 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
 blood run --release demos.main -- --epochs 1 --seq
 blood run --release bench.main -- 512 512 512 16 # seq vs PoolTasks matmul
 blood run --release cuda_demo.main               # CUDA matmul vs CPU
+blood run --release cuda_demo.main -- streams     # CUDA stream / async copy benchmark
 blood bench torch/bench_tests.blood               # kernel micro-benchmarks
 
 python3 scripts/bench_compare.py                  # isolated PyTorch/NumPy kernel comparison
@@ -94,6 +95,7 @@ python3 scripts/flow2d_compare.py 6000            # Bend-lab flow-2d twin
 python3 scripts/classical_compare.py              # Bend-lab classical tasks
 python3 scripts/char_lm_compare.py                # generic transformer twin
 python3 scripts/periodic_compare.py               # Bend-lab periodic transformer twin
+python3 scripts/diffusion2d_compare.py           # Bend-lab two-moons DDPM + DDIM twin
 python3 scripts/diffusion_digits_compare.py       # Bend-lab diffusion-digits twin
 python3 scripts/report.py                         # results/report.json, index.md, summary.svg
 python3 scripts/make_charts.py                    # regenerate docs/assets/*.svg
@@ -112,13 +114,14 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 | `torch/llama.blood` | BendTorch's two-layer Llama: forward/backward, AdamW, checkpoint bytes (BendTorch format), inference logits |
 | `torch/random.blood` | Bend-lab counter noise (Box-Muller), time embeddings, linear beta/alpha schedule, DDIM rungs |
 | `demos/looped_transformer.blood` | Bend-lab looped transformer (4 stored blocks, runtime passes, 16-note chain puzzle, RoPE/RMSNorm/GQA/SwiGLU) |
-| `cuda/` | CUDA driver API + NVRTC + cuBLAS `extern service` bindings, `DeviceTensor`, safe wrappers, tiled CUDA matmul kernels, 6 tests |
-| `cuda_demo/` | Standalone CUDA demos: matmul (NVRTC kernels vs cuBLAS vs CPU) and `mnist` (full GPU MLP training via cuBLAS + NVRTC kernels), 2 GPU MLP tests |
+| `cuda/` | CUDA driver API + NVRTC + cuBLAS `extern service` bindings, `DeviceTensor`, streams/async copies/events, safe wrappers, tiled + double-buffered CUDA matmul kernels, 9 tests |
+| `cuda_demo/` | Standalone CUDA demos: matmul (scalar 64, vectorized 64v, cuBLAS, CPU), `streams` (async copy benchmark) and `mnist` (full GPU MLP training via cuBLAS + NVRTC kernels), 2 GPU MLP tests |
 | `demos/mnist.blood` | IDX loader, 784-128-10 MLP, Adam, per-epoch/phase timings and accuracy |
 | `demos/mnist_twin.blood` | Exact BendTorch MNIST twin (init.bin, 4 optimizers, batch sizes, invalid-arg checks) |
 | `demos/tiny_llama.blood` | Exact BendTorch two-layer Llama twin: `grads`, `train`, `sample`, `save`, `resume` |
 | `demos/flow2d.blood` | Bend-lab flow-2d twin: SiLU MLP, moons, Weyl levels, Box-Muller, AdamW, Euler sample |
 | `demos/diffusion_digits.blood` | Bend-lab diffusion-digits twin: 72→64→64→64 SiLU denoiser, DDPM + DDIM sampling |
+| `demos/diffusion2d.blood` | Bend-lab two-moons DDPM twin: 10→64→64→2 SiLU denoiser, ancestral + DDIM sampling |
 | `demos/char_lm.blood` | Generic 2-layer causal char transformer built from the Tape ops |
 | `demos/periodic_transformer.blood` | Bend-lab one-block periodic transformer with grads mode |
 | `demos/cancer_knn.blood`, `demos/wine_pca.blood`, `demos/iris_mlp.blood`, `demos/wine_kmeans.blood`, `demos/cancer_naive_bayes.blood`, `demos/iris_crossval.blood` | Bend-lab classical tasks |
@@ -145,6 +148,7 @@ and checks them with BendTorch's tolerance
 | Bend-lab classical (`demos/{cancer_knn,wine_pca,iris_mlp}.blood`) | cancer 3-NN accuracy; wine PCA explained variance; iris 4→8→3 MLP | **PASS** — cancer `0.978102189781` = NumPy = Bend-lab; wine PCA `0.275442604414` = both; iris accuracy `0.986667` = NumPy, `0.973333` Bend-lab (within 0.06 gate), loss `1.0798371 → 0.0421533` (`results/classical_compare.txt`) |
 | Generic char transformer (`demos/char_lm.blood`) | 2-layer transformer (65 vocab, d=32, 2 heads, T=16, B=4, FF=64) built from Tape ops; grads and 20 AdamW steps vs PyTorch twin with same init/batches | **PASS** — grads 25,602 numbers, 3,905 bit-identical, worst 0.032 of tolerance; 20 losses worst 0.031; loss `4.149004 → 3.677404` vs torch `4.149003 → 3.677403` (`results/char_lm_compare.txt`) |
 | Bend-lab diffusion-digits (`demos/diffusion_digits.blood`) | optdigits first 1024 rows, 72→64→64→64 SiLU, 3000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — `data_mean` exact; first loss 1.0038879 vs 1.0038943 (rel 6.4e-6, gate 1e-4); final 0.0278064 vs NumPy 0.0444931 / Bend 0.0416787 (reported, not gated); sample mean/std 0.3571/0.3463 vs NumPy 0.3807/0.3594 / Bend 0.3846/0.3549; Blood 9.0 s train vs NumPy 13-14 s (`results/diffusion_digits_compare.txt`) |
+| Bend-lab diffusion-2d (`demos/diffusion2d.blood`) | two moons, 10→64→64→2 SiLU, 4000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — data stats match; first loss 152.9537 vs NumPy 152.9537048 (delta 4.8e-6, gate 1e-3); printed loss curve max delta 1.8e-5; final 0.0569131 vs NumPy 0.0569123 / Bend 0.0649613 (reported); sample mean/std match NumPy (0.384968/0.599219 x); Blood 1.19 s vs NumPy train (`results/diffusion2d_compare.txt`) |
 
 Note on flow-2d: Bend-lab's `examples/diffusion/flow_matching/main.bend` `CAdamW`
 config has `wd = 0.0`, while its `reference/compare_flow2d.py` used PyTorch
@@ -158,22 +162,56 @@ See [docs/cuda.md](docs/cuda.md) for the full path. In short:
 
 ```sh
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"
-blood test cuda/                                # 4 CUDA tests
+blood test cuda/                                # 9 CUDA tests
 blood build --release cuda_demo.main -o /tmp/cuda_demo
 LD_LIBRARY_PATH="$PWD/.deps/cuda/lib:${LD_LIBRARY_PATH:-}" /tmp/cuda_demo
 ```
 
 `cuda_demo` on the RTX 5060 Laptop (sm_120), `results/cuda_matmul.txt`:
 
-| Shape | max err | CPU 1t | CPU par (28t) | GPU end-to-end | GPU device-only |
-|---|---:|---:|---:|---:|---:|
-| 64x784x128 | 0.0 | 0.151 ms / 85 GF/s | 0.146 ms / 88 GF/s | 0.182 ms / 71 GF/s | 0.039 ms / 328 GF/s |
-| 784x64x128 | 0.0 | 0.135 ms / 95 GF/s | 0.126 ms / 102 GF/s | 0.307 ms / 42 GF/s | 0.0048 ms / 2663 GF/s |
-| 512³ | 0.0 | 2.86 ms / 94 GF/s | 0.636 ms / 422 GF/s | 0.585 ms / 459 GF/s | 0.065 ms / 4141 GF/s |
-| 1024³ | 0.0 | 24.87 ms / 86 GF/s | 4.28 ms / 502 GF/s | 2.60 ms / 827 GF/s | 0.421 ms / 5103 GF/s |
+| Shape | max err | CPU 1t | CPU par (28t) | GPU e2e | GPU 64v device-only | cuBLAS device-only |
+|---|---:|---:|---:|---:|---:|---:|
+| 64x784x128 | 0.0 | 0.175 ms / 74 GF/s | 0.133 ms / 97 GF/s | 0.131 ms / 98 GF/s | 0.054 ms / 236 GF/s | 0.0165 ms / 777 GF/s |
+| 784x64x128 | 0.0 | 0.151 ms / 85 GF/s | 0.241 ms / 53 GF/s | 0.118 ms / 109 GF/s | 0.0051 ms / 2523 GF/s | 0.0108 ms / 1192 GF/s |
+| 512³ | 0.0 | 3.30 ms / 81 GF/s | 0.605 ms / 444 GF/s | 0.557 ms / 482 GF/s | 0.119 ms / 2261 GF/s | 0.0908 ms / 2957 GF/s |
+| 1024³ | 0.0 | 29.87 ms / 72 GF/s | 3.20 ms / 672 GF/s | 2.50 ms / 859 GF/s | 0.616 ms / 3485 GF/s | 1.235 ms / 1739 GF/s |
+
+The `cuda/` package also has `DeviceTensor` (device-resident buffers), cuBLAS
+wrappers (`sgemm_nn`, `sgemm_tn`, `sgemm_nt`), streams (`stream_create`,
+`copy_htod_async_f32`, `copy_dtoh_async_f32`, events) and a double-buffered
+`matmul64v` kernel with `float4` B loads. `cuda_demo streams` measures 32 MiB
+H2D/D2H copies at ~7.2-8.0 GB/s, with async and two-stream copies within noise of
+synchronous PCIe-bound copies (`results/cuda_streams.txt`). `cuda_demo mnist` trains
+the full MNIST MLP on the GPU (see below).
 
 PyTorch's local wheel (`2.14.1+cu126`) has no sm_120 kernels, so the PyTorch GPU
-baseline is pending a cu130+ wheel.
+baseline is pending a cu130+ wheel; installing `torch==2.14.1+cu130` into an
+isolated venv was attempted (see `docs/cuda.md`).
+
+## Bend-lab diffusion-2d (two moons)
+
+`demos/diffusion2d.blood` ports Bend-lab's `examples/diffusion/two_moons/main.bend`:
+128 unnormalised two-moons points, 10 inputs (2 noised coordinates + 8 time
+embedding values), 3 linear layers with SiLU (10→64→64→2), 64-step linear
+schedule, 4000 full-batch AdamW steps (lr 0.01, wd 0), then 128 samples by the
+ancestral DDPM loop and by DDIM (every 4th rung, eta 0). Compared with Bend-lab's
+NumPy twin (`reference/test_diffusion.py`) and the Bend record
+(`scripts/diffusion2d_compare.py`, `results/diffusion2d_compare.txt`):
+
+| metric | Blood | NumPy twin | Bend record |
+|---|---:|---:|---:|
+| `data_mean` (x, y) | 0.5, 0.25 | 0.5, 0.25 | — |
+| `data_std` (x, y) | 0.86602545, 0.4941236 | 0.866025, 0.494124 | — |
+| `first_loss` | 152.9537000 | 152.9537048 | 152.9536900 |
+| `final_loss` | 0.0569131 | 0.0569123 | 0.0649613 |
+| `sample_mean` x / y | 0.38496798 / 0.028367816 | 0.3850017 / 0.0283446 | 0.3850035 / — |
+| `sample_std` x / y | 0.5992185 / 0.4235056 | 0.5992251 / 0.4235015 | 0.5992255 / — |
+| `ddim_mean` x / y | 0.24792057 / -0.20399429 | 0.2479608 / -0.2040205 | — |
+| `ddim_std` x / y | 0.37295654 / 0.6574918 | 0.3729667 / 0.6574883 | — |
+
+The 101 printed loss lines stay within 1.8e-5 of the NumPy curve. Blood trains 4000
+steps and samples both ways in ~1.1-1.2 s wall. `should_print` matches
+Bend-lab's `i = 1, 39, 79, ...` print schedule.
 
 ## Bend-lab looped transformer
 
@@ -254,11 +292,11 @@ CPU demo. `python3 scripts/cuda_mnist_compare.py`:
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 214 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t PoolTasks) | 942 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 197 | 0.3395316 | 94.10% |
+| Blood CPU parallel (28t PoolTasks) | 947 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU evaluation of the 10k test rows takes 10 ms. GPU training is **4.4x** faster
+GPU evaluation of the 10k test rows takes 11 ms. GPU training is **4.8x** faster
 than 28-thread Blood CPU on this small MLP. The `cuda_demo` tests check GPU forward
 logits and one complete AdamW step (gradients, bias grads, ReLU backward, AdamW)
 against a scalar CPU reference (both pass). A real bug in our demo was caught by
@@ -282,18 +320,18 @@ so compare numbers inside one paired run; raw outputs are in [`results/`](result
 
 | Config | Run | Epoch ms | Test acc | Loss |
 |---|---|---:|---:|---:|
-| default (2 epochs) | Blood parallel (`PoolTasks`) | 780 | 96.51% | 0.1344 |
-| default (2 epochs) | Blood sequential | 842 | 96.51% | 0.1344 |
-| default (2 epochs) | PyTorch 1 thread | 826 | 96.80% | 0.1335 |
-| default (2 epochs) | PyTorch default (20t) | 629 | 96.80% | 0.1335 |
-| wide h=512 (1 epoch) | Blood parallel | 2285 | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | Blood sequential | 3087 | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | PyTorch 1 thread | 2208 | 96.69% | 0.2266 |
-| wide h=512 (1 epoch) | PyTorch default | 1318 | 96.66% | 0.2265 |
-| batch=256 (1 epoch) | Blood parallel | 444 | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | Blood sequential | 693 | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | PyTorch 1 thread | 618 | 93.56% | 0.4435 |
-| batch=256 (1 epoch) | PyTorch default | 1604 | 93.56% | 0.4435 |
+| default (2 epochs) | Blood parallel (`PoolTasks`) | 928 | 96.51% | 0.1344 |
+| default (2 epochs) | Blood sequential | 1171 | 96.51% | 0.1344 |
+| default (2 epochs) | PyTorch 1 thread | 1234 | 96.80% | 0.1335 |
+| default (2 epochs) | PyTorch default (20t) | 1187 | 96.80% | 0.1335 |
+| wide h=512 (1 epoch) | Blood parallel | 2856 | 96.74% | 0.2280 |
+| wide h=512 (1 epoch) | Blood sequential | 4543 | 96.74% | 0.2280 |
+| wide h=512 (1 epoch) | PyTorch 1 thread | 3635 | 96.69% | 0.2266 |
+| wide h=512 (1 epoch) | PyTorch default | 2572 | 96.66% | 0.2265 |
+| batch=256 (1 epoch) | Blood parallel | 563 | 93.43% | 0.4380 |
+| batch=256 (1 epoch) | Blood sequential | 948 | 93.43% | 0.4380 |
+| batch=256 (1 epoch) | PyTorch 1 thread | 875 | 93.56% | 0.4435 |
+| batch=256 (1 epoch) | PyTorch default | 618 | 93.56% | 0.4435 |
 
 Blood parallel is on par with PyTorch 1-thread on the default model and faster on
 the large-batch config; PyTorch's threaded path wins on the wide model.
@@ -306,17 +344,17 @@ one process leaves OpenMP pools spinning on this machine):
 
 | Shape | Blood 1t | Blood par (28t) | PyTorch 1t | PyTorch default (20t) | NumPy |
 |---|---:|---:|---:|---:|---:|
-| 64x784x128 | 0.140 ms (91.6 GF/s) | 0.104 ms (123.2) | 0.105 ms (122.2) | 0.040 ms (321.1) | 0.070 ms (182.7) |
-| 784x64x128 | 0.127 ms (101.2) | 0.058 ms (220.5) | 0.111 ms (116.1) | 0.032 ms (405.0) | 3.013 ms (4.3) |
-| 512³ | 2.630 ms (102.1) | 0.454 ms (591.8) | 2.206 ms (121.7) | 0.373 ms (720.3) | 5.417 ms (49.6) |
-| 1024³ | 22.984 ms (93.4) | 2.656 ms (808.5) | 17.777 ms (120.8) | 8.606 ms (249.5) | 15.737 ms (136.5) |
+| 64x784x128 | 0.179 ms (71.6 GF/s) | 0.138 ms (92.9) | 0.141 ms (91.4) | 0.029 ms (442.8) | 0.086 ms (148.7) |
+| 784x64x128 | 0.169 ms (76.1) | 0.147 ms (87.6) | 0.150 ms (85.8) | 0.030 ms (422.9) | 1.805 ms (7.1) |
+| 512³ | 3.458 ms (77.6) | 0.666 ms (402.8) | 3.301 ms (81.3) | 0.440 ms (610.1) | 5.292 ms (50.7) |
+| 1024³ | 29.781 ms (72.1) | 4.540 ms (473.0) | 24.897 ms (86.3) | 11.280 ms (190.4) | 6.034 ms (355.9) |
 
 | Kernel | Blood | PyTorch 1t | PyTorch default |
 |---|---:|---:|---:|
-| Elementwise add, 1M f32 | 0.299 ms | 0.288 ms | 3.256 ms |
-| cross_entropy, 64x65 | 0.0264 ms | 0.0057 ms | 0.0143 ms |
-| softmax, 64x65 | 0.0263 ms | 0.0051 ms | 0.1996 ms |
-| Adam step, 100,352 params | 0.099 ms | 0.143 ms | 1.702 ms |
+| Elementwise add, 1M f32 | 0.353 ms | 0.408 ms | 0.043 ms |
+| cross_entropy, 64x65 | 0.0295 ms | 0.0078 ms | 0.0088 ms |
+| softmax, 64x65 | 0.0347 ms | 0.0072 ms | 0.0066 ms |
+| Adam step, 100,352 params | 0.049 ms | 0.263 ms | 0.169 ms |
 
 What the kernels do: `f32x8` FMA matmul with a 4×16 register tile, `a` row slices,
 B packed into contiguous 16-column panels, and `jt`-outer loop order; matmul is
@@ -327,17 +365,19 @@ split across `PoolTasks` row chunks for the parallel path.
 Working: tensors, SIMD matmul, full transformer op set in the Tape (including
 RMSNorm, RoPE, LinearNB, GatherRows, Softmax/SoftmaxCausal, LayerNorm, GELU,
 Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+momentum,
-MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/classical/looped-transformer
-demos, BendTorch and Bend-lab twins passing, CUDA driver API + NVRTC + cuBLAS +
-DeviceTensor + full GPU MNIST training from Blood, benchmarks and report generator,
-28 tests, clean lint.
+MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
+looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
+NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
+MNIST training from Blood, benchmarks and report generator, 31 tests, clean lint.
 
 Next tracks:
-1. **Kernel quality**: close the remaining single-thread matmul gap (PyTorch ~120
-   vs Blood ~95-105 GFLOP/s), remove the last inner-loop bounds branches, reuse
-   backward scratch buffers, tune small-matmul parallelism. `--lto thin` and
-   `--lto full` build but measured no gain on our hot loops (within noise); PGO
-   needs `llvm-profdata`, which this machine lacks.
+1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free
+   per `p` step (verified by disassembly; LLVM unrolls it 2x), and in-place Adam +
+   reused packing scratch cut MNIST train time ~13% (old 875-896 ms vs new 764-768 ms
+   in interleaved runs). Cross-entropy/softmax are still ~1.3-1.6x slower than
+   PyTorch 1t on 64x65; the single-thread matmul gap remains (~10-25% depending on
+   shape and load). `--lto thin`/`full` build but measured no gain; PGO needs
+   `llvm-profdata`, which this machine lacks.
 2. **CUDA completeness**: streams/async copies, vectorized/double-buffered kernels,
    a GPU backend for the generic Tape, and a PyTorch GPU baseline once a cu130+
    wheel is installed.

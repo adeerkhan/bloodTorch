@@ -27,7 +27,8 @@ compiles CUDA C at run time with NVRTC and launches it with the CUDA driver API.
 | `cuda/matmul.blood` | CUDA C source for two tiled f32 matmul kernels (`matmul64`: 64×64 block tile, 16×16 threads, 4×4 per thread; `matmul32`: 32×32 tile, 2×2 per thread), `Matmul.new()` (NVRTC → CUBIN → module → function), `Matmul.run` (copies + launch + sync) and `Matmul.run_device_only` (repeated launches without copies) |
 | `cuda/device.blood` | `DeviceTensor` (allocate once, `from_host`, `to_host`, `copy_from`, `copy_to`, `free`) for device-resident buffers |
 | `cuda/cublas.blood` | `extern service Cublas` (`cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasSgemm_v2`) and row-major wrappers `sgemm_nn`, `sgemm_tn`, `sgemm_nt` (tested against scalar references) |
-| `cuda/cuda_tests.blood` | 6 tests: device info/arch; NVRTC compile + simple `scale` kernel; `matmul32`; `matmul64`; `DeviceTensor` round trip; cuBLAS NN/TN/NT vs scalar references |
+| `cuda/stream.blood` | `stream_create`/`destroy`/`synchronize`, async H2D/D2H copies (`copy_htod_async_f32`, `copy_dtoh_async_f32`), `event_create`/`record`/`synchronize`/`elapsed_ms`/`destroy`, `device_from_host_async` |
+| `cuda/cuda_tests.blood` | 9 tests: device info/arch; NVRTC compile + simple `scale` kernel; `matmul32`; `matmul64`; `matmul64v`; `DeviceTensor` round trip; cuBLAS NN/TN/NT vs scalar references; stream async copy + kernel + events; cuBLAS on a non-default stream |
 | `cuda_demo/main.blood` | Standalone demo: `cuda_demo` runs the matmul demo (NVRTC kernels, cuBLAS, CPU), `cuda_demo mnist [epochs] [limit_batches]` runs GPU MNIST MLP training |
 | `cuda_demo/mnist.blood` | Full GPU MNIST MLP training: cuBLAS for all matrix products, NVRTC kernels for bias/ReLU/colsum/AdamW, 784-128-10, batch 64, AdamW lr 1e-3 wd 0.01 |
 | `cuda_demo/mnist_tests.blood` | 2 tests: GPU MLP forward logits and one complete AdamW step (forward, backward matmuls, bias grads, ReLU backward, AdamW) vs a scalar CPU reference |
@@ -44,8 +45,11 @@ into `launch` through `needs`; the `torch` package itself remains unsafe-free.
 export PATH="$HOME/.blood/bin:$PATH"
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"   # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test cuda/                                  # 6 CUDA tests (needs the env above)
+blood test cuda/                                  # 9 CUDA tests (needs the env above)
 blood test cuda_demo/                             # 2 GPU MLP tests
+blood run --release cuda_demo.main                # matmul: scalar 64, float4 double-buffered 64v, cuBLAS, CPU
+blood run --release cuda_demo.main -- streams     # H2D/D2H sync vs async on 1 and 2 streams
+blood run --release cuda_demo.main -- mnist 1     # full GPU MNIST MLP training
 blood build --release cuda_demo.main -o /tmp/cuda_demo
 LD_LIBRARY_PATH="$PWD/.deps/cuda/lib:${LD_LIBRARY_PATH:-}" /tmp/cuda_demo
 ```
@@ -57,36 +61,56 @@ requirement, recorded as a finding because a workspace test run links everything
 ## 4. Results on this machine
 
 `cuda_demo` (`results/cuda_matmul.txt`), RTX 5060 Laptop, `sm_120`,
-inputs from sin/cos, `max_err` against CPU `torch.matmul_f32`:
+inputs from sin/cos, `max_err` against CPU `torch.matmul_f32`. Latest run, all
+with `max_err=0.0` against CPU:
 
-Latest run (`results/cuda_matmul.txt`, `cuda_demo`), all with `max_err=0.0`
-against CPU:
-
-| Shape | CPU 1t | CPU par (28t) | GPU e2e | GPU device-only | cuBLAS device-only |
+| Shape | CPU 1t | CPU par (28t) | GPU e2e | GPU 64v device-only | cuBLAS device-only |
 |---|---:|---:|---:|---:|---:|
-| 64x784x128 | 0.203 ms / 63 GF/s | 0.129 ms / 100 GF/s | 0.123 ms / 104 GF/s | 0.074 ms / 173 GF/s | 0.0166 ms / 775 GF/s |
-| 784x64x128 | 0.160 ms / 80 GF/s | 0.143 ms / 90 GF/s | 0.126 ms / 102 GF/s | 0.0050 ms / 2557 GF/s | 0.0123 ms / 1048 GF/s |
-| 512³ | 3.57 ms / 75 GF/s | 0.647 ms / 415 GF/s | 1.119 ms / 240 GF/s | 0.0827 ms / 3247 GF/s | 0.154 ms / 1742 GF/s |
-| 1024³ | 29.13 ms / 74 GF/s | 3.74 ms / 574 GF/s | 3.12 ms / 688 GF/s | 0.712 ms / 3015 GF/s | 1.345 ms / 1596 GF/s |
+| 64x784x128 | 0.175 ms / 74 GF/s | 0.133 ms / 97 GF/s | 0.131 ms / 98 GF/s | 0.054 ms / 236 GF/s | 0.0165 ms / 777 GF/s |
+| 784x64x128 | 0.151 ms / 85 GF/s | 0.241 ms / 53 GF/s | 0.118 ms / 109 GF/s | 0.0051 ms / 2523 GF/s | 0.0108 ms / 1192 GF/s |
+| 512³ | 3.30 ms / 81 GF/s | 0.605 ms / 444 GF/s | 0.557 ms / 482 GF/s | 0.119 ms / 2261 GF/s | 0.0908 ms / 2957 GF/s |
+| 1024³ | 29.87 ms / 72 GF/s | 3.20 ms / 672 GF/s | 2.50 ms / 859 GF/s | 0.616 ms / 3485 GF/s | 1.235 ms / 1739 GF/s |
 
-An earlier run of the same binary took 0.421 ms (5103 GF/s) on 1024³ and 0.585 ms
-end-to-end for 512³: GPU clock/thermal state moves absolute numbers by ~1.5-2x.
+Repeated runs moved device-only 1024³ between 2.2 and 5.1 TFLOP/s and 512³
+between 2.1 and 4.1 TFLOP/s (GPU clock/thermal state and run-to-run noise); the
+64v kernel and the scalar 64 tile were within noise of each other across runs.
 Always compare cells inside one run.
+
+### Streams and async copies
+
+`cuda_demo streams` (`results/cuda_streams.txt`), RTX 5060 Laptop:
+
+| operation (32 MiB H2D or D2H) | ms | GB/s |
+|---|---:|---:|
+| sync HtoD + cuCtxSynchronize | 4.20 | 8.00 |
+| async HtoD on stream + cuStreamSynchronize | 4.65 | 7.22 |
+| sync DtoH | 4.37 | 7.68 |
+| async DtoH on stream | 4.60 | 7.29 |
+| two 16 MiB copies: sync sequential | 4.26 | 7.88 |
+| two 16 MiB copies: one stream, async | 4.62 | 7.26 |
+| two 16 MiB copies: two streams, async | 4.36 | 7.69 |
+
+At this size the copies are PCIe bandwidth bound: async copies and two streams
+do not beat one stream or synchronous copies within noise. The API and event
+timing are exercised by tests; overlapping compute with copies (double-buffered
+batches) is where streams would pay off next.
 
 Reading:
 
 - The GPU kernel is correct on all shapes (max error 0.0 because both CPU and GPU
   accumulate in the same `p` order with FMA, so the results agree bit for bit;
   tests also check `1e-5`/`1e-4` tolerances against scalar references).
-- Device-only 1024³ runs at ~5.1 TFLOP/s (0.42 ms) and 512³ at ~4.1 TFLOP/s
-  (0.065 ms); end-to-end with host copies and sync is 2.6 ms / 0.58 ms, still
-  10-17× faster than single-thread Blood CPU and 1.6-7× faster than 28-thread
-  `PoolTasks` CPU matmul.
-- For tiny shapes (64x784x128, 784x64x128) copies dominate; a real GPU backend
-  must keep data on device across layers (the next step).
-- These are first-try kernels: no `float4` vectorized loads, no double buffering,
-  no register tiling beyond 4×4, no `cuBLAS` comparison. Theoretical FP32 peak
-  for this GPU is well above 5 TFLOP/s, so there is headroom.
+- Device-only 1024³ runs at ~3.5 TFLOP/s (0.616 ms) in the latest run (up to
+  ~5.1 TFLOP/s in an earlier, cooler run) and 512³ at ~2.3 TFLOP/s (0.119 ms);
+  end-to-end with host copies and sync is 2.50 ms / 0.557 ms, ~5-12x faster than
+  single-thread Blood CPU and ~1.1-1.3x faster than 28-thread `PoolTasks` CPU
+  matmul in the latest run.
+- cuBLAS is much faster on the smallest shapes (64x784x128: 777 vs 236 GF/s) and
+  comparable on 512³/1024³ (2957 / 1739 GF/s) in this single-run measurement.
+- For tiny shapes copies dominate; keeping data device-resident across layers using
+  `DeviceTensor` (done for GPU MNIST below) is the direction.
+- The 64v kernel uses float4 B loads and double-buffered shared memory; further
+  headroom is in wider register tiles and bank-conflict-free shared memory.
 
 ## 5. What this proves for Blood
 
@@ -103,15 +127,22 @@ Reading:
 
 ## 6. What remains
 
-1. Streams and asynchronous copies; overlap host transfers with kernels.
-2. Vectorized loads (`float4`), double-buffered shared memory and wider register
-   tiling in our NVRTC kernels (cuBLAS still wins on small shapes; our kernel wins
-   on 512³/1024³ device-only in the measured run).
+1. Overlapping host transfers with kernels using streams (events and async copies
+   exist; the bandwidth-bound copies at 32 MiB saw no gain yet).
+2. Further kernel tuning: wider register tiles, bank-conflict-free shared-memory
+   padding, and more shapes (cuBLAS still wins on the smallest shapes; our 64v
+   kernel is competitive on 512³/1024³ device-only in the measured run).
 3. A GPU backend for the generic `torch.Tape` (so `demos/char_lm.blood`,
    `demos/flow2d.blood` etc. can switch devices), plus GPU kernels for softmax,
    layer norm, RoPE and cross-entropy.
 4. A GPU char-LM/MNIST benchmark against PyTorch GPU once a cu130+ PyTorch wheel
-   is installed (the local cu126 wheel has no sm_120 kernels).
+   is usable on Python 3.15 (the local cu126 wheel has no sm_120 kernels; the
+   cu130 install attempt is recorded below).
+5. PyTorch cu130 wheel install attempt: `torch==2.14.1+cu130` cp315 wheels exist,
+   but `uv pip install` into an isolated venv timed out downloading
+   `nvidia-cufft` from pypi.nvidia.com once and then hit index/ABI resolution
+   conflicts. We kept the working cu126 environment untouched and did not install
+   cu130; the GPU numbers above are therefore Blood-only plus cuBLAS/NVRTC baselines.
 
 ## 7. GPU MNIST MLP training in Blood
 
@@ -132,11 +163,11 @@ is in `scripts/cuda_mnist_compare.py`.
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 214 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t PoolTasks) | 942 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 197 | 0.3395316 | 94.10% |
+| Blood CPU parallel (28t PoolTasks) | 947 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU evaluation (10k test rows) takes 10 ms. GPU training is 4.4x faster than the
+GPU evaluation (10k test rows) takes 11 ms. GPU training is 4.8x faster than the
 28-thread Blood CPU run on this small MLP; the remaining cost is dominated by
 per-batch host transfers and launch latency (938 batches).
 

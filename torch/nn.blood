@@ -30,7 +30,8 @@ pub fn Adam.prepare(mut opt: Adam, t: Tape, params: [u64]) {
     }
 }
 
-/// One Adam update over the parameter leaves in `params`.
+/// One Adam update over the parameter leaves in `params`. Updates the parameter
+/// and both moment buffers in place (no per-step allocations).
 pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
     opt.b1t *= opt.beta1
     opt.b2t *= opt.beta2
@@ -49,15 +50,9 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
         let pid = params[k]
         let n = t.nodes[pid].value.len()
         let gv = t.nodes[pid].grad.view_of()
-        let cur = t.nodes[pid].value.view_of()
-        let mv = opt.m[k].view_of()
-        let vv = opt.v[k].view_of()
-        let out = Vec.filled(n, 0.0f32)
-        let mnew = Vec.filled(n, 0.0f32)
-        let vnew = Vec.filled(n, 0.0f32)
-        let ov = out.view_of_mut()
-        let mnv = mnew.view_of_mut()
-        let vnv = vnew.view_of_mut()
+        let cur = t.nodes[pid].value.view_of_mut()
+        let mv = opt.m[k].view_of_mut()
+        let vv = opt.v[k].view_of_mut()
         let w = (n / 8u64) * 8u64
         let j: u64 = 0
         while j < w {
@@ -72,23 +67,20 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
             let denom = std.simd.f32x8.sqrt(vhat) + std.simd.f32x8.splat(eps)
             let decayed = cx * std.simd.f32x8.splat(1.0f32 - lr * wd)
             let upd = decayed - (mhat * std.simd.f32x8.splat(lr)) / denom
-            mi.store_slice(mut mnv, j)
-            vi.store_slice(mut vnv, j)
-            upd.store_slice(mut ov, j)
+            mi.store_slice(mut mv, j)
+            vi.store_slice(mut vv, j)
+            upd.store_slice(mut cur, j)
             j += 8
         }
         while j < n {
             let gx = gv[j]
             let mi = om1 * gx + b1 * mv[j]
             let vi = om2 * gx * gx + b2 * vv[j]
-            mnv[j] = mi
-            vnv[j] = vi
-            ov[j] = cur[j] * (1.0f32 - lr * wd) - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)
+            mv[j] = mi
+            vv[j] = vi
+            cur[j] = cur[j] * (1.0f32 - lr * wd) - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)
             j += 1
         }
-        opt.m[k] = mnew
-        opt.v[k] = vnew
-        t.nodes[pid].value = out
     }
 }
 

@@ -32,6 +32,8 @@ EVIDENCE = [
      "Generic 2-layer causal char transformer twin vs PyTorch", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
+    ("diffusion2d_compare.txt", "python3 scripts/diffusion2d_compare.py",
+     "Bend-lab diffusion-2d (two moons DDPM + DDIM) twin vs NumPy and Bend record", "PASS"),
     ("periodic_compare.txt", "python3 scripts/periodic_compare.py",
      "Bend-lab periodic transformer twin vs PyTorch", "PASS"),
     ("looped_compare.txt", "python3 scripts/looped_compare.py --full",
@@ -41,11 +43,15 @@ EVIDENCE = [
     ("mnist_compare.md", "python3 scripts/mnist_compare.py",
      "MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default", "measured"),
     ("cuda_matmul.txt", "LD_LIBRARY_PATH=.deps/cuda/lib .../cuda_demo",
-     "CUDA matmul demo: NVRTC kernels vs cuBLAS vs CPU (Blood/parallel)", "measured"),
+     "CUDA matmul demo: NVRTC kernels (scalar 64, double-buffered float4 64v) vs cuBLAS vs CPU", "measured"),
+    ("cuda_streams.txt", "LD_LIBRARY_PATH=.deps/cuda/lib .../cuda_demo streams",
+     "CUDA streams and async H2D/D2H copy bandwidth vs synchronous copies", "measured"),
     ("cuda_mnist_compare.txt", "python3 scripts/cuda_mnist_compare.py",
      "GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs CPU Blood and PyTorch", "PASS"),
     ("profile_mnist.txt", "PROF_DIR=/tmp/opencode/prof blood profile --release --lines demos.main -- --epochs 1 --bend-init --data data/bendtorch/mnist",
      "blood profile fallback (libprof.so) hot functions and static findings", "measured"),
+    ("profile_alloc_mnist.txt", "PROF_DIR=/tmp/opencode/prof blood profile --release --alloc demos.main -- --epochs 1 --train-limit 64",
+     "blood profile allocation hotspots after scratch-buffer reuse", "measured"),
 ]
 
 RED = "#dc1f3a"

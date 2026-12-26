@@ -1,0 +1,99 @@
+/// Stream and asynchronous-copy benchmark: synchronous vs asynchronous host-to-device
+/// and device-to-host copies, plus two copies on one stream vs two streams.
+namespace cuda_demo
+
+priv const N_COPY: u64 = 8_388_608u64     // 32 MiB of f32
+priv const N_HALF: u64 = 4_194_304u64    // 16 MiB of f32
+priv const REPS: u64 = 5u64
+
+pub fn run_streams() -> u8 needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, std.sys.IoError } {
+    let ctx = cuda.context_create()?
+    defer cuda.context_destroy(ctx)
+    let stream = cuda.stream_create()?
+    defer cuda.stream_destroy(stream)
+    let buf = Vec.filled(N_COPY, 0.5f32)
+
+    // ---- single 32 MiB copy ----
+    let dev = cuda.DeviceTensor.zeros(N_COPY)?
+    defer dev.free()
+    // warm-up
+    cuda.copy_htod_f32(dev.ptr, buf.view_of())?
+    cuda.synchronize()?
+    let t0 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_htod_f32(dev.ptr, buf.view_of())?
+        cuda.synchronize()?
+    }
+    let sync_ns = (std.perf.now_ns() - t0) / REPS
+    let t1 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_htod_async_f32(dev.ptr, buf.view_of(), stream)?
+        cuda.stream_synchronize(stream)?
+    }
+    let async_ns = (std.perf.now_ns() - t1) / REPS
+    let out = Vec.filled(N_COPY, 0.0f32)
+    cuda.copy_dtoh_f32(mut out.view_of_mut(), dev.ptr)?
+    cuda.synchronize()?
+    let t2 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_dtoh_f32(mut out.view_of_mut(), dev.ptr)?
+        cuda.synchronize()?
+    }
+    let sync_d_ns = (std.perf.now_ns() - t2) / REPS
+    let t3 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_dtoh_async_f32(mut out.view_of_mut(), dev.ptr, stream)?
+        cuda.stream_synchronize(stream)?
+    }
+    let async_d_ns = (std.perf.now_ns() - t3) / REPS
+    let bytes = N_COPY.to_f64() * 4.0f64
+    std.sys.Stdio.write_out("copy_bytes=${bytes}\n")?
+    std.sys.Stdio.write_out("sync_htod_ms=${sync_ns.to_f64() / 1_000_000.0f64} sync_htod_gbps=${(bytes / sync_ns.to_f64())}\n")?
+    std.sys.Stdio.write_out("async_htod_ms=${async_ns.to_f64() / 1_000_000.0f64} async_htod_gbps=${(bytes / async_ns.to_f64())}\n")?
+    std.sys.Stdio.write_out("sync_dtoh_ms=${sync_d_ns.to_f64() / 1_000_000.0f64} sync_dtoh_gbps=${(bytes / sync_d_ns.to_f64())}\n")?
+    std.sys.Stdio.write_out("async_dtoh_ms=${async_d_ns.to_f64() / 1_000_000.0f64} async_dtoh_gbps=${(bytes / async_d_ns.to_f64())}\n")?
+
+    // ---- two 16 MiB copies: sequential vs one stream vs two streams ----
+    let ha = Vec.filled(N_HALF, 0.25f32)
+    let hb = Vec.filled(N_HALF, 0.75f32)
+    let da = cuda.DeviceTensor.zeros(N_HALF)?
+    defer da.free()
+    let db = cuda.DeviceTensor.zeros(N_HALF)?
+    defer db.free()
+    let stream2 = cuda.stream_create()?
+    defer cuda.stream_destroy(stream2)
+    // warm-up
+    cuda.copy_htod_async_f32(da.ptr, ha.view_of(), stream)?
+    cuda.copy_htod_async_f32(db.ptr, hb.view_of(), stream2)?
+    cuda.stream_synchronize(stream)?
+    cuda.stream_synchronize(stream2)?
+
+    let t4 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_htod_f32(da.ptr, ha.view_of())?
+        cuda.copy_htod_f32(db.ptr, hb.view_of())?
+        cuda.synchronize()?
+    }
+    let seq2_ns = (std.perf.now_ns() - t4) / REPS
+    let t5 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_htod_async_f32(da.ptr, ha.view_of(), stream)?
+        cuda.copy_htod_async_f32(db.ptr, hb.view_of(), stream)?
+        cuda.stream_synchronize(stream)?
+    }
+    let one_stream_ns = (std.perf.now_ns() - t5) / REPS
+    let t6 = std.perf.now_ns()
+    for _ in 0..REPS {
+        cuda.copy_htod_async_f32(da.ptr, ha.view_of(), stream)?
+        cuda.copy_htod_async_f32(db.ptr, hb.view_of(), stream2)?
+        cuda.stream_synchronize(stream)?
+        cuda.stream_synchronize(stream2)?
+    }
+    let two_stream_ns = (std.perf.now_ns() - t6) / REPS
+    let bytes2 = 2.0f64 * N_HALF.to_f64() * 4.0f64
+    std.sys.Stdio.write_out("sync2_ms=${seq2_ns.to_f64() / 1_000_000.0f64} sync2_gbps=${(bytes2 / seq2_ns.to_f64())}\n")?
+    std.sys.Stdio.write_out("one_stream2_ms=${one_stream_ns.to_f64() / 1_000_000.0f64} one_stream2_gbps=${(bytes2 / one_stream_ns.to_f64())}\n")?
+    std.sys.Stdio.write_out("two_streams2_ms=${two_stream_ns.to_f64() / 1_000_000.0f64} two_streams2_gbps=${(bytes2 / two_stream_ns.to_f64())}\n")?
+    let _ = stream2
+    0
+}

@@ -1,0 +1,52 @@
+profile demos.main  cpu=intel-f6m183  mode=release  def=4a3d3248  std=default (ok)  ck=0x299a69a7f3353d8e
+CHECKSUM_MISMATCH: Blood run 2: checksum mismatch (pass --no-checksum if stdout varies across runs)
+run (med of 6 +1w): wall 221.04ms  instrumentation rss 225.6MiB  text 478.5KiB  stripped 632.0KiB  load 11.24/28
+pmu: insns 976.27M  cycles 356.01M  ipc 2.74  br-miss 112.2K  l1d 3.24M  dtlb 5.5K  llc 337.9K
+stalls & mem: fe n/a  be n/a  stlf 1.1K  allocs 1.3K  buf-copies 163  regime=COMPUTE_BOUND
+retain (exit): slab mapped 1.0MiB (kept 0B)  arena heap 0B (peak 0B)  region 0B (peak 0B)
+
+STATIC FUNCTIONS (top 2 of 15, objdump=/usr/bin/objdump)
+  43748B  vec=32B  frame=2304B  spills=1295  traps=114 avx2=300  demos.train
+  27894B  vec=32B  frame=1752B  spills=1022  traps=104 avx2=385  torch.backward_small
+
+FINDINGS (15 total, 44 objects)
+ 1. LoopTrap demos.train (demos/mnist.blood) count=114: __blood_trap_integer_overflow (bir_checked=21)
+    fix: slice src[start..end] once before loop or add requires bound
+ 2. LoopTrap torch.backward_small (torch/autograd.blood) count=104: __blood_trap_requires_violation (bir_checked=18)
+    fix: slice src[start..end] once before loop or add requires bound
+ 3. LoopTrap torch.matmul_f32_packed (torch/tensor.blood) count=17: __blood_trap_bounds (bir_checked=10)
+    fix: slice src[start..end] once before loop or add requires bound
+  ... (+12 more; pass --json for full list)
+ALLOC: allocs 1.3K  bytes 306.5MiB (239701.1 B/alloc)  buf-copies 163  runtime-sites=15  static-relocs=15
+RUNTIME ALLOC SITES (15):
+  209.4MiB  2x  elem=4B  demos:demos.load_images#50ddb5408fa63376c21f2bb9dda8931daae9ee6197cb11adac602ccaa4e34a9d (demos/mnist.blood:77)  <- demos_demos.load_images_50ddb5408fa63376c21f2bb9dda8931daae9ee61
+  52.4MiB  4x  elem=1B  std.bytes.Bytes.with_capacity (std/bytes.blood:46)
+  29.9MiB  157x  elem=4B  demos:demos.evaluate (demos/mnist.blood:153)  <- demos_demos.train_7b2a532ce4babea7ca3fc249fed3c79944c253528f34d9
+  5.3MiB  314x  elem=4B  torch:torch.Tape.linear (torch/autograd.blood:186)  <- torch_torch.Tape.linear
+  4.9MiB  158x  elem=4B  torch:torch.Tape.relu (torch/autograd.blood:212)  <- torch_torch.Tape.relu
+  660.1KiB  8x  elem=4B  torch:torch.accum_grad (torch/autograd.blood:695)  <- torch_torch.accum_grad
+  546.9KiB  2x  elem=8B  demos:demos.load_labels#3db5cd7c99b6e1f433562b662e9e4c5ea89ba442e346802f18fbbf1d52e6cbcd (demos/mnist.blood:92)  <- demos_demos.load_labels_3db5cd7c99b6e1f433562b662e9e4c5ea89ba442
+  397.6KiB  4x  elem=4B  torch:torch.Adam.prepare (torch/nn.blood:28)  <- demos_demos.train_7b2a532ce4babea7ca3fc249fed3c79944c253528f34d9
+  397.6KiB  4x  elem=4B  torch:torch.Adam.prepare (torch/nn.blood:29)  <- torch.Adam.prepare
+  397.6KiB  4x  elem=4B  torch:torch.seed_backward (torch/autograd.blood:718)  <- torch_torch.seed_backward
+  397.0KiB  2x  elem=4B  torch:torch.init_normal_vec (torch/nn.blood:89)  <- demos_demos.train_7b2a532ce4babea7ca3fc249fed3c79944c253528f34d9
+  397.0KiB  2x  elem=4B  torch:torch.linear_backward_par#9a8ce34559f3aa150e39bca43dba94f9361499f3a9e8ffa6cf5edc6741e7d10e (torch/autograd.blood:1229)  <- demos_demos.train_7b2a532ce4babea7ca3fc249fed3c79944c253528f34d9
+  397.0KiB  2x  elem=4B  torch:torch.linear_backward_par#9a8ce34559f3aa150e39bca43dba94f9361499f3a9e8ffa6cf5edc6741e7d10e (torch/autograd.blood:1235)  <- torch.linear_backward_par
+  392.0KiB  1x  elem=4B  std.buf.reserve#50cfd834569c5dc2b671fa67c697762a5f8e91625a135c67d7b7ca3fcd48294b (std/vec.blood:42)  <- torch_torch.pack_b_panels_into
+  228.0KiB  2x  elem=4B  torch:torch.linear_backward_par#9a8ce34559f3aa150e39bca43dba94f9361499f3a9e8ffa6cf5edc6741e7d10e (torch/autograd.blood:1231)  <- torch.linear_backward_par
+STATIC ALLOC RELOCS (15):
+  demos.train (alloc=72 copy=0, blood$std.rt.buf_regrow_u8_val$4ef43770e626996a578fa49f8855c20c)
+  torch.backward_small (alloc=24 copy=0, blood$std.rt.buf_alloc_zeroed_buf$abc312a671222604d2557c743369c5d1)
+  std.rt.buf_grow_val_aligned (alloc=6 copy=0, blood$std.rt.buf_grow_val_slow$086fd21d49d68fe07a3439b208ed18df)
+  std.rt.buf_regrow_empty_fast (alloc=4 copy=0, blood$std.rt.buf_regrow_empty_miss$486c0d074b02631d0161784296a207d8)
+  std.rt.buf_grow_val (alloc=3 copy=0, blood$std.rt.buf_grow_val_slow$086fd21d49d68fe07a3439b208ed18df)
+  std.rt.buf_grow_val_fast_a16 (alloc=3 copy=0, blood$std.rt.buf_grow_val_miss$d09ea0b424d08a2d932e333519b3d290)
+  torch.Tape.linear (alloc=3 copy=0, blood$std.rt.buf_alloc_zeroed_buf$abc312a671222604d2557c743369c5d1)
+  torch.Tape.linear_par (alloc=3 copy=0, blood$std.rt.buf_alloc_zeroed_buf$abc312a671222604d2557c743369c5d1)
+  buf_cow<Buf_Str> (alloc=0 copy=2, blood$std.rt.buf_copy_val_aligned$7eece1b599e48ec6b73fc9fc5b2ebe2c)
+  demos.load_images (alloc=2 copy=0, blood$std.rt.buf_regrow_u8_val$4ef43770e626996a578fa49f8855c20c)
+  demos.load_labels (alloc=2 copy=0, blood$std.rt.buf_regrow_u8_val$4ef43770e626996a578fa49f8855c20c)
+  std.rt.buf_alloc_exact_buf (alloc=2 copy=0, blood$std.rt.buf_alloc_checked_aligned$2c2d630a4516f7f4d2d98027f62c7d5f)
+  std.rt.buf_alloc_exact_buf_aligned (alloc=2 copy=0, blood$std.rt.buf_alloc_checked_aligned$2c2d630a4516f7f4d2d98027f62c7d5f)
+  std.rt.buf_regrow_u8_val (alloc=2 copy=0, blood$std.rt.buf_regrow_u8_val_slow$86dbf92f765a75f287c136663f1f1675)
+  std.rt.buf_regrow_u8_val_aligned (alloc=2 copy=0, blood$std.rt.buf_regrow_u8_val_slow$86dbf92f765a75f287c136663f1f1675)

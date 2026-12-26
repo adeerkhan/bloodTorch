@@ -28,6 +28,9 @@ pub fn main() -> u8 fails { cuda.Error, std.sys.IoError, std.Malformed, torch.Er
         std.Unsafe,
     } {
         let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "streams" {
+            return run_streams()?
+        }
         if args.len() > 0u64 && args[0] == "mnist" {
             let epochs = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 1u64 } else { 1u64 }
             let limit_batches = if args.len() > 2u64 { std.num.parse_u64(args[2]) ?? 0u64 } else { 0u64 }
@@ -96,22 +99,20 @@ pub fn main() -> u8 fails { cuda.Error, std.sys.IoError, std.Malformed, torch.Er
                 e2e_vals.push(std.perf.now_ns() - t0)
             }
             let gpu_ms = median_ms(e2e_vals)
-            let use32 = !(m >= 64u64 && n >= 64u64)
             let reps = if m >= 512u64 { 20u64 } else { 100u64 }
-            let dev_ns = mm.run_device_only(
-                a.view_of(),
-                b.view_of(),
-                mut gpu2.view_of_mut(),
-                m,
-                k,
-                n,
-                use32,
-                reps,
+            // kind 2 = 64x64 tile, kind 3 = 64x64 double-buffered + float4 loads
+            let dev64_ns = mm.run_device_only(
+                a.view_of(), b.view_of(), mut gpu2.view_of_mut(), m, k, n, 2u64, reps,
             )?
-            let dev_ms = dev_ns.to_f64() / 1_000_000.0f64 / reps.to_f64()
+            let devv_ns = mm.run_device_only(
+                a.view_of(), b.view_of(), mut gpu2.view_of_mut(), m, k, n, 3u64, reps,
+            )?
+            let dev64_ms = dev64_ns.to_f64() / 1_000_000.0f64 / reps.to_f64()
+            let dev_ms = devv_ns.to_f64() / 1_000_000.0f64 / reps.to_f64()
             let cpu_gf = flops / (cpu_ms * 1_000_000.0f64)
             let par_gf = flops / (par_ms * 1_000_000.0f64)
             let gpu_gf = flops / (gpu_ms * 1_000_000.0f64)
+            let dev64_gf = flops / (dev64_ms * 1_000_000.0f64)
             let dev_gf = flops / (dev_ms * 1_000_000.0f64)
 
             let da = cuda.DeviceTensor.from_host(a.view_of())?
@@ -134,7 +135,7 @@ pub fn main() -> u8 fails { cuda.Error, std.sys.IoError, std.Malformed, torch.Er
             let cb_ms = cb_ns.to_f64() / 1_000_000.0f64 / reps_cb.to_f64()
             let cb_gf = flops / (cb_ms * 1_000_000.0f64)
             std.sys.Stdio.write_out(
-                "shape=${m}x${k}x${n} max_err=${max_err} cpu_ms=${cpu_ms} cpu_gflops=${cpu_gf} par_ms=${par_ms} par_gflops=${par_gf} gpu_ms=${gpu_ms} gpu_gflops=${gpu_gf} gpu_device_ms=${dev_ms} gpu_device_gflops=${dev_gf} cublas_ms=${cb_ms} cublas_gflops=${cb_gf}\n",
+                "shape=${m}x${k}x${n} max_err=${max_err} cpu_ms=${cpu_ms} cpu_gflops=${cpu_gf} par_ms=${par_ms} par_gflops=${par_gf} gpu_ms=${gpu_ms} gpu_gflops=${gpu_gf} gpu64_ms=${dev64_ms} gpu64_gflops=${dev64_gf} gpu_vec_ms=${dev_ms} gpu_vec_gflops=${dev_gf} cublas_ms=${cb_ms} cublas_gflops=${cb_gf}\n",
             )?
         }
     }

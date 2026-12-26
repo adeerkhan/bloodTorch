@@ -1,29 +1,29 @@
-profile demos.main  cpu=intel-f6m183  mode=release  def=4a3d3248  std=default (ok)  ck=0xd8baf41cb385bc00
+profile demos.main  cpu=intel-f6m183  mode=release  def=4a3d3248  std=default (ok)  ck=0xcaebdfd0e2d1de1e
 CHECKSUM_MISMATCH: Blood run 2: checksum mismatch (pass --no-checksum if stdout varies across runs)
-run (med of 6 +1w): wall 1313.89ms  rss 226.0MiB  text 482.0KiB  stripped 684.0KiB  load 6.57/28
-pmu: insns 16.209B  cycles 10.134B  ipc 1.60  br-miss 12.49M  l1d 117.38M  dtlb 928.5K  llc 5.77M
-stalls & mem: fe n/a  be n/a  stlf 1.19M  allocs 55.9K  buf-copies 4.8K  regime=MIXED
+run (med of 6 +1w): wall 1150.97ms  rss 226.0MiB  text 479.7KiB  stripped 680.0KiB  load 11.35/28
+pmu: insns 16.496B  cycles 9.760B  ipc 1.69  br-miss 11.91M  l1d 121.48M  dtlb 955.7K  llc 5.93M
+stalls & mem: fe n/a  be n/a  stlf 1.24M  allocs 40.7K  buf-copies 4.8K  regime=MIXED
 retain (exit): slab mapped 1.0MiB (kept 0B)  arena heap 0B (peak 0B)  region 0B (peak 0B)
 note: perf unavailable (perf not found); falling back to /tmp/opencode/prof/libprof.so
 note: SIGPROF, self-time only, no call stacks (ITIMER_PROF effective rate is clamped by kernel CONFIG_HZ)
 note: --lines is unsupported under libprof.so (SIGPROF emits symbol names without raw PCs; use perf, sample, or xctrace)
 
-HOT FUNCTIONS (sigprof @ 10000Hz, 1480/1480 mapped)
+HOT FUNCTIONS (sigprof @ 10000Hz, 1390/1390 mapped)
   24.7% (24.7%)  demos.train (demos/mnist.blood)
-  17.8% (17.8%)  torch.matmul_f32_packed (torch/tensor.blood)
-  12.1% (12.1%)  [libc.so.6]
-  8.5% (8.5%)  demos.load_images (demos/mnist.blood)
-  8.2% (8.2%)  torch.accum_grad (torch/autograd.blood)
+  19.1% (19.1%)  torch.matmul_f32_packed (torch/tensor.blood)
+  9.4% (9.4%)  torch.accum_grad (torch/autograd.blood)
+  9.0% (9.0%)  demos.load_images (demos/mnist.blood)
+  7.6% (7.6%)  libc.so.6!syscall
 
 STATIC FUNCTIONS (top 3 of 15, objdump=/usr/bin/objdump)
-  46786B  vec=32B  frame=2368B  spills=1469  traps=112 avx2=500  demos.train
-  27543B  vec=32B  frame=1736B  spills=1010  traps=102 avx2=352  torch.backward_small
+  43748B  vec=32B  frame=2304B  spills=1295  traps=114 avx2=300  demos.train
+  27894B  vec=32B  frame=1752B  spills=1022  traps=104 avx2=385  torch.backward_small
   4492B  vec=32B  frame=704B  spills=70  traps=17 avx2=301  torch.matmul_f32_packed
 
 FINDINGS (15 total, 44 objects)
- 1. LoopTrap demos.train (demos/mnist.blood) count=112: __blood_trap_integer_overflow (bir_checked=21)
+ 1. LoopTrap demos.train (demos/mnist.blood) count=114: __blood_trap_integer_overflow (bir_checked=21)
     fix: slice src[start..end] once before loop or add requires bound
- 2. LoopTrap torch.backward_small (torch/autograd.blood) count=102: __blood_trap_requires_violation (bir_checked=18)
+ 2. LoopTrap torch.backward_small (torch/autograd.blood) count=104: __blood_trap_requires_violation (bir_checked=18)
     fix: slice src[start..end] once before loop or add requires bound
  3. LoopTrap torch.matmul_f32_packed (torch/tensor.blood) count=17: __blood_trap_bounds (bir_checked=10)
     fix: slice src[start..end] once before loop or add requires bound

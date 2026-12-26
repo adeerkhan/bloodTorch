@@ -1,0 +1,8 @@
+copy_bytes=33554432.0
+sync_htod_ms=4.19509 sync_htod_gbps=7.998501104863066
+async_htod_ms=4.650511 async_htod_gbps=7.215213984011649
+sync_dtoh_ms=4.371267 sync_dtoh_gbps=7.676134173455888
+async_dtoh_ms=4.601798 async_dtoh_gbps=7.291591677861566
+sync2_ms=4.256553 sync2_gbps=7.8830058030523755
+one_stream2_ms=4.624025 one_stream2_gbps=7.25654208184428
+two_streams2_ms=4.364104 two_streams2_gbps=7.688733357408531

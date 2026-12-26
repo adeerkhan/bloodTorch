@@ -1,6 +1,6 @@
 # The case for Blood in ML
 
-Status: fourth slice, 2026-12-26. This is what we have learned by reading
+Status: fifth slice, 2026-12-26. This is what we have learned by reading
 Blood 0.0.23, building `bloodTorch`, optimizing its kernels, and measuring it
 against PyTorch / NumPy on the same machine. Every number comes from a command
 in this repo; laptop timings drift with CPU state, so compare paired runs.
@@ -55,8 +55,9 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   BendTorch-format checkpoints, inference logits for any batch).
 - `torch/random.blood`: Bend-lab counter noise, time embeddings, linear schedule,
   DDIM rungs.
-- `cuda/` + `cuda_demo/`: CUDA driver API and NVRTC `extern service` bindings,
-  tiled CUDA matmul kernels, tests and a demo (see [cuda.md](cuda.md)).
+- `cuda/` + `cuda_demo/`: CUDA driver API, NVRTC and cuBLAS `extern service`
+  bindings, `DeviceTensor`, streams/async copies/events, tiled and double-buffered
+  CUDA matmul kernels, tests and demos (see [cuda.md](cuda.md)).
 - `demos/`: MNIST MLP, BendTorch MNIST twin, BendTorch tiny-Llama twin, Bend-lab
   flow-2d, generic char transformer, diffusion-digits, and classical tasks
   (cancer-knn, wine-pca, iris-mlp).
@@ -69,7 +70,7 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `scripts/make_charts.py` builds the README SVGs; `scripts/fetch_mnist.sh`.
 - `docs/case-for-blood.md`, `README.md`, `docs/assets/*.svg`, `results/*.md`.
 
-28 tests pass (20 `torch` + 6 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
+31 tests pass (20 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
 has no `unsafe` and no FFI; `cuda/` is the FFI boundary and uses `std.Unsafe` only
 for the host kernel-argument array. Parallel and sequential training produce
 bitwise-identical loss and accuracy (row chunks preserve every output element's
@@ -121,18 +122,18 @@ He-normal init, 60k train / 10k test). Blood release build; PyTorch CPU.
 
 | Config | Run | Avg epoch | Test acc | Loss |
 |---|---|---:|---:|---:|
-| default (2 epochs) | Blood parallel (`PoolTasks`) | 780 ms | 96.51% | 0.1344 |
-| default (2 epochs) | Blood sequential | 842 ms | 96.51% | 0.1344 |
-| default (2 epochs) | PyTorch 1 thread | 826 ms | 96.80% | 0.1335 |
-| default (2 epochs) | PyTorch default (20t) | 629 ms | 96.80% | 0.1335 |
-| wide h=512 (1 epoch) | Blood parallel | 2285 ms | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | Blood sequential | 3087 ms | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | PyTorch 1 thread | 2208 ms | 96.69% | 0.2266 |
-| wide h=512 (1 epoch) | PyTorch default | 1318 ms | 96.66% | 0.2265 |
-| batch=256 (1 epoch) | Blood parallel | 444 ms | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | Blood sequential | 693 ms | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | PyTorch 1 thread | 618 ms | 93.56% | 0.4435 |
-| batch=256 (1 epoch) | PyTorch default | 1604 ms | 93.56% | 0.4435 |
+| default (2 epochs) | Blood parallel (`PoolTasks`) | 928 ms | 96.51% | 0.1344 |
+| default (2 epochs) | Blood sequential | 1171 ms | 96.51% | 0.1344 |
+| default (2 epochs) | PyTorch 1 thread | 1234 ms | 96.80% | 0.1335 |
+| default (2 epochs) | PyTorch default (20t) | 1187 ms | 96.80% | 0.1335 |
+| wide h=512 (1 epoch) | Blood parallel | 2856 ms | 96.74% | 0.2280 |
+| wide h=512 (1 epoch) | Blood sequential | 4543 ms | 96.74% | 0.2280 |
+| wide h=512 (1 epoch) | PyTorch 1 thread | 3635 ms | 96.69% | 0.2266 |
+| wide h=512 (1 epoch) | PyTorch default | 2572 ms | 96.66% | 0.2265 |
+| batch=256 (1 epoch) | Blood parallel | 563 ms | 93.43% | 0.4380 |
+| batch=256 (1 epoch) | Blood sequential | 948 ms | 93.43% | 0.4380 |
+| batch=256 (1 epoch) | PyTorch 1 thread | 875 ms | 93.56% | 0.4435 |
+| batch=256 (1 epoch) | PyTorch default | 618 ms | 93.56% | 0.4435 |
 
 Reading:
 
@@ -155,15 +156,17 @@ corrupted earlier measurements by 2-5×.
 
 | Shape | Blood 1t | Blood par (28t) | PyTorch 1t | PyTorch default (20t) | NumPy |
 |---|---:|---:|---:|---:|---:|
-| 64x784x128 | 0.137 ms (93.6 GF/s) | 0.119 ms (108.3) | 0.105 ms (122.1) | 0.020 ms (636.6) | 0.067 ms (191.6) |
-| 784x64x128 | 0.126 ms (102.2) | 0.076 ms (168.2) | 0.111 ms (116.0) | 0.022 ms (575.0) | 0.034 ms (380.7) |
-| 512³ | 2.601 ms (103.2) | 0.530 ms (506.7) | 2.182 ms (123.0) | 0.355 ms (757.0) | 2.842 ms (94.4) |
-| 1024³ | 20.510 ms (104.7) | 2.635 ms (814.9) | 17.283 ms (124.3) | 2.678 ms (801.8) | 5.858 ms (366.6) |
+| 64x784x128 | 0.179 ms (71.6 GF/s) | 0.138 ms (92.9) | 0.141 ms (91.4) | 0.029 ms (442.8) | 0.086 ms (148.7) |
+| 784x64x128 | 0.169 ms (76.1) | 0.147 ms (87.6) | 0.150 ms (85.8) | 0.030 ms (422.9) | 1.805 ms (7.1) |
+| 512³ | 3.458 ms (77.6) | 0.666 ms (402.8) | 3.301 ms (81.3) | 0.440 ms (610.1) | 5.292 ms (50.7) |
+| 1024³ | 29.781 ms (72.1) | 4.540 ms (473.0) | 24.897 ms (86.3) | 11.280 ms (190.4) | 6.034 ms (355.9) |
 
 | Kernel | Blood | PyTorch 1t | PyTorch default | NumPy |
 |---|---:|---:|---:|---:|
-| Elementwise add, 1M f32 | 0.274 ms | 0.290 ms | 0.031 ms | 0.331 ms |
-| Adam step, 100,352 params | 0.098 ms | 0.143 ms | 0.124 ms | — |
+| Elementwise add, 1M f32 | 0.353 ms | 0.408 ms | 0.043 ms | 0.404 ms |
+| cross_entropy, 64x65 | 0.0295 ms | 0.0078 ms | 0.0088 ms | — |
+| softmax, 64x65 | 0.0347 ms | 0.0072 ms | 0.0066 ms | — |
+| Adam step, 100,352 params | 0.049 ms | 0.263 ms | 0.169 ms | — |
 
 Reading:
 
@@ -395,12 +398,12 @@ in NVRTC-compiled CUDA kernels, launched from Blood:
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060) | 214 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t) | 942 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060) | 197 | 0.3395316 | 94.10% |
+| Blood CPU parallel (28t) | 947 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU training is 4.4x faster than 28-thread Blood CPU on this small MLP; GPU
-evaluation takes 10 ms. The two `cuda_demo` tests compare GPU forward logits and
+GPU training is 4.8x faster than 28-thread Blood CPU on this small MLP; GPU
+evaluation takes 11 ms. The two `cuda_demo` tests compare GPU forward logits and
 one complete AdamW step against a scalar CPU reference (both pass). A real demo
 bug (Adam step index not incremented per batch) was caught by the PyTorch twin
 comparison (93.59% before fix, 94.10% after).
@@ -408,16 +411,91 @@ comparison (93.59% before fix, 94.10% after).
 ### 5.13 Kernel benchmarks, profiling and build flags
 
 - Latest paired kernel numbers are in `README.md` and `results/bench_compare.md`
-  (Blood 1t ~92-102 GFLOP/s, 28t up to ~808 GFLOP/s on 1024³; cross-entropy and
-  softmax are ~4-5x slower than PyTorch 1t on 64x65, Adam is faster).
+  (in the latest run Blood 1t was ~67-84 GFLOP/s and 28t ~102-585 GFLOP/s; earlier
+  runs under different machine load measured Blood 1t ~95-105 and 28t up to ~808
+  GFLOP/s on 1024³; cross-entropy/softmax were ~1.3-1.6x slower than PyTorch 1t on
+  64x65 in the latest run, Adam is faster).
 - `blood profile` works with the SIGPROF fallback (`tools/prof/build.sh`, set
   `PROF_DIR`). On the MNIST demo the top self-time functions were `demos.train`
-  24.5%, `torch.matmul_f32_packed` 19.1%, libc 11.1%, `demos.load_images` 9.5%,
-  `torch.accum_grad` 8.8%; static findings flagged 17 loop traps in
-  `matmul_f32_packed` and 102 in `backward_small` (`results/profile_mnist.txt`).
+  24.7%, `torch.matmul_f32_packed` 19.1%, `torch.accum_grad` 9.4%,
+  `demos.load_images` 9.0%, `libc.so.6!syscall` 7.6%; static findings flagged 17
+  loop traps in `matmul_f32_packed` and 104 in `backward_small`
+  (`results/profile_mnist.txt`).
 - `--lto thin` and `--lto full` build and run correctly but measured no speedup on
   our hot loops (within run-to-run noise). PGO could not be tested because
   `llvm-profdata` is not installed.
+
+### 5.14 Bend-lab diffusion-2d (two moons)
+
+`demos/diffusion2d.blood` ports `examples/diffusion/two_moons/main.bend`: 128
+unnormalised two-moons points, 10 inputs (2 noised coords + 8 temb), three linear
+layers with SiLU (10→64→64→2), 64-step linear schedule, 4000 full-batch AdamW
+steps (lr 0.01, wd 0), ancestral DDPM and DDIM (every 4th rung, eta 0) sampling of
+128 points. `scripts/diffusion2d_compare.py` re-implements Bend-lab's NumPy twin
+(`reference/test_diffusion.py`):
+
+| metric | Blood | NumPy twin | Bend record |
+|---|---:|---:|---:|
+| data_mean x / y | 0.5 / 0.25 | 0.5 / 0.25 | — |
+| data_std x / y | 0.86602545 / 0.4941236 | 0.866025 / 0.494124 | — |
+| first_loss | 152.9537000 | 152.9537048 | 152.9536900 |
+| final_loss | 0.0569131 | 0.0569123 | 0.0649613 |
+| sample_mean x / y | 0.38496798 / 0.028367816 | 0.3850017 / 0.0283446 | 0.3850035 / — |
+| sample_std x / y | 0.5992185 / 0.4235056 | 0.5992251 / 0.4235015 | 0.5992255 / — |
+| ddim_mean x / y | 0.24792057 / -0.20399429 | 0.2479608 / -0.2040205 | — |
+| ddim_std x / y | 0.37295654 / 0.6574918 | 0.3729667 / 0.6574883 | — |
+
+Printed loss curve (101 lines) max delta vs NumPy 1.8e-5; first loss gate 1e-3
+passes at 4.8e-6; Blood trains and samples in ~1.1-1.2 s wall.
+
+### 5.15 CUDA streams, events and the vectorized double-buffered kernel
+
+Added to `cuda/`: `stream_create`/`destroy`/`synchronize`, async H2D/D2H copies,
+event create/record/synchronize/elapsed, `device_from_host_async`, `cublas_set_stream`,
+and `matmul64v` (double-buffered shared memory with `float4` loads for B).
+
+- 9 CUDA tests pass, including stream async copy + kernel + event elapsed time and
+  cuBLAS on a non-default stream.
+- `cuda_demo streams` (`results/cuda_streams.txt`): 32 MiB H2D sync 4.20 ms
+  (8.00 GB/s) vs async 4.65 ms (7.22 GB/s); D2H sync 4.37 ms (7.68 GB/s) vs async
+  4.60 ms (7.29 GB/s); two 16 MiB copies: sync 4.26 ms, one stream 4.62 ms, two
+  streams 4.36 ms. At this size copies are PCIe-bandwidth bound; streams work but
+  do not beat synchronous copies within noise.
+- Latest matmul run (`results/cuda_matmul.txt`): 1024³ GPU device-only
+  `matmul64v` 0.616 ms (3485 GF/s), cuBLAS 1.235 ms (1739 GF/s), CPU parallel
+  3.20 ms (672 GF/s), CPU single 29.87 ms (72 GF/s). 512³: 0.119 ms (2261 GF/s)
+  64v, 0.0908 ms (2957 GF/s) cuBLAS, 0.605 ms CPU parallel. 64x784x128: cuBLAS
+  0.0165 ms (777 GF/s) still beats our 0.054 ms (236 GF/s) 64v kernel.
+- Repeated runs moved device-only 1024³ between 2.2 and 5.1 TFLOP/s (GPU clock
+  state); 64v and scalar 64 were within noise of each other across runs.
+
+### 5.16 Kernel optimizations: branch-free inner loop, in-place Adam, scratch reuse
+
+- **No branches per inner-loop FMA step**: the packed `matmul_f32_packed` inner
+  loop compiled by LLVM 22 (disassembled from a release binary) has no bounds or
+  overflow checks inside the `p` loop; LLVM even unrolls it 2x (16 FMAs per
+  iteration, 4 broadcasts and 4 vector loads). The remaining checks are per panel,
+  outside the loop. Earlier code had 5+ branches per step; slicing A rows, packing B
+  into 16-column panels and iterating `jt`-outer removed them.
+- **In-place Adam** (`torch/nn.blood`): the previous version allocated 3 vectors
+  per parameter per step. Updating parameter and moments through mutable views in
+  place cut `blood bench -k bench_adam` from ~113-139 us to ~42-52 us (about 2.5-3x)
+  and MNIST Adam phase from ~180-205 ms to ~115-140 ms in interleaved runs.
+- **Reused packing scratch** (`Tape.packed`, grow-only buffer +
+  `pack_b_panels_into`/`matmul_f32_scratch`/`matmul_f32_par_scratch`):
+  a first attempt that refilled the buffer on every size change was slower than
+  allocating; after switching to a grow-only prefix buffer, interleaved old/new
+  MNIST runs went from 875-896 ms to 764-768 ms per epoch (forward 151-157 ->
+  126-128 ms, backward 512-523 -> 487-493 ms, Adam 179-185 -> 115-122 ms).
+- **LTO/PGO**: `--lto thin` and `--lto full` build and run but showed no consistent
+  gain (within run noise). `--pgo generate` writes `.profraw`, but the documented
+  `--pgo use=merged.profdata` flow needs `llvm-profdata`, which is not installed
+  in the toolchain or local LLVM tree.
+- **Profiling**: with the SIGPROF fallback (`tools/prof/build.sh`, `PROF_DIR`),
+  `blood profile --release --lines demos.main` reports top self-time functions
+  `demos.train` 24.7%, `torch.matmul_f32_packed` 19.1%, `torch.accum_grad` 9.4%,
+  `demos.load_images` 9.0%, `libc.so.6!syscall` 7.6%, and static LoopTrap findings
+  in `torch.matmul_f32_packed` (17) and `torch.backward_small` (104).
 
 ## 6. Why Blood might be better (the honest pitch)
 
@@ -489,10 +567,10 @@ comparison (93.59% before fix, 94.10% after).
 
 ## 8. Next tracks
 
-1. **Kernel quality**: close the single-thread gap (PyTorch ~120 vs Blood ~95-105
-   GFLOP/s), eliminate the last inner-loop bounds branches, reuse backward scratch
-   buffers, tune parallel chunking for small shapes and speed up cross-entropy/
-   softmax (currently ~4-5x slower than PyTorch 1t at 64x65).
+1. **Kernel quality**: close the single-thread matmul gap (PyTorch ~91-124 vs
+   Blood ~77-105 GFLOP/s depending on shape/load), speed up cross-entropy/softmax
+   (~1.3-1.6x slower than PyTorch 1t at 64x65 in the latest run), tune parallel
+   chunking for small shapes; PGO once `llvm-profdata` is available.
 2. **CUDA completeness**: streams and async copies, vectorized/double-buffered
    kernels, a GPU backend for the generic Tape, and a PyTorch GPU baseline once a
    cu130+ wheel is installed.
@@ -513,7 +591,7 @@ trains MNIST at ~96.5% in the same range as single-thread PyTorch, with
 bitwise-deterministic parallelism, ~1 s edit-check-test cycles, kernels reaching
 ~100 GFLOP/s single-thread and ~800 GFLOP/s with `PoolTasks`, and a pure-Blood
 CUDA FFI path (driver API + NVRTC + cuBLAS) that compiles and runs kernels on an
-sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only and trains MNIST 4.4x faster
+sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only and trains MNIST 4.8x faster
 than 28-thread CPU Blood. It is not yet a
 GPU training platform: the shared tensor ecosystem, device-resident GPU tensors,
 cuBLAS/cuDNN, bounds-check-free kernels, and a PyTorch-competitive GPU baseline

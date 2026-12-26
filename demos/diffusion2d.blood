@@ -1,0 +1,255 @@
+/// A DDPM denoiser on two moons, a port of Bend-lab's
+/// examples/diffusion/two_moons/main.bend: 128 points, 10 inputs (2 noised
+/// coordinates + 8 time-embedding values), 3 linear layers with SiLU
+/// (10 -> 64 -> 64 -> 64? no: 10 -> 64 -> SiLU -> 64 -> SiLU -> 2), 64-step linear
+/// schedule, 4000 full-batch AdamW steps (lr 0.01, wd 0), then the ancestral DDPM
+/// loop and DDIM (every 4th rung, eta 0) over 128 samples.
+namespace demos.diffusion2d
+
+priv const N: u64 = 128u64
+priv const D: u64 = 2u64
+priv const IN_DIM: u64 = 10u64
+priv const HIDDEN: u64 = 64u64
+priv const T: u64 = 64u64
+priv const STEPS: u64 = 4000u64
+priv const LR: f32 = 0.01f32
+
+pub struct Model {
+    pub tape: torch.Tape
+    pub params: Vec<u64>
+    pub w1: u64
+    pub b1: u64
+    pub w2: u64
+    pub b2: u64
+    pub w3: u64
+    pub b3: u64
+}
+
+priv fn init_w(in_dim: u64, out_dim: u64, seed: u64) -> Vec<f32> {
+    let w = Vec.filled(in_dim * out_dim, 0.0f32)
+    let wv = w.view_of_mut()
+    for i in 0..out_dim {
+        for j in 0..in_dim {
+            let v = (((3u64 * i + 5u64 * j + seed) % 7u64).to_f32()) * 0.1f32 - 0.2f32
+            wv[j * out_dim + i] = v
+        }
+    }
+    w
+}
+
+pub fn Model.new() -> Model fails { torch.Error } {
+    let tape = torch.Tape.new()
+    let w1 = tape.param(init_w(IN_DIM, HIDDEN, 1u64), [IN_DIM, HIDDEN])?
+    let b1 = tape.param(Vec.filled(HIDDEN, 0.0f32), [HIDDEN])?
+    let w2 = tape.param(init_w(HIDDEN, HIDDEN, 2u64), [HIDDEN, HIDDEN])?
+    let b2 = tape.param(Vec.filled(HIDDEN, 0.0f32), [HIDDEN])?
+    let w3 = tape.param(init_w(HIDDEN, D, 3u64), [HIDDEN, D])?
+    let b3 = tape.param(Vec.filled(D, 0.0f32), [D])?
+    let params = tape.params.clone()
+    Model { tape, params, w1, b1, w2, b2, w3, b3 }
+}
+
+pub fn moons() -> Vec<f32> {
+    let out = Vec.with_capacity(256u64)
+    for k in 0..64u64 {
+        let th = 3.1415927f32 * (k.to_f32() + 0.5f32) / 64.0f32
+        let c = std.f32.cos(th)
+        let s = std.f32.sin(th)
+        out.push(c)
+        out.push(s)
+        out.push(1.0f32 - c)
+        out.push(0.5f32 - s)
+    }
+    out
+}
+
+/// Build the 128x10 input for training: noised pixels + temb.
+priv fn build_input(t: u64, a: f32, b: f32, x0: [f32], noise: [f32]) -> Vec<f32> {
+    let te = torch.temb_of(t, T, 4u64)
+    let inp = Vec.filled(N * IN_DIM, 0.0f32)
+    let iv = inp.view_of_mut()
+    let tev = te.view_of()
+    for r in 0..N {
+        iv[r * IN_DIM] = a * x0[r * 2u64] + b * noise[r * 2u64]
+        iv[r * IN_DIM + 1u64] = a * x0[r * 2u64 + 1u64] + b * noise[r * 2u64 + 1u64]
+        for j in 0..8u64 { iv[r * IN_DIM + 2u64 + j] = tev[j] }
+    }
+    inp
+}
+
+/// Build the 128x10 sampler input (no noising).
+priv fn sample_input(t: u64, x: [f32]) -> Vec<f32> {
+    let te = torch.temb_of(t, T, 4u64)
+    let inp = Vec.filled(N * IN_DIM, 0.0f32)
+    let iv = inp.view_of_mut()
+    let tev = te.view_of()
+    for r in 0..N {
+        iv[r * IN_DIM] = x[r * 2u64]
+        iv[r * IN_DIM + 1u64] = x[r * 2u64 + 1u64]
+        for j in 0..8u64 { iv[r * IN_DIM + 2u64 + j] = tev[j] }
+    }
+    inp
+}
+
+priv fn forward_loss(mut lm: Model, inp: [f32], tgt: [f32]) -> u64 fails { torch.Error } {
+    let xid = lm.tape.leaf(inp.to_vec(), [N, IN_DIM])?
+    let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
+    let a1 = lm.tape.silu(h1)?
+    let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?
+    let a2 = lm.tape.silu(h2)?
+    let out = lm.tape.linear(a2, lm.w3, lm.b3)?
+    lm.tape.mse(out, tgt)?
+}
+
+pub fn Model.predict(mut lm: Model, inp: [f32]) -> Vec<f32> fails { torch.Error } {
+    let xid = lm.tape.leaf(inp.to_vec(), [N, IN_DIM])?
+    let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
+    let a1 = lm.tape.silu(h1)?
+    let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?
+    let a2 = lm.tape.silu(h2)?
+    let out = lm.tape.linear(a2, lm.w3, lm.b3)?
+    let v = lm.tape.value_of(out).to_vec()
+    lm.tape.reset()
+    v
+}
+
+priv fn stats2(xs: [f32]) -> (f32, f32, f32, f32) {
+    let mx: f64 = 0.0f64
+    let my: f64 = 0.0f64
+    let n = xs.len() / 2u64
+    for r in 0..n {
+        mx += xs[r * 2u64].to_f64()
+        my += xs[r * 2u64 + 1u64].to_f64()
+    }
+    let mu_x = (mx / n.to_f64()).to_f32()
+    let mu_y = (my / n.to_f64()).to_f32()
+    let vx: f64 = 0.0f64
+    let vy: f64 = 0.0f64
+    for r in 0..n {
+        let dx = xs[r * 2u64] - mu_x
+        let dy = xs[r * 2u64 + 1u64] - mu_y
+        vx += dx.to_f64() * dx.to_f64()
+        vy += dy.to_f64() * dy.to_f64()
+    }
+    (
+        mu_x,
+        mu_y,
+        std.f64.sqrt(vx / n.to_f64()).to_f32(),
+        std.f64.sqrt(vy / n.to_f64()).to_f32(),
+    )
+}
+
+priv fn print_samples(prefix: str, xs: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + xs.len() * 12u64)
+    b.push_str(prefix)
+    for v in xs {
+        b.push_byte(32u8)
+        b.push_str(std.text.show(v))
+    }
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn should_print(step: u64, steps: u64) -> bool {
+    step == 0u64 || step + 2u64 == steps || (step + 2u64) % 40u64 == 0u64
+}
+
+pub fn run(steps: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+    let x0 = moons()
+    let alphas = torch.lin_alphas(T)
+    let (dm_x, dm_y, ds_x, ds_y) = stats2(x0.view_of())
+    std.sys.Stdio.write_out("data_mean: ${dm_x} ${dm_y}\n")?
+    std.sys.Stdio.write_out("data_std: ${ds_x} ${ds_y}\n")?
+
+    let lm = Model.new()?
+    let opt = torch.Adam.new(LR)
+    opt.wd = 0.0f32
+    opt.prepare(lm.tape, lm.params.view_of())
+    let last_loss: f32 = 0.0f32
+    let t_train = std.perf.now_ns()
+    for s in 0..steps {
+        let t = (s % T) + 1u64
+        let abar = alphas.view_of()[t - 1u64]
+        let a = std.f32.sqrt(abar)
+        let b = std.f32.sqrt(1.0f32 - abar)
+        let noise = torch.noise_of(s, N * D)
+        let inp = build_input(t, a, b, x0.view_of(), noise.view_of())
+        let loss_id = forward_loss(mut lm, inp.view_of(), noise.view_of())?
+        let lv = lm.tape.value_of(loss_id)[0]
+        last_loss = lv
+        if should_print(s, steps) {
+            std.sys.Stdio.write_out("loss: ${lv}\n")?
+        }
+        lm.tape.backward(loss_id)?
+        opt.step(mut lm.tape, lm.params.view_of())
+        lm.tape.reset()
+    }
+    let train_ms = (std.perf.now_ns() - t_train) / 1_000_000u64
+    std.sys.Stdio.write_out("final_loss: ${last_loss}\n")?
+    std.sys.Stdio.write_out("train_ms: ${train_ms}\n")?
+
+    let t_sample = std.perf.now_ns()
+    // ancestral loop: t = 64 down to 1
+    let x = torch.noise_of(2000000u64, N * D)
+    for k in 0..T {
+        let t = T - k
+        let inp = sample_input(t, x.view_of())
+        let eps = lm.predict(inp.view_of())?
+        let beta = torch.lin_beta_at(t, T)
+        let abar = alphas.view_of()[t - 1u64]
+        let prev = if t > 1u64 { alphas.view_of()[t - 2u64] } else { 1.0f32 }
+        let coef = beta / std.f32.sqrt(1.0f32 - abar)
+        let scale = 1.0f32 / std.f32.sqrt(1.0f32 - beta)
+        let sig = std.f32.sqrt(beta * ((1.0f32 - prev) / (1.0f32 - abar)))
+        let z = torch.noise_of(1000000u64 + t, N * D)
+        let out = Vec.filled(N * D, 0.0f32)
+        let ov = out.view_of_mut()
+        let zv = z.view_of()
+        for i in 0..N * D {
+            ov[i] = scale * (x.view_of()[i] - coef * eps[i]) + sig * zv[i]
+        }
+        x = out
+    }
+    // DDIM: every 4th rung, eta = 0, no noise draw, clamped start
+    let rungs = torch.rungs(T, 4u64)
+    let xd = torch.noise_of(2000000u64, N * D)
+    for qi in 0..rungs.len() {
+        let idx = rungs.view_of()[qi]
+        let abar = alphas.view_of()[idx]
+        let prev = if qi + 1u64 < rungs.len() { alphas.view_of()[rungs.view_of()[qi + 1u64]] } else { 1.0f32 }
+        let t = idx + 1u64
+        let inp = sample_input(t, xd.view_of())
+        let eps = lm.predict(inp.view_of())?
+        let c0 = 1.0f32 / std.f32.sqrt(abar)
+        let c1 = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - abar))
+        let c2 = std.f32.sqrt(std.f32.max(0.0f32, prev))
+        let c3 = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - prev))
+        let out = Vec.filled(N * D, 0.0f32)
+        let ov = out.view_of_mut()
+        for i in 0..N * D {
+            let start = (xd.view_of()[i] - c1 * eps[i]) * c0
+            ov[i] = start * c2 + c3 * eps[i]
+        }
+        xd = out
+    }
+    let sample_ms = (std.perf.now_ns() - t_sample) / 1_000_000u64
+    let (sm_x, sm_y, ss_x, ss_y) = stats2(x.view_of())
+    let (dm2_x, dm2_y, ds2_x, ds2_y) = stats2(xd.view_of())
+    std.sys.Stdio.write_out("sample_ms: ${sample_ms}\n")?
+    std.sys.Stdio.write_out("sample_mean: ${sm_x} ${sm_y}\n")?
+    std.sys.Stdio.write_out("sample_std: ${ss_x} ${ss_y}\n")?
+    print_samples("samples:", x.view_of())?
+    std.sys.Stdio.write_out("ddim_mean: ${dm2_x} ${dm2_y}\n")?
+    std.sys.Stdio.write_out("ddim_std: ${ds2_x} ${ds2_y}\n")?
+    print_samples("ddim_samples:", xd.view_of())?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, torch.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let steps = if args.len() > 0u64 { std.num.parse_u64(args[0]) ?? STEPS } else { STEPS }
+        run(steps)?
+    }
+    0
+}

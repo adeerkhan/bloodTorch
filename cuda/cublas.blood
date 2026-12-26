@@ -40,6 +40,11 @@ pub fn cublas_handle_destroy(h: u64) needs { Cublas } {
     let _ = Cublas.cublasDestroy_v2(h)
 }
 
+/// Make `handle` enqueue its work on `stream`.
+pub fn cublas_set_stream(handle: u64, stream: u64) needs { Cublas } fails { Error } {
+    cublas_check(Cublas.cublasSetStream_v2(handle, stream), "cublasSetStream_v2")?
+}
+
 /// Row-major `C[m, n] = A[m, k] @ B[k, n]`, all pointers to device f32.
 pub fn sgemm_nn(
     handle: u64,

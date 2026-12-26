@@ -42,6 +42,18 @@ pub shareable extern service Driver {
         extra: u64,
     ) -> i32 = "cuLaunchKernel";
     pub fn cuCtxSynchronize() -> i32 = "cuCtxSynchronize";
+    pub fn cuStreamCreate(mut stream: u64, flags: u32) -> i32 = "cuStreamCreate";
+    pub fn cuStreamDestroy_v2(stream: u64) -> i32 = "cuStreamDestroy_v2";
+    pub fn cuStreamSynchronize(stream: u64) -> i32 = "cuStreamSynchronize";
+    pub fn cuMemcpyHtoDAsync_f32(dst: u64, @ptr src: [f32], bytes: u64, stream: u64) -> i32 = "cuMemcpyHtoDAsync_v2";
+    pub fn cuMemcpyHtoDAsync_bytes(dst: u64, @ptr src: [u8], bytes: u64, stream: u64) -> i32 = "cuMemcpyHtoDAsync_v2";
+    pub fn cuMemcpyDtoHAsync_f32(@ptr mut dst: [f32], src: u64, bytes: u64, stream: u64) -> i32 = "cuMemcpyDtoHAsync_v2";
+    pub fn cuMemcpyDtoHAsync_bytes(@ptr mut dst: [u8], src: u64, bytes: u64, stream: u64) -> i32 = "cuMemcpyDtoHAsync_v2";
+    pub fn cuEventCreate(mut event: u64, flags: u32) -> i32 = "cuEventCreate";
+    pub fn cuEventDestroy_v2(event: u64) -> i32 = "cuEventDestroy_v2";
+    pub fn cuEventRecord(event: u64, stream: u64) -> i32 = "cuEventRecord";
+    pub fn cuEventSynchronize(event: u64) -> i32 = "cuEventSynchronize";
+    pub fn cuEventElapsedTime(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime";
     pub fn malloc(n: u64) -> u64 = "malloc";
     pub fn free(p: u64) = "free";
 }

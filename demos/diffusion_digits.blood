@@ -142,9 +142,7 @@ priv fn print_samples(prefix: str, xs: [f32]) needs { std.sys.Stdio } fails { st
 }
 
 priv fn should_print(step: u64, steps: u64) -> bool {
-    if step == 0u64 { return true }
-    if step + 1u64 == steps { return true }
-    (step % 100u64) == 98u64
+    step == 0u64 || step + 2u64 == steps || (step + 2u64) % 100u64 == 0u64
 }
 
 priv fn sample_input(rows: u64, t: u64, x: [f32]) -> Vec<f32>

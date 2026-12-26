@@ -86,6 +86,64 @@ priv fn matmul_source() -> str {
         "if (r0 + 16 < M && c0 < N) C[(r0 + 16) * N + c0] = acc10;",
         "if (r0 + 16 < M && c0 + 16 < N) C[(r0 + 16) * N + c0 + 16] = acc11;",
         "}",
+        "extern \"C\" __global__ void matmul64v(const float* A, const float* B, float* C, int M, int N, int K) {",
+        "__shared__ float As[2][64][16];",
+        "__shared__ float Bs[2][16][64];",
+        "int ty = threadIdx.y, tx = threadIdx.x;",
+        "int by = blockIdx.y * 64;",
+        "int bx = blockIdx.x * 64;",
+        "float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;",
+        "float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;",
+        "float acc20 = 0.0f, acc21 = 0.0f, acc22 = 0.0f, acc23 = 0.0f;",
+        "float acc30 = 0.0f, acc31 = 0.0f, acc32 = 0.0f, acc33 = 0.0f;",
+        "int nkt = (K + 15) / 16;",
+        "if (nkt > 0) {",
+        "for (int i = 0; i < 4; ++i) { int r = by + ty + i * 16; int cc = tx; As[0][ty + i * 16][tx] = (r < M && cc < K) ? A[r * K + cc] : 0.0f; }",
+        "int rr0 = ty; int cb0 = bx + tx * 4;",
+        "Bs[0][ty][tx * 4 + 0] = (rr0 < K && cb0 + 0 < N) ? B[rr0 * N + cb0 + 0] : 0.0f;",
+        "Bs[0][ty][tx * 4 + 1] = (rr0 < K && cb0 + 1 < N) ? B[rr0 * N + cb0 + 1] : 0.0f;",
+        "Bs[0][ty][tx * 4 + 2] = (rr0 < K && cb0 + 2 < N) ? B[rr0 * N + cb0 + 2] : 0.0f;",
+        "Bs[0][ty][tx * 4 + 3] = (rr0 < K && cb0 + 3 < N) ? B[rr0 * N + cb0 + 3] : 0.0f;",
+        "}",
+        "__syncthreads();",
+        "for (int ti = 0; ti < nkt; ++ti) {",
+        "int cur = ti & 1; int nxt = cur ^ 1;",
+        "if (ti + 1 < nkt) {",
+        "int t = (ti + 1) * 16;",
+        "for (int i = 0; i < 4; ++i) { int r = by + ty + i * 16; int cc = t + tx; As[nxt][ty + i * 16][tx] = (r < M && cc < K) ? A[r * K + cc] : 0.0f; }",
+        "int rr = t + ty; int cb = bx + tx * 4;",
+        "if (rr < K && cb + 3 < N) { float4 bv = *reinterpret_cast<const float4*>(B + rr * N + cb); Bs[nxt][ty][tx * 4 + 0] = bv.x; Bs[nxt][ty][tx * 4 + 1] = bv.y; Bs[nxt][ty][tx * 4 + 2] = bv.z; Bs[nxt][ty][tx * 4 + 3] = bv.w; }",
+        "else { Bs[nxt][ty][tx * 4 + 0] = (rr < K && cb + 0 < N) ? B[rr * N + cb + 0] : 0.0f; Bs[nxt][ty][tx * 4 + 1] = (rr < K && cb + 1 < N) ? B[rr * N + cb + 1] : 0.0f; Bs[nxt][ty][tx * 4 + 2] = (rr < K && cb + 2 < N) ? B[rr * N + cb + 2] : 0.0f; Bs[nxt][ty][tx * 4 + 3] = (rr < K && cb + 3 < N) ? B[rr * N + cb + 3] : 0.0f; }",
+        "}",
+        "for (int kk = 0; kk < 16; ++kk) {",
+        "float a0 = As[cur][ty][kk], a1 = As[cur][ty + 16][kk], a2 = As[cur][ty + 32][kk], a3 = As[cur][ty + 48][kk];",
+        "float b0 = Bs[cur][kk][tx], b1 = Bs[cur][kk][tx + 16], b2 = Bs[cur][kk][tx + 32], b3 = Bs[cur][kk][tx + 48];",
+        "acc00 += a0 * b0; acc01 += a0 * b1; acc02 += a0 * b2; acc03 += a0 * b3;",
+        "acc10 += a1 * b0; acc11 += a1 * b1; acc12 += a1 * b2; acc13 += a1 * b3;",
+        "acc20 += a2 * b0; acc21 += a2 * b1; acc22 += a2 * b2; acc23 += a2 * b3;",
+        "acc30 += a3 * b0; acc31 += a3 * b1; acc32 += a3 * b2; acc33 += a3 * b3;",
+        "}",
+        "__syncthreads();",
+        "}",
+        "int r0 = by + ty;",
+        "int c0 = bx + tx;",
+        "if (r0 < M && c0 < N) C[r0 * N + c0] = acc00;",
+        "if (r0 < M && c0 + 16 < N) C[r0 * N + c0 + 16] = acc01;",
+        "if (r0 < M && c0 + 32 < N) C[r0 * N + c0 + 32] = acc02;",
+        "if (r0 < M && c0 + 48 < N) C[r0 * N + c0 + 48] = acc03;",
+        "if (r0 + 16 < M && c0 < N) C[(r0 + 16) * N + c0] = acc10;",
+        "if (r0 + 16 < M && c0 + 16 < N) C[(r0 + 16) * N + c0 + 16] = acc11;",
+        "if (r0 + 16 < M && c0 + 32 < N) C[(r0 + 16) * N + c0 + 32] = acc12;",
+        "if (r0 + 16 < M && c0 + 48 < N) C[(r0 + 16) * N + c0 + 48] = acc13;",
+        "if (r0 + 32 < M && c0 < N) C[(r0 + 32) * N + c0] = acc20;",
+        "if (r0 + 32 < M && c0 + 16 < N) C[(r0 + 32) * N + c0 + 16] = acc21;",
+        "if (r0 + 32 < M && c0 + 32 < N) C[(r0 + 32) * N + c0 + 32] = acc22;",
+        "if (r0 + 32 < M && c0 + 48 < N) C[(r0 + 32) * N + c0 + 48] = acc23;",
+        "if (r0 + 48 < M && c0 < N) C[(r0 + 48) * N + c0] = acc30;",
+        "if (r0 + 48 < M && c0 + 16 < N) C[(r0 + 48) * N + c0 + 16] = acc31;",
+        "if (r0 + 48 < M && c0 + 32 < N) C[(r0 + 48) * N + c0 + 32] = acc32;",
+        "if (r0 + 48 < M && c0 + 48 < N) C[(r0 + 48) * N + c0 + 48] = acc33;",
+        "}",
     ]
     std.text.join(lines, "\n")
 }
@@ -95,6 +153,7 @@ pub struct Matmul {
     pub module: u64
     pub func64: u64
     pub func32: u64
+    pub func64v: u64
 }
 
 /// Compile the kernels with NVRTC for the current device and load them into the
@@ -105,12 +164,26 @@ pub fn Matmul.new() -> Matmul needs { Driver, Nvrtc } fails { Error } {
     let module = module_load(cubin.view_of())?
     let func64 = function_get(module, "matmul64")?
     let func32 = function_get(module, "matmul32")?
-    Matmul { module, func64, func32 }
+    let func64v = function_get(module, "matmul64v")?
+    Matmul { module, func64, func32, func64v }
+}
+
+/// Pick a kernel: kind 0 = auto (64v when `m, n >= 64` and `n % 4 == 0`, else 64 or 32),
+/// 1 = matmul32, 2 = matmul64, 3 = matmul64v (double-buffered, float4 loads).
+pub fn Matmul.func_for(mm: Matmul, m: u64, n: u64, kind: u64) -> u64 {
+    if kind == 1u64 { return mm.func32 }
+    if kind == 2u64 { return mm.func64 }
+    if kind == 3u64 { return mm.func64v }
+    if m >= 64u64 && n >= 64u64 {
+        if n % 4u64 == 0u64 { return mm.func64v }
+        return mm.func64
+    }
+    mm.func32
 }
 
 /// `c[m, n] = a[m, k] * b[k, n]` on the GPU with host copies around the launch.
-/// `a`, `b` and `c` are row-major `f32`. Uses `matmul64` when `m >= 64` and `n >= 64`,
-/// else `matmul32`.
+/// `a`, `b` and `c` are row-major `f32`. Uses `matmul64v` when `m >= 64`, `n >= 64`
+/// and `n % 4 == 0`, else `matmul64` when both are >= 64, else `matmul32`.
 pub fn Matmul.run(
     mm: Matmul,
     a: [f32],
@@ -138,22 +211,22 @@ pub fn Matmul.run(
         n,
         k,
     ]
-    if m >= 64u64 && n >= 64u64 {
-        let gx = ((n + 63u64) / 64u64).to_u32()
-        let gy = ((m + 63u64) / 64u64).to_u32()
-        launch(mm.func64, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
-    } else {
+    let func = mm.func_for(m, n, 0u64)
+    if func == mm.func32 {
         let gx = ((n + 31u64) / 32u64).to_u32()
         let gy = ((m + 31u64) / 32u64).to_u32()
-        launch(mm.func32, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
+        launch(func, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
+    } else {
+        let gx = ((n + 63u64) / 64u64).to_u32()
+        let gy = ((m + 63u64) / 64u64).to_u32()
+        launch(func, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
     }
     synchronize()?
     copy_dtoh_f32(mut c, dc)?
 }
 
-/// Launch `mm.func64` (or `func32` when `use32` is true) repeatedly without host copies,
-/// timing `reps` launches with the CUDA context synchronized only at the end; returns the
-/// elapsed nanoseconds of the last timed batch (device pointers are allocated once here).
+/// Launch a kernel selected by `kind` (see [[Matmul.func_for]]) `reps` times without
+/// host copies, timing the batch with one synchronize; returns elapsed nanoseconds.
 pub fn Matmul.run_device_only(
     mm: Matmul,
     a: [f32],
@@ -162,7 +235,7 @@ pub fn Matmul.run_device_only(
     m: u64,
     k: u64,
     n: u64,
-    use32: bool,
+    kind: u64,
     reps: u64,
 ) -> u64 needs { Driver, std.Unsafe } fails { Error }
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
@@ -176,9 +249,10 @@ pub fn Matmul.run_device_only(
     copy_htod_f32(da, a)?
     copy_htod_f32(db, b)?
     let args: Vec<u64> = [da, db, dc, m, n, k]
-    let func = if use32 { mm.func32 } else { mm.func64 }
-    let gx = if use32 { ((n + 31u64) / 32u64).to_u32() } else { ((n + 63u64) / 64u64).to_u32() }
-    let gy = if use32 { ((m + 31u64) / 32u64).to_u32() } else { ((m + 63u64) / 64u64).to_u32() }
+    let func = mm.func_for(m, n, kind)
+    let tile = if func == mm.func32 { 32u64 } else { 64u64 }
+    let gx = ((n + tile - 1u64) / tile).to_u32()
+    let gy = ((m + tile - 1u64) / tile).to_u32()
     let t0 = std.perf.now_ns()
     for _ in 0..reps {
         launch(func, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?

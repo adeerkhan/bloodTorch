@@ -100,46 +100,83 @@ def grouped_bars(path, title, subtitle, labels, series, unit, y_max):
     Path(path).write_text("\n".join(parts) + "\n")
 
 
+def parse_table(text, header_prefix):
+    rows = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("|") and header_prefix in line:
+            # next line is the separator
+            for l in lines[i + 2:]:
+                if not l.startswith("|"):
+                    break
+                cells = [c.strip() for c in l.strip().strip("|").split("|")]
+                rows.append(cells)
+            break
+    return rows
+
+
+def first_num(cell):
+    return float(cell.split()[0])
+
+
+def paren_num(cell):
+    # "0.191 (67.1)" -> 67.1
+    inside = cell.split("(")[1].split(")")[0]
+    return float(inside)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
+    mnist_text = (Path("results") / "mnist_compare.md").read_text()
+    mrows = parse_table(mnist_text, "| Config |")
+    default = [r for r in mrows if r[0] == "default"]
+    want_order = ["PyTorch default", "Blood parallel", "Blood sequential", "PyTorch 1 thread"]
+    chosen = []
+    for label in want_order:
+        for r in default:
+            if r[1] == label:
+                chosen.append((label, first_num(r[2]), RED if label.startswith("Blood") else (SLATE if "1 thread" in label else BLUE)))
     horizontal_bars(
         OUT / "mnist.svg",
         "MNIST MLP 784-128-10 — average epoch time",
-        "batch 64, Adam lr 1e-3, 60k train / 10k test, 2 epochs; lower is better. Representative paired run.",
-        [
-            ("Blood parallel", 780, RED),
-            ("Blood sequential", 842, RED_SOFT),
-            ("PyTorch 1 thread", 826, SLATE),
-            ("PyTorch default (20t)", 629, BLUE),
-        ],
+        "batch 64, Adam lr 1e-3, 60k train / 10k test, 2 epochs; lower is better. From results/mnist_compare.md.",
+        chosen,
         "ms",
-        900,
+        1.0,
     )
+
+    bench_text = (Path("results") / "bench_compare.md").read_text()
+    brows = parse_table(bench_text, "| Shape | Blood 1t")
+    shapes = [r[0].replace("512x512x512", "512³").replace("1024x1024x1024", "1024³") for r in brows]
+    blood1 = [paren_num(r[1]) for r in brows]
+    torch1 = [paren_num(r[3]) for r in brows]
+    bloodp = [paren_num(r[2]) for r in brows]
+    torchp = [paren_num(r[4]) for r in brows]
     grouped_bars(
         OUT / "matmul.svg",
         "Matmul throughput, single thread",
-        "GFLOP/s, higher is better; representative paired run (see results/bench_compare.md).",
-        ["64x784x128", "784x64x128", "512³", "1024³"],
+        "GFLOP/s, higher is better; from results/bench_compare.md.",
+        shapes,
         [
-            ("Blood 1t", RED, [92, 101, 102, 93]),
-            ("PyTorch 1t", SLATE, [122, 116, 122, 121]),
+            ("Blood 1t", RED, blood1),
+            ("PyTorch 1t", SLATE, torch1),
         ],
         "GFLOP/s",
-        150,
+        max(max(blood1), max(torch1)) * 1.35,
     )
     grouped_bars(
         OUT / "threaded.svg",
         "Matmul throughput, all threads",
-        "GFLOP/s with Blood PoolTasks (28t) vs PyTorch default (20t); representative paired run.",
-        ["64x784x128", "784x64x128", "512³", "1024³"],
+        "GFLOP/s with Blood PoolTasks (28t) vs PyTorch default (20t); from results/bench_compare.md.",
+        shapes,
         [
-            ("Blood PoolTasks", RED, [123, 221, 592, 809]),
-            ("PyTorch default", BLUE, [321, 405, 720, 250]),
+            ("Blood PoolTasks", RED, bloodp),
+            ("PyTorch default", BLUE, torchp),
         ],
         "GFLOP/s",
-        900,
+        max(max(bloodp), max(torchp)) * 1.35,
     )
-    print("wrote docs/assets/mnist.svg, matmul.svg, threaded.svg")
+    print("wrote docs/assets/mnist.svg, matmul.svg, threaded.svg from results/")
 
 
 if __name__ == "__main__":
