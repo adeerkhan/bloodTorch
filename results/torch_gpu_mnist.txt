@@ -1,0 +1,1 @@
+device=cuda torch=2.14.1+cu130 epoch=1/1 loss=0.3395091 test_acc=94.11% train_ms=770.8 eval_ms=209.3

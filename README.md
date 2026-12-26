@@ -184,9 +184,12 @@ H2D/D2H copies at ~7.2-8.0 GB/s, with async and two-stream copies within noise o
 synchronous PCIe-bound copies (`results/cuda_streams.txt`). `cuda_demo mnist` trains
 the full MNIST MLP on the GPU (see below).
 
-PyTorch's local wheel (`2.14.1+cu126`) has no sm_120 kernels, so the PyTorch GPU
-baseline is pending a cu130+ wheel; installing `torch==2.14.1+cu130` into an
-isolated venv was attempted (see `docs/cuda.md`).
+A PyTorch GPU baseline is now available too: `torch==2.14.1+cu130` installed in
+`/home/adeerkhan/github/blood/.venv-cu130` (the local system wheel remains
+`2.14.1+cu126`, which lacks sm_120 kernels). `scripts/torch_gpu_matmul.py`
+(`results/torch_gpu_matmul.txt`) measures batched PyTorch GPU matmul at
+509 / 1715 / 3941 / 2102 GFLOP/s for 64x784x128 / 784x64x128 / 512³ / 1024³
+(versus Blood `matmul64v` 236 / 2523 / 2261 / 3485 GFLOP/s in its saved run).
 
 ## Bend-lab diffusion-2d (two moons)
 
@@ -292,12 +295,17 @@ CPU demo. `python3 scripts/cuda_mnist_compare.py`:
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 197 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t PoolTasks) | 947 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 194 | 0.3395316 | 94.10% |
+| PyTorch GPU (torch 2.14.1+cu130, eager) | 1360 | 0.3395091 | 94.11% |
+| Blood CPU parallel (28t PoolTasks) | 776 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU evaluation of the 10k test rows takes 11 ms. GPU training is **4.8x** faster
-than 28-thread Blood CPU on this small MLP. The `cuda_demo` tests check GPU forward
+GPU evaluation of the 10k test rows takes 7 ms. GPU training is **4.0x** faster
+than 28-thread Blood CPU (4.8x in an earlier run) and **~7x** faster than PyTorch
+eager GPU on this tiny-batch MLP (PyTorch pays per-op launch/autograd overhead
+for 938 tiny batches; on large matmuls PyTorch GPU is competitive, see below).
+The isolated cu130 install needed a venv on the home filesystem because
+`/tmp/opencode` is a small tmpfs (`Disk quota exceeded`). The `cuda_demo` tests check GPU forward
 logits and one complete AdamW step (gradients, bias grads, ReLU backward, AdamW)
 against a scalar CPU reference (both pass). A real bug in our demo was caught by
 this comparison: the per-batch Adam step index was not incremented, which gave
@@ -378,9 +386,9 @@ Next tracks:
    PyTorch 1t on 64x65; the single-thread matmul gap remains (~10-25% depending on
    shape and load). `--lto thin`/`full` build but measured no gain; PGO needs
    `llvm-profdata`, which this machine lacks.
-2. **CUDA completeness**: streams/async copies, vectorized/double-buffered kernels,
-   a GPU backend for the generic Tape, and a PyTorch GPU baseline once a cu130+
-   wheel is installed.
+2. **CUDA completeness**: overlap copies and kernels with streams, a GPU backend
+   for the generic Tape, and GPU kernels for softmax, layer norm, RoPE and
+   cross-entropy.
 3. **More Bend-lab ports**: vision / Mamba-style sequences; the report generator
    (`scripts/report.py`) writes `results/report.json`, `results/index.md` and
    `results/summary.svg`.

@@ -1,7 +1,8 @@
 | engine | train ms | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 197 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t PoolTasks) | 947 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 194 | 0.3395316 | 94.10% |
+| PyTorch GPU (torch 2.14.1+cu130, eager) | 1360 | 0.3395091 | 94.11% |
+| Blood CPU parallel (28t PoolTasks) | 776 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
-GPU eval ms: 11; speedup GPU vs CPU Blood train: 4.8x
+GPU eval ms: 7; speedup GPU vs CPU Blood train: 4.0x
 cuda mnist: PASS

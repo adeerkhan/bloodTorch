@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-26T17:27:37.214751+00:00",
+  "generated_at": "2026-12-26T17:35:35.482730+00:00",
   "git": {
-    "commit": "1fcc3bf",
+    "commit": "0866a99",
     "branch": "master"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -121,9 +121,25 @@
       "file": "cuda_mnist_compare.txt",
       "exists": true,
       "status": "PASS",
-      "what": "GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs CPU Blood and PyTorch",
+      "what": "GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs PyTorch GPU, CPU Blood and PyTorch CPU",
       "command": "python3 scripts/cuda_mnist_compare.py",
       "last_line": "cuda mnist: PASS"
+    },
+    {
+      "file": "torch_gpu_mnist.txt",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "PyTorch cu130 GPU MNIST MLP baseline matching cuda_demo's setup",
+      "command": "/home/adeerkhan/github/blood/.venv-cu130/bin/python scripts/torch_gpu_mnist.py --device cuda",
+      "last_line": "device=cuda torch=2.14.1+cu130 epoch=1/1 loss=0.3395091 test_acc=94.11% train_ms=770.8 eval_ms=209.3"
+    },
+    {
+      "file": "torch_gpu_matmul.txt",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "PyTorch cu130 GPU matmul baseline for the CUDA demo shapes",
+      "command": "/home/adeerkhan/github/blood/.venv-cu130/bin/python scripts/torch_gpu_matmul.py",
+      "last_line": "| 1024x1024x1024 | 0.3777 | 5685.8 | 1.0215 | 2102.3 |"
     },
     {
       "file": "profile_mnist.txt",

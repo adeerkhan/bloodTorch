@@ -11,7 +11,7 @@ we measured. Everything here is reproducible with the commands shown.
 | Driver | 620.85.02, `libcuda.so.1` in `/usr/lib64` |
 | CUDA runtime libs | from Python wheels: `libnvrtc.so.12` (12.9), `libcudart.so.12` (12.6), `libcublas.so.12` |
 | `nvcc` | not installed (`nvidia_cuda_nvcc_cu12` ships only `ptxas`) |
-| PyTorch | 2.14.1+cu126 — `torch.cuda.is_available()` is true but the wheel has no `sm_120` kernels, so any GPU op fails `cudaErrorNoKernelImageForDevice`. A cu130+ wheel is needed for the PyTorch GPU baseline. |
+| PyTorch | System wheel `2.14.1+cu126` has no `sm_120` kernels (`cudaErrorNoKernelImageForDevice`). An isolated venv at `/home/adeerkhan/github/blood/.venv-cu130` has `torch==2.14.1+cu130` with `sm_120` support and runs the GPU baseline. |
 
 Because `nvcc` is absent but NVRTC and the driver are present, the Blood package
 compiles CUDA C at run time with NVRTC and launches it with the CUDA driver API.
@@ -112,6 +112,23 @@ Reading:
 - The 64v kernel uses float4 B loads and double-buffered shared memory; further
   headroom is in wider register tiles and bank-conflict-free shared memory.
 
+### PyTorch GPU baseline (cu130 venv)
+
+`/home/adeerkhan/github/blood/.venv-cu130/bin/python scripts/torch_gpu_matmul.py`
+(`results/torch_gpu_matmul.txt`), RTX 5060 Laptop, `torch 2.14.1+cu130`:
+
+| shape | single launch + sync ms | GFLOP/s | batched ms | batched GFLOP/s |
+|---|---:|---:|---:|---:|
+| 64x784x128 | 1.6600 | 7.7 | 0.0252 | 509.3 |
+| 784x64x128 | 1.1926 | 10.8 | 0.0075 | 1714.7 |
+| 512³ | 0.0605 | 4435.8 | 0.0681 | 3941.4 |
+| 1024³ | 0.3777 | 5685.8 | 1.0215 | 2102.3 |
+
+The single-launch column includes Python/launch/synchronize overhead (large for
+small shapes). Batched numbers are comparable to our `matmul64v` / cuBLAS device-only
+numbers above: PyTorch GPU is ahead on 512³/1024³ and 64x784x128, behind our 64v
+kernel on 784x64x128.
+
 ## 5. What this proves for Blood
 
 1. Blood's `extern service` FFI can bind both the CUDA driver API and NVRTC
@@ -123,7 +140,7 @@ Reading:
    on an `sm_120` GPU without `nvcc`, from a native binary that has no Python.
 3. The remaining GPU gap is software, not language: a device-resident tensor and
    kernel library (memory management, streams, kernels for all Tape ops,
-   cuBLAS/cuDNN bindings, a PyTorch GPU baseline with a cu13x wheel).
+   cuBLAS/cuDNN bindings).
 
 ## 6. What remains
 
@@ -135,14 +152,14 @@ Reading:
 3. A GPU backend for the generic `torch.Tape` (so `demos/char_lm.blood`,
    `demos/flow2d.blood` etc. can switch devices), plus GPU kernels for softmax,
    layer norm, RoPE and cross-entropy.
-4. A GPU char-LM/MNIST benchmark against PyTorch GPU once a cu130+ PyTorch wheel
-   is usable on Python 3.15 (the local cu126 wheel has no sm_120 kernels; the
-   cu130 install attempt is recorded below).
-5. PyTorch cu130 wheel install attempt: `torch==2.14.1+cu130` cp315 wheels exist,
-   but `uv pip install` into an isolated venv timed out downloading
-   `nvidia-cufft` from pypi.nvidia.com once and then hit index/ABI resolution
-   conflicts. We kept the working cu126 environment untouched and did not install
-   cu130; the GPU numbers above are therefore Blood-only plus cuBLAS/NVRTC baselines.
+4. A GPU char-LM benchmark against PyTorch GPU, and a GPU backend for the generic
+   Tape.
+5. Notes on the PyTorch cu130 baseline: `torch==2.14.1+cu130` cp315 wheels exist;
+   installing into an isolated venv works (first attempt timed out on
+   `nvidia-cufft`, second hit uv index/ABI ordering, and a venv under
+   `/tmp/opencode` hit `Disk quota exceeded` because `/tmp` is a 7.7 GiB tmpfs).
+   The working venv is `/home/adeerkhan/github/blood/.venv-cu130`; the system
+   `2.14.1+cu126` install was left untouched.
 
 ## 7. GPU MNIST MLP training in Blood
 
@@ -163,13 +180,18 @@ is in `scripts/cuda_mnist_compare.py`.
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 197 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t PoolTasks) | 947 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | 194 | 0.3395316 | 94.10% |
+| PyTorch GPU (torch 2.14.1+cu130, eager) | 1360 | 0.3395091 | 94.11% |
+| Blood CPU parallel (28t PoolTasks) | 776 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU evaluation (10k test rows) takes 11 ms. GPU training is 4.8x faster than the
-28-thread Blood CPU run on this small MLP; the remaining cost is dominated by
-per-batch host transfers and launch latency (938 batches).
+GPU evaluation (10k test rows) takes 7 ms. GPU training is 4.0x faster than the
+28-thread Blood CPU run on this small MLP (4.8x in an earlier run) and ~7x faster
+than PyTorch eager GPU: PyTorch pays per-op launch and autograd overhead across 938
+tiny batches, while Blood launches 4 cuBLAS calls plus 7 NVRTC kernels per batch.
+On large matmuls PyTorch GPU is competitive (see above). The isolated cu130 install
+lived on the home filesystem (`/home/adeerkhan/github/blood/.venv-cu130`) because
+`/tmp/opencode` is a small tmpfs and hit `Disk quota exceeded`.
 
 The two `cuda_demo` tests check GPU forward logits and one full AdamW step against
 a scalar CPU reference (both pass). During development, comparing the 10-batch

@@ -28,7 +28,7 @@ Blood, and comparing it with PyTorch / NumPy on the same machine.
 | ML-adjacent packages | `pkg/kmeans` (SIMD + tasks), `pkg/gguf` (zero-copy GGUF header/tensor table), `pkg/arrow`, `pkg/parquet`, `pkg/csv`, `pkg/image`, `pkg/math`, `pkg/uint`, `pkg/rational`, `pkg/decimal` | No tensor, autograd, optimizer, tokenizer, or NN package |
 | GPU | `pkg/gpu` is a pure-Blood host primitive layer (layout, lease tracker, ring, cache, handles, service contract) with a simulator | No compute backend in-tree; rendering drivers live in `pkg/ui`; CUDA/cuBLAS reachable through `extern service` FFI (`libcuda.so.1` exists here) |
 | FFI / interop | `extern service`, `@export`/`@c_fn`, C headers via `abi.C`, staticlib/cdylib, WebAssembly targets | Can bind OpenBLAS, CUDA, tokenizers, or run in a browser |
-| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 13 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
+| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 31 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
 | Build / inner loop | `blood check` ~1 s warm, `blood test` ~1 s warm (cached), `blood bench`, `blood profile`, PGO/LTO flags | Fast iteration on kernels and tests |
 
 Summary: Blood has the **systems primitives** an ML runtime needs (numerics,
@@ -334,8 +334,9 @@ launches them through `cuLaunchKernel`. Full details and commands are in
 
 The device-only kernel reaches ~5.1 TFLOP/s on 1024³; end-to-end (host copies +
 launch + sync) it is ~10-17× faster than single-thread Blood CPU and 1.6-7× faster
-than 28-thread `PoolTasks` CPU matmul. Four CUDA tests pass. The local PyTorch wheel
-has no sm_120 kernels, so a PyTorch GPU comparison is pending a cu130+ wheel.
+than 28-thread `PoolTasks` CPU matmul. Nine CUDA tests pass. The system PyTorch wheel
+(`2.14.1+cu126`) has no sm_120 kernels, so the GPU baseline runs through
+`/home/adeerkhan/github/blood/.venv-cu130` (`torch==2.14.1+cu130`).
 
 ### 5.9b Bend-lab periodic transformer
 
@@ -398,12 +399,16 @@ in NVRTC-compiled CUDA kernels, launched from Blood:
 
 | engine | train ms (1 epoch) | loss | test acc |
 |---|---:|---:|---:|
-| Blood GPU (RTX 5060) | 197 | 0.3395316 | 94.10% |
-| Blood CPU parallel (28t) | 947 | 0.3394596 | 94.11% |
+| Blood GPU (RTX 5060) | 194 | 0.3395316 | 94.10% |
+| PyTorch GPU (torch 2.14.1+cu130, eager) | 1360 | 0.3395091 | 94.11% |
+| Blood CPU parallel (28t) | 776 | 0.3394596 | 94.11% |
 | PyTorch CPU 1 thread | n/a | 0.3395093 | 94.11% |
 
-GPU training is 4.8x faster than 28-thread Blood CPU on this small MLP; GPU
-evaluation takes 11 ms. The two `cuda_demo` tests compare GPU forward logits and
+GPU training is 4.0x faster than 28-thread Blood CPU on this small MLP (4.8x in
+an earlier run) and ~7x faster than PyTorch eager GPU; GPU evaluation takes 7 ms.
+PyTorch GPU matmul throughput (`results/torch_gpu_matmul.txt`) is 509 / 1715 /
+3941 / 2102 GFLOP/s on the four shapes, competitive with or faster than our
+`matmul64v` on 512³/1024³ (2261 / 3485 GF/s) and slower on 784x64x128. The two `cuda_demo` tests compare GPU forward logits and
 one complete AdamW step against a scalar CPU reference (both pass). A real demo
 bug (Adam step index not incremented per batch) was caught by the PyTorch twin
 comparison (93.59% before fix, 94.10% after).
@@ -509,11 +514,11 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
    Every kernel and every allocation is visible in Blood source.
 3. **No-GC systems performance that is competitive.** Single-thread matmul is
    ~80–90% of PyTorch's CPU speed; with `PoolTasks` it matches or beats
-   PyTorch's default threading on 1024³ (815 vs 802 GFLOP/s) and is faster on
-   Adam (0.098 vs 0.143 ms) and elementwise add (0.274 vs 0.290 ms) in paired
-   runs.
+   PyTorch's default threading on 1024³ in the latest paired run (473 vs 190
+   GFLOP/s; earlier run 815 vs 802) and is faster on Adam (0.049 vs 0.263 ms) and
+   elementwise add (0.353 vs 0.408 ms).
 4. **Fast feedback and strong tooling built in.** Warm `blood check`/`blood
-   test` ~1 s, 13 tests with finite-difference gradient checks, `@budget`
+   test` ~1 s, 31 tests with finite-difference gradient checks, `@budget`
    allocation budgets, service mocking via `provide`, property/model checking
    (`pkg/verify`), incremental store, `blood bench`/`profile`, PGO/LTO flags.
 5. **A path to everything else.** `extern service` FFI reaches OpenBLAS/CUDA;

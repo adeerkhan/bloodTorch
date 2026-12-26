@@ -1,0 +1,7 @@
+torch 2.14.1+cu130 cuda 13.0 device NVIDIA GeForce RTX 5060 Laptop GPU cap (12, 0)
+| shape | torch GPU single ms | GFLOP/s | batched ms | batched GFLOP/s |
+|---|---:|---:|---:|---:|
+| 64x784x128 | 1.6600 | 7.7 | 0.0252 | 509.3 |
+| 784x64x128 | 1.1926 | 10.8 | 0.0075 | 1714.7 |
+| 512x512x512 | 0.0605 | 4435.8 | 0.0681 | 3941.4 |
+| 1024x1024x1024 | 0.3777 | 5685.8 | 1.0215 | 2102.3 |

@@ -118,9 +118,23 @@ def main():
     gpu_eval_ms = int(re.search(r"eval_ms=(\d+)", gpu_out).group(1))
     t_loss, t_acc = torch_twin()
 
+    py_cu130 = os.environ.get("BLOODTORCH_CU130_PY", "/home/adeerkhan/github/blood/.venv-cu130/bin/python")
+    gpu_row = None
+    if Path(py_cu130).exists():
+        try:
+            gpu_out = subprocess.run([py_cu130, "scripts/torch_gpu_mnist.py", "--device", "cuda"],
+                                      capture_output=True, text=True, check=True, env=env).stdout
+            gpu_row = gpu_out.strip().splitlines()[-1]
+        except Exception:
+            gpu_row = None
     print("| engine | train ms | loss | test acc |")
     print("|---|---:|---:|---:|")
     print(f"| Blood GPU (RTX 5060, cuBLAS + NVRTC kernels) | {gpu_ms} | {gpu_loss:.7f} | {gpu_acc:.2f}% |")
+    if gpu_row is not None:
+        tms = float(re.search(r"train_ms=([\d.]+)", gpu_row).group(1))
+        gl = float(re.search(r"loss=([\d.]+)", gpu_row).group(1))
+        ga = float(re.search(r"test_acc=([\d.]+)%", gpu_row).group(1))
+        print(f"| PyTorch GPU (torch 2.14.1+cu130, eager) | {tms:.0f} | {gl:.7f} | {ga:.2f}% |")
     print(f"| Blood CPU parallel (28t PoolTasks) | {cpu_ms} | {cpu_loss:.7f} | {cpu_acc:.2f}% |")
     print(f"| PyTorch CPU 1 thread | n/a | {t_loss:.7f} | {t_acc:.2f}% |")
     print(f"GPU eval ms: {gpu_eval_ms}; speedup GPU vs CPU Blood train: {cpu_ms / max(gpu_ms, 1):.1f}x")
