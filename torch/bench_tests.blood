@@ -1,0 +1,73 @@
+/// Micro-benchmarks for `torch` kernels (`blood bench torch/bench_tests.blood`).
+namespace torch.tests
+
+priv fn bench_fill(m: u64, k: u64, n: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let a = Vec.with_capacity(m * k)
+    let b = Vec.with_capacity(k * n)
+    for i in 0..m * k { a.push(((i % 17).to_f32() - 8.0f32) * 0.01f32) }
+    for i in 0..k * n { b.push(((i % 13).to_f32() - 6.0f32) * 0.01f32) }
+    let c = Vec.filled(m * n, 0.0f32)
+    (a, b, c)
+}
+
+pub fn bench_matmul_64x784x128(mut b: std.perf.Bencher) -> u64 {
+    let (a, bm, c) = bench_fill(64, 784, 128)
+    let acc: u64 = 0
+    while b.step() {
+        torch.matmul_f32(a.view_of(), bm.view_of(), mut c.view_of_mut(), 64, 784, 128)
+        acc = acc.wrapping_add(c[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_matmul_784x64x128(mut b: std.perf.Bencher) -> u64 {
+    let (a, bm, c) = bench_fill(784, 64, 128)
+    let acc: u64 = 0
+    while b.step() {
+        torch.matmul_f32(a.view_of(), bm.view_of(), mut c.view_of_mut(), 784, 64, 128)
+        acc = acc.wrapping_add(c[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_matmul_512x512x512(mut b: std.perf.Bencher) -> u64 {
+    let (a, bm, c) = bench_fill(512, 512, 512)
+    let acc: u64 = 0
+    while b.step() {
+        torch.matmul_f32(a.view_of(), bm.view_of(), mut c.view_of_mut(), 512, 512, 512)
+        acc = acc.wrapping_add(c[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_matmul_1024x1024x1024(mut b: std.perf.Bencher) -> u64 {
+    let (a, bm, c) = bench_fill(1024, 1024, 1024)
+    let acc: u64 = 0
+    while b.step() {
+        torch.matmul_f32(a.view_of(), bm.view_of(), mut c.view_of_mut(), 1024, 1024, 1024)
+        acc = acc.wrapping_add(c[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_add_1m(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 1_048_576
+    let a = Vec.filled(n, 1.0f32)
+    let bv = Vec.filled(n, 2.0f32)
+    let c = Vec.filled(n, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        let av = a.view_of()
+        let bvv = bv.view_of()
+        let cv = c.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            let va = std.simd.f32x8.load_slice(av, i)
+            let vb = std.simd.f32x8.load_slice(bvv, i)
+            std.simd.f32x8.store_slice(va + vb, mut cv, i)
+            i += 8
+        }
+        acc = acc.wrapping_add(c[0].to_bits().to_u64())
+    }
+    acc
+}

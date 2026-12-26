@@ -1,0 +1,196 @@
+/// Autograd tests: analytic gradients against finite differences.
+namespace torch.tests
+
+priv fn close_tol(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn two_layer_loss(x: [f32], targets: [u64], w1: [f32], b1: [f32], w2: [f32], b2: [f32]) -> f32 {
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.to_vec(), [2, 3]) ?? return 999.0
+    let w1id = tape.param(w1.to_vec(), [3, 4]) ?? return 999.0
+    let b1id = tape.param(b1.to_vec(), [4]) ?? return 999.0
+    let w2id = tape.param(w2.to_vec(), [4, 2]) ?? return 999.0
+    let b2id = tape.param(b2.to_vec(), [2]) ?? return 999.0
+    let h = tape.linear(xid, w1id, b1id) ?? return 999.0
+    let h2 = tape.relu(h) ?? return 999.0
+    let logits = tape.linear(h2, w2id, b2id) ?? return 999.0
+    let loss = tape.cross_entropy(logits, targets) ?? return 999.0
+    tape.value_of(loss)[0]
+}
+
+test "linear + relu + cross entropy backward matches finite differences" {
+    let x: Vec<f32> = [0.5f32, -1.0f32, 0.25f32, -0.5f32, 0.75f32, 1.5f32]
+    let targets: Vec<u64> = [1, 0]
+    let w1: Vec<f32> = [
+        0.1f32, -0.2f32, 0.3f32, 0.4f32,
+        -0.5f32, 0.6f32, -0.7f32, 0.8f32,
+        0.9f32, -0.1f32, 0.2f32, -0.3f32,
+    ]
+    let b1: Vec<f32> = [0.05f32, -0.05f32, 0.1f32, -0.1f32]
+    let w2: Vec<f32> = [0.2f32, -0.4f32, 0.6f32, -0.8f32, 0.3f32, 0.5f32, -0.1f32, 0.7f32]
+    let b2: Vec<f32> = [0.01f32, -0.02f32]
+
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.clone(), [2, 3])?
+    let w1id = tape.param(w1.clone(), [3, 4])?
+    let b1id = tape.param(b1.clone(), [4])?
+    let w2id = tape.param(w2.clone(), [4, 2])?
+    let b2id = tape.param(b2.clone(), [2])?
+    let h = tape.linear(xid, w1id, b1id)?
+    let h2 = tape.relu(h)?
+    let logits = tape.linear(h2, w2id, b2id)?
+    let loss = tape.cross_entropy(logits, targets)?
+    tape.backward(loss)?
+
+    let eps: f32 = 1e-3f32
+    // Check every parameter element.
+    let params = [w1id, b1id, w2id, b2id]
+    let originals = [w1.clone(), b1.clone(), w2.clone(), b2.clone()]
+    for pi in 0..4 {
+        let p = originals[pi]
+        let gid = params[pi]
+        let grad = tape.grad_of(gid).clone()
+        assert grad.len() == p.len()
+        let n = p.len()
+        for idx in 0..n {
+            let plus = p.clone()
+            let minus = p.clone()
+            let pv = plus.view_of_mut()
+            let mv = minus.view_of_mut()
+            pv[idx] += eps
+            mv[idx] -= eps
+            let lp = match pi {
+                0 => two_layer_loss(x.view_of(), targets.view_of(), plus.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
+                1 => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), plus.view_of(), w2.view_of(), b2.view_of())
+                2 => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), b1.view_of(), plus.view_of(), b2.view_of())
+                _ => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), b1.view_of(), w2.view_of(), plus.view_of())
+            }
+            let lm = match pi {
+                0 => two_layer_loss(x.view_of(), targets.view_of(), minus.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
+                1 => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), minus.view_of(), w2.view_of(), b2.view_of())
+                2 => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), b1.view_of(), minus.view_of(), b2.view_of())
+                _ => two_layer_loss(x.view_of(), targets.view_of(), w1.view_of(), b1.view_of(), w2.view_of(), minus.view_of())
+            }
+            let numeric = (lp - lm) / (2.0f32 * eps)
+            assert close_tol(grad[idx], numeric, 2e-2f32)
+        }
+    }
+}
+
+
+priv fn sum_chain(xv: [f32], wv: [f32]) -> f32 {
+    let t2 = torch.Tape.new()
+    let xi = t2.leaf(xv.to_vec(), [2, 2]) ?? return 0.0f32
+    let wi = t2.leaf(wv.to_vec(), [2, 2]) ?? return 0.0f32
+    let yi = t2.matmul(xi, wi) ?? return 0.0f32
+    let zi = t2.tanh(yi) ?? return 0.0f32
+    let si = t2.scale(zi, 3.0f32) ?? return 0.0f32
+    let sqi = t2.mul(si, si) ?? return 0.0f32
+    let oi = t2.add(sqi, si) ?? return 0.0f32
+    let v = t2.value_of(oi)
+    let total: f32 = 0.0
+    for q in v { total += q }
+    total
+}
+
+test "matmul, add, mul, scale, tanh gradients" {
+    let tape = torch.Tape.new()
+    let x = tape.leaf([0.5f32, -1.0f32, 2.0f32, 0.25f32], [2, 2])?
+    let w = tape.param([1.0f32, 0.5f32, -0.5f32, 2.0f32], [2, 2])?
+    let y = tape.matmul(x, w)?
+    let z = tape.tanh(y)?
+    let s = tape.scale(z, 3.0f32)?
+    let sq = tape.mul(s, s)?
+    let out = tape.add(sq, s)?
+    tape.backward(out)?
+
+    let gx = tape.grad_of(x).clone()
+    let gw = tape.grad_of(w).clone()
+    assert gx.len() == 4 && gw.len() == 4
+    // d/ds (s^2 + s) = 2s + 1; s = 3z; dz = (1 - z^2)
+    // Spot check a finite difference for w[1] and x[0].
+    let eps: f32 = 1e-3f32
+    let base_x: Vec<f32> = [0.5f32, -1.0f32, 2.0f32, 0.25f32]
+    let base_w: Vec<f32> = [1.0f32, 0.5f32, -0.5f32, 2.0f32]
+    for i in 0..4 {
+        let xp = base_x.clone()
+        let xm = base_x.clone()
+        let xpv = xp.view_of_mut()
+        let xmv = xm.view_of_mut()
+        xpv[i] += eps
+        xmv[i] -= eps
+        let num_x = (sum_chain(xp.view_of(), base_w.view_of()) - sum_chain(xm.view_of(), base_w.view_of())) / (2.0f32 * eps)
+        assert close_tol(gx[i], num_x, 2e-2f32)
+        let wp = base_w.clone()
+        let wm = base_w.clone()
+        let wpv = wp.view_of_mut()
+        let wmv = wm.view_of_mut()
+        wpv[i] += eps
+        wmv[i] -= eps
+        let num_w = (sum_chain(base_x.view_of(), wp.view_of()) - sum_chain(base_x.view_of(), wm.view_of())) / (2.0f32 * eps)
+        assert close_tol(gw[i], num_w, 2e-2f32)
+    }
+}
+
+test "reset keeps parameters and drops graph nodes" {
+    let tape = torch.Tape.new()
+    let w = tape.param([1.0f32, 2.0f32], [2])?
+    let x = tape.leaf([3.0f32, 4.0f32], [2])?
+    let y = tape.add(x, w)?
+    assert tape.nodes.len() == 3
+    tape.backward(y)?
+    assert tape.grad_of(y)[0] == 1.0
+    tape.reset()
+    assert tape.nodes.len() == 1
+    assert tape.value_of(w) == [1.0f32, 2.0f32]
+    assert !tape.nodes[0].has_grad
+    let x2 = tape.leaf([1.0f32, 1.0f32], [2])?
+    let y2 = tape.add(x2, w)?
+    tape.backward(y2)?
+    assert tape.grad_of(w) == [1.0f32, 1.0f32]
+}
+
+test "backward_par matches backward on a two-layer MLP" {
+    let x: Vec<f32> = [0.5f32, -1.0f32, 0.25f32, -0.5f32, 0.75f32, 1.5f32]
+    let targets: Vec<u64> = [1, 0]
+    let w1: Vec<f32> = [
+        0.1f32, -0.2f32, 0.3f32, 0.4f32,
+        -0.5f32, 0.6f32, -0.7f32, 0.8f32,
+        0.9f32, -0.1f32, 0.2f32, -0.3f32,
+    ]
+    let b1: Vec<f32> = [0.05f32, -0.05f32, 0.1f32, -0.1f32]
+    let w2: Vec<f32> = [0.2f32, -0.4f32, 0.6f32, -0.8f32, 0.3f32, 0.5f32, -0.1f32, 0.7f32]
+    let b2: Vec<f32> = [0.01f32, -0.02f32]
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.clone(), [2, 3])?
+    let w1id = tape.param(w1.clone(), [3, 4])?
+    let b1id = tape.param(b1.clone(), [4])?
+    let w2id = tape.param(w2.clone(), [4, 2])?
+    let b2id = tape.param(b2.clone(), [2])?
+    let h = tape.linear(xid, w1id, b1id)?
+    let h2 = tape.relu(h)?
+    let logits = tape.linear(h2, w2id, b2id)?
+    let loss = tape.cross_entropy(logits, targets)?
+    tape.backward(loss)?
+    let g_seq: Vec<Vec<f32>> = []
+    for pid in tape.params { g_seq.push(tape.grad_of(pid).to_vec()) }
+    tape.reset()
+    provide { std.tasks.PoolTasks } {
+        let xid2 = tape.leaf(x.clone(), [2, 3])?
+        let h3 = tape.linear_par(xid2, w1id, b1id)?
+        let h4 = tape.relu(h3)?
+        let logits2 = tape.linear_par(h4, w2id, b2id)?
+        let loss2 = tape.cross_entropy(logits2, targets)?
+        tape.backward_par(loss2)?
+        for pi in 0..tape.params.len() {
+            let pid = tape.params[pi]
+            let gp = tape.grad_of(pid)
+            assert gp.len() == g_seq[pi].len()
+            for j in 0..gp.len() {
+                assert close_tol(gp[j], g_seq[pi][j], 1e-5f32)
+            }
+        }
+        tape.reset()
+    }
+}

@@ -1,0 +1,140 @@
+/// Unit tests for `torch` tensors and kernels.
+namespace torch.tests
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "tensor constructors validate shape and numel" {
+    let t = torch.Tensor.from_data([1.0f32, 2.0f32, 3.0f32, 4.0f32], [2, 2])?
+    assert t.rows() == 2
+    assert t.cols() == 2
+    assert t.len() == 4
+    let z = torch.Tensor.zeros([2, 3])
+    assert z.len() == 6
+    assert z.sum() == 0.0
+    let bad = try torch.Tensor.from_data([1.0f32, 2.0f32], [3])
+    assert bad.is_err()
+}
+
+test "elementwise add, sub, mul, relu, tanh" {
+    let a = torch.Tensor.from_data([1.0f32, -2.0f32, 3.0f32, 0.5f32], [2, 2])?
+    let b = torch.Tensor.from_data([0.5f32, 4.0f32, -1.0f32, 0.5f32], [2, 2])?
+    let s = a.add(b)?
+    assert s.view() == [1.5f32, 2.0f32, 2.0f32, 1.0f32]
+    let d = a.sub(b)?
+    assert d.view() == [0.5f32, -6.0f32, 4.0f32, 0.0f32]
+    let m = a.mul(b)?
+    assert m.view() == [0.5f32, -8.0f32, -3.0f32, 0.25f32]
+    let r = a.relu()
+    assert r.view() == [1.0f32, 0.0f32, 3.0f32, 0.5f32]
+    let t = a.tanh()
+    assert close(t.view()[0], std.f32.tanh(1.0f32), 1e-6f32)
+}
+
+test "matmul matches a scalar reference on small and ragged shapes" {
+    // A: 3x4, B: 4x5 (tests tail rows and columns).
+    let a = torch.Tensor.from_data([
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        -1.0f32, 0.5f32, 2.0f32, 3.0f32,
+    ], [3, 4])?
+    let b = torch.Tensor.from_data([
+        1.0f32, 0.0f32, 2.0f32, -1.0f32, 0.5f32,
+        3.0f32, 1.0f32, 0.0f32, 2.0f32, -2.0f32,
+        -1.0f32, 2.0f32, 1.0f32, 0.0f32, 1.0f32,
+        2.0f32, 1.0f32, 0.5f32, -1.0f32, 3.0f32,
+    ], [4, 5])?
+    let c = a.matmul(b)?
+    assert c.shape == [3, 5]
+    for i in 0..3 {
+        for j in 0..5 {
+            let want: f32 = 0.0
+            for p in 0..4 {
+                want += a.data[i * 4 + p] * b.data[p * 5 + j]
+            }
+            assert close(c.data[i * 5 + j], want, 1e-5f32)
+        }
+    }
+}
+
+test "matmul covers SIMD tiles for 4x16 and larger" {
+    let m: u64 = 8
+    let k: u64 = 24
+    let n: u64 = 32
+    let av: Vec<f32> = Vec.with_capacity(m * k)
+    let bv: Vec<f32> = Vec.with_capacity(k * n)
+    for i in 0..m * k {
+        av.push(((i % 7).to_f32()) * 0.25f32 - 0.5f32)
+    }
+    for i in 0..k * n {
+        bv.push(((i % 5).to_f32()) * 0.5f32 - 1.0f32)
+    }
+    let a = torch.Tensor.from_data(av, [m, k])?
+    let b = torch.Tensor.from_data(bv, [k, n])?
+    let c = a.matmul(b)?
+    for i in 0..m {
+        for j in 0..n {
+            let want: f32 = 0.0
+            for p in 0..k {
+                want += a.data[i * k + p] * b.data[p * n + j]
+            }
+            assert close(c.data[i * n + j], want, 1e-4f32)
+        }
+    }
+}
+
+test "matmul_par matches matmul" {
+    let m: u64 = 16
+    let k: u64 = 12
+    let n: u64 = 20
+    let av: Vec<f32> = Vec.with_capacity(m * k)
+    let bv: Vec<f32> = Vec.with_capacity(k * n)
+    for i in 0..m * k { av.push((i % 9).to_f32() * 0.1f32) }
+    for i in 0..k * n { bv.push((i % 11).to_f32() * 0.1f32 - 0.5f32) }
+    let a = torch.Tensor.from_data(av, [m, k])?
+    let b = torch.Tensor.from_data(bv, [k, n])?
+    let want = a.matmul(b)?
+    let got = provide { std.tasks.PoolTasks } { a.matmul_par(b, 5)? }
+    assert got.shape == want.shape
+    for i in 0..m * n {
+        assert close(got.data[i], want.data[i], 1e-4f32)
+    }
+}
+
+test "transpose and matmul_bt" {
+    let a = torch.Tensor.from_data([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], [2, 3])?
+    let t = a.transpose()?
+    assert t.shape == [3, 2]
+    assert t.view() == [1.0f32, 4.0f32, 2.0f32, 5.0f32, 3.0f32, 6.0f32]
+    let b = torch.Tensor.from_data([1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32], [3, 3])?
+    let c = torch.Tensor.zeros([2, 3])
+    torch.matmul_bt_f32(a.data.view_of(), b.data.view_of(), mut c.data.view_of_mut(), 2, 3, 3)
+    // Row 0 of A [1,2,3] dotted with rows of B: 1, 6, 12 ; row 1 [4,5,6]: 4, 15, 30
+    assert close(c.data[0], 1.0f32, 1e-5f32)
+    assert close(c.data[1], 6.0f32, 1e-5f32)
+    assert close(c.data[2], 12.0f32, 1e-5f32)
+    assert close(c.data[3], 4.0f32, 1e-5f32)
+    assert close(c.data[5], 30.0f32, 1e-5f32)
+}
+
+test "cross entropy matches hand-computed logits" {
+    let logits = torch.Tensor.from_data([1.0f32, 2.0f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32], [2, 3])?
+    let targets: Vec<u64> = [2, 0]
+    let probs = torch.Tensor.zeros([2, 3])
+    let loss = torch.cross_entropy_f32(
+        logits.data.view_of(),
+        targets.view_of(),
+        mut probs.data.view_of_mut(),
+        2,
+        3,
+    )?
+    // row 0: logsumexp([1,2,3]) - 3; row 1: ln(3) - 0
+    let l0 = std.f32.ln(std.f32.exp(1.0f32 - 3.0f32) + std.f32.exp(2.0f32 - 3.0f32) + 1.0f32)
+    let l1 = std.f32.ln(3.0f32)
+    let want = (l0 + l1) * 0.5f32
+    assert close(loss, want, 1e-5f32)
+    let p0 = std.f32.exp(3.0f32) / (std.f32.exp(1.0f32) + std.f32.exp(2.0f32) + std.f32.exp(3.0f32))
+    assert close(probs.data[2], p0, 1e-5f32)
+    assert close(probs.data[2] + probs.data[1] + probs.data[0], 1.0f32, 1e-5f32)
+}

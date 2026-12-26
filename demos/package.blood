@@ -1,0 +1,7 @@
+Package {
+    name: "demos"
+    entry: "demos.main"
+    deps: [
+        Dep { name: "torch", caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,97 @@
+/// Optimizers and initialization helpers over `Tape`.
+namespace torch
+
+pub struct Adam {
+    pub lr: f32 = 0.001f32
+    pub beta1: f32 = 0.9f32
+    pub beta2: f32 = 0.999f32
+    pub eps: f32 = 1e-8f32
+    pub b1t: f32 = 1.0f32
+    pub b2t: f32 = 1.0f32
+    pub m: Vec<Vec<f32>> = []
+    pub v: Vec<Vec<f32>> = []
+}
+
+pub fn Adam.new(lr: f32) -> Adam {
+    Adam { lr }
+}
+
+/// Allocate first and second moment buffers matching `params`.
+pub fn Adam.prepare(mut opt: Adam, t: Tape, params: [u64]) {
+    opt.m = []
+    opt.v = []
+    opt.b1t = 1.0f32
+    opt.b2t = 1.0f32
+    for pid in params {
+        let n = t.nodes[pid].value.len()
+        opt.m.push(Vec.filled(n, 0.0f32))
+        opt.v.push(Vec.filled(n, 0.0f32))
+    }
+}
+
+/// One Adam update over the parameter leaves in `params`.
+pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
+    opt.b1t *= opt.beta1
+    opt.b2t *= opt.beta2
+    let bc1 = 1.0f32 - opt.b1t
+    let bc2 = 1.0f32 - opt.b2t
+    let inv1 = 1.0f32 / bc1
+    let inv2 = 1.0f32 / bc2
+    let b1 = opt.beta1
+    let b2 = opt.beta2
+    let om1 = 1.0f32 - b1
+    let om2 = 1.0f32 - b2
+    let lr = opt.lr
+    let eps = opt.eps
+    for k in 0..params.len() {
+        let pid = params[k]
+        let n = t.nodes[pid].value.len()
+        let gv = t.nodes[pid].grad.view_of()
+        let cur = t.nodes[pid].value.view_of()
+        let mv = opt.m[k].view_of()
+        let vv = opt.v[k].view_of()
+        let out = Vec.filled(n, 0.0f32)
+        let mnew = Vec.filled(n, 0.0f32)
+        let vnew = Vec.filled(n, 0.0f32)
+        let ov = out.view_of_mut()
+        let mnv = mnew.view_of_mut()
+        let vnv = vnew.view_of_mut()
+        let w = (n / 8u64) * 8u64
+        let j: u64 = 0
+        while j < w {
+            let gx = std.simd.f32x8.load_slice(gv, j)
+            let mx = std.simd.f32x8.load_slice(mv, j)
+            let vx = std.simd.f32x8.load_slice(vv, j)
+            let cx = std.simd.f32x8.load_slice(cur, j)
+            let mi = std.simd.f32x8.fma(std.simd.f32x8.splat(om1), gx, mx * std.simd.f32x8.splat(b1))
+            let vi = std.simd.f32x8.fma(std.simd.f32x8.splat(om2), gx * gx, vx * std.simd.f32x8.splat(b2))
+            let mhat = mi * std.simd.f32x8.splat(inv1)
+            let vhat = vi * std.simd.f32x8.splat(inv2)
+            let denom = std.simd.f32x8.sqrt(vhat) + std.simd.f32x8.splat(eps)
+            let upd = cx - (mhat * std.simd.f32x8.splat(lr)) / denom
+            mi.store_slice(mut mnv, j)
+            vi.store_slice(mut vnv, j)
+            upd.store_slice(mut ov, j)
+            j += 8
+        }
+        while j < n {
+            let gx = gv[j]
+            let mi = om1 * gx + b1 * mv[j]
+            let vi = om2 * gx * gx + b2 * vv[j]
+            mnv[j] = mi
+            vnv[j] = vi
+            ov[j] = cur[j] - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)
+            j += 1
+        }
+        opt.m[k] = mnew
+        opt.v[k] = vnew
+        t.nodes[pid].value = out
+    }
+}
+
+/// `n` normal draws scaled by `scale` (Xavier/He-style initialization).
+pub fn init_normal_vec(mut rng: std.rand.Rng, n: u64, scale: f32) -> Vec<f32> {
+    let out = Vec.with_capacity(n)
+    for _ in 0..n { out.push(rng.normal_f32() * scale) }
+    out
+}

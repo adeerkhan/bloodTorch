@@ -1,0 +1,231 @@
+/// MNIST MLP training in pure Blood: load IDX files, train 784-128-10 with Adam,
+/// report validation accuracy and per-epoch wall time.
+namespace demos
+
+priv struct Config {
+    data_dir: str = "data/mnist"
+    epochs: u64 = 2
+    batch: u64 = 64
+    hidden: u64 = 128
+    lr: f32 = 0.001f32
+    seed: u64 = 0
+    train_limit: u64 = 0
+    parallel: bool = true
+}
+
+priv fn parse_args(args: [str]) -> Config {
+    let cfg = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data" && i + 1 < args.len() {
+            cfg.data_dir = args[i + 1].clone()
+            i += 1
+        } else if a == "--epochs" && i + 1 < args.len() {
+            cfg.epochs = std.num.parse_u64(args[i + 1]) ?? cfg.epochs
+            i += 1
+        } else if a == "--batch" && i + 1 < args.len() {
+            cfg.batch = std.num.parse_u64(args[i + 1]) ?? cfg.batch
+            i += 1
+        } else if a == "--hidden" && i + 1 < args.len() {
+            cfg.hidden = std.num.parse_u64(args[i + 1]) ?? cfg.hidden
+            i += 1
+        } else if a == "--lr" && i + 1 < args.len() {
+            let parsed = std.num.parse_f64(args[i + 1]) ?? cfg.lr.to_f64()
+            cfg.lr = parsed.to_f32()
+            i += 1
+        } else if a == "--seed" && i + 1 < args.len() {
+            cfg.seed = std.num.parse_u64(args[i + 1]) ?? cfg.seed
+            i += 1
+        } else if a == "--train-limit" && i + 1 < args.len() {
+            cfg.train_limit = std.num.parse_u64(args[i + 1]) ?? cfg.train_limit
+            i += 1
+        } else if a == "--seq" {
+            cfg.parallel = false
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+priv fn load_images(path: str) -> (Vec<f32>, u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 16u64 { fail std.Malformed { at: 0 } }
+    if be_u32(bytes.view_of(), 0u64) != 2051u32 { fail std.Malformed { at: 0 } }
+    let n = be_u32(bytes.view_of(), 4u64).to_u64()
+    let rows = be_u32(bytes.view_of(), 8u64).to_u64()
+    let cols = be_u32(bytes.view_of(), 12u64).to_u64()
+    let dim = rows * cols
+    if bytes.len() != 16u64 + n * dim { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity(n * dim)
+    let bv = bytes.view_of()
+    for i in 0..n * dim {
+        out.push(bv[16u64 + i].to_f32() / 255.0f32)
+    }
+    (out, n, dim)
+}
+
+priv fn load_labels(path: str) -> (Vec<u64>, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 8u64 { fail std.Malformed { at: 0 } }
+    if be_u32(bytes.view_of(), 0u64) != 2049u32 { fail std.Malformed { at: 0 } }
+    let n = be_u32(bytes.view_of(), 4u64).to_u64()
+    if bytes.len() != 8u64 + n { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity(n)
+    let bv = bytes.view_of()
+    for i in 0..n { out.push(bv[8u64 + i].to_u64()) }
+    (out, n)
+}
+
+priv fn evaluate(
+    mut tape: torch.Tape,
+    x: [f32],
+    y: [u64],
+    n: u64,
+    dim: u64,
+    w1: u64,
+    b1: u64,
+    w2: u64,
+    b2: u64,
+    batch: u64,
+) -> u64 fails { torch.Error } {
+    let correct: u64 = 0
+    let steps = (n + batch - 1u64) / batch
+    for s in 0..steps {
+        let start = s * batch
+        let b = std.num.min(batch, n - start)
+        let xb = x[start * dim .. (start + b) * dim].to_vec()
+        let xid = tape.leaf(xb, [b, dim])?
+        let h = tape.linear(xid, w1, b1)?
+        let a = tape.relu(h)?
+        let logits = tape.linear(a, w2, b2)?
+        let lv = tape.value_of(logits)
+        for k in 0..b {
+            let base = k * 10u64
+            let best: u64 = 0
+            let bestv = lv[base]
+            for c in 1..10u64 {
+                let v = lv[base + c]
+                if v > bestv {
+                    bestv = v
+                    best = c
+                }
+            }
+            if best == y[start + k] { correct += 1 }
+        }
+        tape.reset()
+    }
+    correct
+}
+
+priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let t0 = std.perf.now_ns()
+    let (train_x, train_n0, dim) = load_images(std.path.join(cfg.data_dir, "train-images-idx3-ubyte"))?
+    let (train_y, train_yn) = load_labels(std.path.join(cfg.data_dir, "train-labels-idx1-ubyte"))?
+    let (test_x, test_n, test_dim) = load_images(std.path.join(cfg.data_dir, "t10k-images-idx3-ubyte"))?
+    let (test_y, test_yn) = load_labels(std.path.join(cfg.data_dir, "t10k-labels-idx1-ubyte"))?
+    if train_n0 != train_yn || test_n != test_yn || test_dim != dim { fail std.Malformed { at: 0 } }
+    let train_n = if cfg.train_limit > 0 && cfg.train_limit < train_n0 { cfg.train_limit } else { train_n0 }
+    let load_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    std.sys.Stdio.write_out("loaded train=$train_n test=$test_n dim=$dim in ${load_ms} ms\n")?
+
+    let rng = std.rand.seeded(cfg.seed)
+    let hidden = cfg.hidden
+    let classes: u64 = 10u64
+    let scale1 = std.f32.sqrt(2.0f32 / dim.to_f32())
+    let scale2 = std.f32.sqrt(2.0f32 / hidden.to_f32())
+    let tape = torch.Tape.new()
+    let w1 = tape.param(torch.init_normal_vec(mut rng, dim * hidden, scale1), [dim, hidden])?
+    let b1 = tape.param(Vec.filled(hidden, 0.0f32), [hidden])?
+    let w2 = tape.param(torch.init_normal_vec(mut rng, hidden * classes, scale2), [hidden, classes])?
+    let b2 = tape.param(Vec.filled(classes, 0.0f32), [classes])?
+    let params = tape.params.clone()
+    let adam = torch.Adam.new(cfg.lr)
+    adam.prepare(tape, params.view_of())
+    for epoch in 0..cfg.epochs {
+        let ph_gather: u64 = 0
+        let ph_forward: u64 = 0
+        let ph_backward: u64 = 0
+        let ph_adam: u64 = 0
+        let t_epoch = std.perf.now_ns()
+        let order = Vec.with_capacity(train_n)
+        for i in 0..train_n { order.push(i) }
+        rng.shuffle(mut order.view_of_mut())
+        let steps = (train_n + cfg.batch - 1u64) / cfg.batch
+        let total_loss: f32 = 0.0f32
+        let seen: u64 = 0
+        for s in 0..steps {
+            let start = s * cfg.batch
+            let b = std.num.min(cfg.batch, train_n - start)
+            let tp0 = std.perf.now_ns()
+            let xb = Vec.filled(b * dim, 0.0f32)
+            let xv = xb.view_of_mut()
+            let tb = Vec.with_capacity(b)
+            for k in 0..b {
+                let idx = order[start + k]
+                for d in 0..dim {
+                    xv[k * dim + d] = train_x[idx * dim + d]
+                }
+                tb.push(train_y[idx])
+            }
+            let tp1 = std.perf.now_ns()
+            let xid = tape.leaf(xb, [b, dim])?
+            let h = if cfg.parallel { tape.linear_par(xid, w1, b1)? } else { tape.linear(xid, w1, b1)? }
+            let a = tape.relu(h)?
+            let logits = if cfg.parallel { tape.linear_par(a, w2, b2)? } else { tape.linear(a, w2, b2)? }
+            let loss = tape.cross_entropy(logits, tb)?
+            let lv = tape.value_of(loss)[0]
+            total_loss += lv * b.to_f32()
+            seen += b
+            let tp2 = std.perf.now_ns()
+            if cfg.parallel { tape.backward_par(loss)? } else { tape.backward(loss)? }
+            let tp3 = std.perf.now_ns()
+            adam.step(mut tape, params.view_of())
+            let tp4 = std.perf.now_ns()
+            tape.reset()
+            ph_gather += tp1 - tp0
+            ph_forward += tp2 - tp1
+            ph_backward += tp3 - tp2
+            ph_adam += tp4 - tp3
+        }
+        let epoch_ms = (std.perf.now_ns() - t_epoch) / 1_000_000u64
+        let correct = evaluate(
+            mut tape,
+            test_x.view_of(),
+            test_y.view_of(),
+            test_n,
+            dim,
+            w1,
+            b1,
+            w2,
+            b2,
+            cfg.batch,
+        )?
+        let mean_loss = total_loss / seen.to_f32()
+        let acc = correct.to_f32() * 100.0f32 / test_n.to_f32()
+        let g_ms = ph_gather / 1_000_000u64
+        let f_ms = ph_forward / 1_000_000u64
+        let b_ms = ph_backward / 1_000_000u64
+        let a_ms = ph_adam / 1_000_000u64
+        std.sys.Stdio.write_out(
+            "epoch ${epoch + 1}/${cfg.epochs} loss ${mean_loss} test_acc ${acc}% train_ms ${epoch_ms} (gather ${g_ms} fwd ${f_ms} bwd ${b_ms} adam ${a_ms})\n",
+        )?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = parse_args(std.os.args().view_of())
+        train(cfg)?
+    }
+    0
+}

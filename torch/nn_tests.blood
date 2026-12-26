@@ -1,0 +1,70 @@
+/// Optimizer and end-to-end training tests.
+namespace torch.tests
+
+priv fn close_nn(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "Adam step moves a parameter against its gradient" {
+    let tape = torch.Tape.new()
+    let w = tape.param([1.0f32, -2.0f32], [2])?
+    let x = tape.leaf([2.0f32, 3.0f32], [2])?
+    let y = tape.mul(x, w)?
+    let loss = tape.scale(y, 0.5f32)?  // loss = 0.5 * (x * w), grad = 0.5 * x
+    tape.backward(loss)?
+    assert close_nn(tape.grad_of(w)[0], 1.0f32, 1e-6f32)
+    assert close_nn(tape.grad_of(w)[1], 1.5f32, 1e-6f32)
+    let opt = torch.Adam.new(0.1f32)
+    opt.prepare(tape, tape.params.view_of())
+    opt.step(mut tape, tape.params.view_of())
+    // First Adam step moves each weight by about lr regardless of grad scale.
+    assert tape.value_of(w)[0] < 1.0f32
+    assert tape.value_of(w)[1] < -2.0f32
+  }
+
+test "a tiny MLP learns a two-cluster task with Adam" {
+    let tape = torch.Tape.new()
+    let rng = std.rand.seeded(7)
+    let w1 = tape.param(torch.init_normal_vec(mut rng, 2 * 8, 0.8f32), [2, 8])?
+    let b1 = tape.param(Vec.filled(8, 0.0f32), [8])?
+    let w2 = tape.param(torch.init_normal_vec(mut rng, 8 * 2, 0.5f32), [8, 2])?
+    let b2 = tape.param(Vec.filled(2, 0.0f32), [2])?
+    let params = tape.params.clone()
+    let adam = torch.Adam.new(0.05f32)
+    adam.prepare(tape, params.view_of())
+
+    // 8 points around (+1.5, 0) labeled 0 and around (-1.5, 0) labeled 1.
+    let x: Vec<f32> = [
+        1.4f32, 0.1f32, 1.6f32, -0.2f32, 1.3f32, 0.3f32, 1.7f32, -0.1f32,
+        -1.4f32, 0.1f32, -1.6f32, -0.2f32, -1.3f32, 0.3f32, -1.7f32, -0.1f32,
+    ]
+    let y: Vec<u64> = [0, 0, 0, 0, 1, 1, 1, 1]
+    let first_loss: f32 = 0.0f32
+    let last_loss: f32 = 0.0f32
+    for epoch in 0..40 {
+        let xid = tape.leaf(x.clone(), [8, 2])?
+        let h = tape.linear(xid, w1, b1)?
+        let a = tape.relu(h)?
+        let logits = tape.linear(a, w2, b2)?
+        let loss = tape.cross_entropy(logits, y)?
+        let lv = tape.value_of(loss)[0]
+        if epoch == 0 { first_loss = lv }
+        last_loss = lv
+        tape.backward(loss)?
+        adam.step(mut tape, params.view_of())
+        tape.reset()
+    }
+    assert last_loss < first_loss
+    // Check the final predictions.
+    let xid = tape.leaf(x.clone(), [8, 2])?
+    let h = tape.linear(xid, w1, b1)?
+    let a = tape.relu(h)?
+    let logits = tape.linear(a, w2, b2)?
+    let lv = tape.value_of(logits)
+    for i in 0..8 {
+        let best: u64 = 0
+        if lv[i * 2 + 1] > lv[i * 2] { best = 1 }
+        assert best == y[i]
+    }
+    tape.reset()
+}

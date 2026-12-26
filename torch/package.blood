@@ -1,0 +1,6 @@
+/// `torch`: a small f32 tensor library, reverse-mode autograd and optimizers in pure Blood.
+Package {
+    name: "torch"
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+}

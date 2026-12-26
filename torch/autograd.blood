@@ -1,0 +1,552 @@
+/// Reverse-mode autodiff over f32 tensors. A `Tape` owns every node's value, shape and
+/// gradient; node ids are indices into `Tape.nodes` and inputs always have smaller ids.
+namespace torch
+
+@derive(Eq, Show, Copy)
+pub enum Op {
+    Leaf
+    Add
+    Mul
+    Scale
+    Matmul
+    Linear
+    ReLU
+    Tanh
+    CrossEntropy
+}
+
+pub struct Node {
+    pub op: Op
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub c: u64 = 0
+    pub alpha: f32 = 0.0
+    pub value: Vec<f32> = []
+    pub shape: Vec<u64> = []
+    pub grad: Vec<f32> = []
+    pub has_grad: bool = false
+    pub param: bool = false
+    pub targets: Vec<u64> = []
+    pub saved: Vec<f32> = []
+}
+
+pub struct Tape {
+    pub nodes: Vec<Node>
+    /// Number of nodes created through `param`: these survive `reset`.
+    pub leaf_count: u64 = 0
+    /// Ids of the persistent parameter leaves in creation order.
+    pub params: Vec<u64> = []
+}
+
+pub fn Tape.new() -> Tape {
+    Tape { nodes: [] }
+}
+
+/// Create a transient leaf (an input or a constant). Dropped by `reset`.
+pub fn Tape.leaf(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>) -> u64 fails { Error } {
+    if shape.len() == 0 { fail Error.BadShape }
+    if numel(shape.view_of()) != data.len() { fail Error.NumelMismatch }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Leaf, value: data, shape })
+    id
+}
+
+/// Create a persistent parameter leaf (kept across `reset`).
+pub fn Tape.param(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>) -> u64 fails { Error } {
+    let id = t.leaf(move data, move shape)?
+    t.nodes[id].param = true
+    t.leaf_count = t.nodes.len()
+    t.params.push(id)
+    id
+}
+
+/// Drop every non-parameter node and clear parameter gradients.
+pub fn Tape.reset(mut t: Tape) {
+    t.nodes.truncate(t.leaf_count)
+    for node in mut t.nodes {
+        node.has_grad = false
+        node.grad = []
+    }
+}
+
+pub fn Tape.value_of(t: Tape, id: u64) -> [f32] { t.nodes[id].value.view_of() }
+pub fn Tape.grad_of(t: Tape, id: u64) -> [f32] { t.nodes[id].grad.view_of() }
+pub fn Tape.shape_of(t: Tape, id: u64) -> [u64] { t.nodes[id].shape.view_of() }
+
+priv fn same_dims(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn Tape.add(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    if !same_dims(t.nodes[a].shape.view_of(), t.nodes[b].shape.view_of()) { fail Error.ShapeMismatch }
+    let out = Vec.filled(t.nodes[a].value.len(), 0.0f32)
+    add_into(
+        t.nodes[a].value.view_of(),
+        t.nodes[b].value.view_of(),
+        mut out.view_of_mut(),
+    )
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Add, a, b, value: out, shape })
+    id
+}
+
+pub fn Tape.mul(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    if !same_dims(t.nodes[a].shape.view_of(), t.nodes[b].shape.view_of()) { fail Error.ShapeMismatch }
+    let out = Vec.filled(t.nodes[a].value.len(), 0.0f32)
+    mul_into(
+        t.nodes[a].value.view_of(),
+        t.nodes[b].value.view_of(),
+        mut out.view_of_mut(),
+    )
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Mul, a, b, value: out, shape })
+    id
+}
+
+pub fn Tape.scale(mut t: Tape, a: u64, alpha: f32) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let av = t.nodes[a].value.view_of()
+    let out = Vec.filled(av.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    let i: u64 = 0
+    while i < av.len() {
+        ov[i] = av[i] * alpha
+        i += 1
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Scale, a, alpha, value: out, shape })
+    id
+}
+
+pub fn Tape.matmul(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 || t.nodes[b].shape.len() != 2 { fail Error.NotMatrix }
+    let m = t.nodes[a].shape[0]
+    let k = t.nodes[a].shape[1]
+    let bk = t.nodes[b].shape[0]
+    let n = t.nodes[b].shape[1]
+    if bk != k { fail Error.MatmulInner }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    let out = Vec.filled(m * n, 0.0f32)
+    matmul_f32(
+        t.nodes[a].value.view_of(),
+        t.nodes[b].value.view_of(),
+        mut out.view_of_mut(),
+        m,
+        k,
+        n,
+    )
+    let shape: Vec<u64> = [m, n]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Matmul, a, b, value: out, shape })
+    id
+}
+
+/// `y = x @ w + b` with `x[m, k]`, `w[k, n]` and row-broadcast bias `b[n]`.
+pub fn Tape.linear(mut t: Tape, x: u64, w: u64, b: u64) -> u64 fails { Error } {
+    if x >= t.nodes.len() || w >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[x].shape.len() != 2 || t.nodes[w].shape.len() != 2 || t.nodes[b].shape.len() != 1 {
+        fail Error.NotMatrix
+    }
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let wk = t.nodes[w].shape[0]
+    let n = t.nodes[w].shape[1]
+    if wk != k { fail Error.MatmulInner }
+    if t.nodes[b].shape[0] != n { fail Error.ShapeMismatch }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    let out = Vec.filled(m * n, 0.0f32)
+    matmul_f32(
+        t.nodes[x].value.view_of(),
+        t.nodes[w].value.view_of(),
+        mut out.view_of_mut(),
+        m,
+        k,
+        n,
+    )
+    let ov = out.view_of_mut()
+    let bv = t.nodes[b].value.view_of()
+    for i in 0..m {
+        for j in 0..n {
+            ov[i * n + j] += bv[j]
+        }
+    }
+    let shape: Vec<u64> = [m, n]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Linear, a: x, b: w, c: b, value: out, shape })
+    id
+}
+
+pub fn Tape.relu(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let av = t.nodes[a].value.view_of()
+    let out = Vec.filled(av.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    let i: u64 = 0
+    while i < av.len() {
+        ov[i] = if av[i] > 0.0f32 { av[i] } else { 0.0f32 }
+        i += 1
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .ReLU, a, value: out, shape })
+    id
+}
+
+pub fn Tape.tanh(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let av = t.nodes[a].value.view_of()
+    let out = Vec.filled(av.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    let i: u64 = 0
+    while i < av.len() {
+        ov[i] = std.f32.tanh(av[i])
+        i += 1
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Tanh, a, value: out, shape })
+    id
+}
+
+/// Mean softmax cross-entropy over `logits[rows, cols]` against `targets[rows]`.
+/// The returned node's value is `[loss]`; its shape is the logits shape.
+pub fn Tape.cross_entropy(mut t: Tape, logits: u64, targets: [u64]) -> u64 fails { Error } {
+    if logits >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[logits].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[logits].shape[0]
+    let cols = t.nodes[logits].shape[1]
+    if targets.len() != rows { fail Error.ShapeMismatch }
+    if rows == 0 || cols == 0 { fail Error.ZeroDim }
+    let probs = Vec.filled(rows * cols, 0.0f32)
+    let loss = cross_entropy_f32(
+        t.nodes[logits].value.view_of(),
+        targets,
+        mut probs.view_of_mut(),
+        rows,
+        cols,
+    )?
+    let value: Vec<f32> = [loss]
+    let shape: Vec<u64> = [rows, cols]
+    let id = t.nodes.len()
+    t.nodes.push(Node {
+        op: .CrossEntropy,
+        a: logits,
+        value,
+        shape,
+        targets: targets.to_vec(),
+        saved: probs,
+    })
+    id
+}
+
+priv fn accum_grad(mut t: Tape, id: u64, contrib: [f32]) {
+    if !t.nodes[id].has_grad {
+        let n = t.nodes[id].value.len()
+        t.nodes[id].grad = Vec.filled(n, 0.0f32)
+        t.nodes[id].has_grad = true
+    }
+    let i: u64 = 0
+    while i < contrib.len() {
+        let c = contrib[i]
+        t.nodes[id].grad[i] += c
+        i += 1
+    }
+}
+
+/// Clear old gradients and seed `root` with ones.
+priv fn seed_backward(mut t: Tape, root: u64) -> () fails { Error } {
+    if root >= t.nodes.len() { fail Error.BadShape }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].has_grad {
+            let gl = t.nodes[i].grad.len()
+            for j in 0..gl { t.nodes[i].grad[j] = 0.0f32 }
+            t.nodes[i].has_grad = false
+        }
+    }
+    let rn = t.nodes[root].value.len()
+    t.nodes[root].grad = Vec.filled(rn, 1.0f32)
+    t.nodes[root].has_grad = true
+}
+
+/// Backpropagate every op except `Matmul` and `Linear`. Returns false for those two.
+priv fn backward_small(mut t: Tape, idx: u64) -> bool {
+    let op = t.nodes[idx].op
+    match op {
+        .Leaf => true,
+        .Add => {
+            let g = t.nodes[idx].grad.clone()
+            let a = t.nodes[idx].a
+            let b = t.nodes[idx].b
+            accum_grad(mut t, a, g.view_of())
+            accum_grad(mut t, b, g.view_of())
+            true
+        }
+        .Mul => {
+            let a = t.nodes[idx].a
+            let b = t.nodes[idx].b
+            let g = t.nodes[idx].grad.clone()
+            let av = t.nodes[a].value.clone()
+            let bv = t.nodes[b].value.clone()
+            let ta = Vec.filled(g.len(), 0.0f32)
+            mul_into(g.view_of(), bv.view_of(), mut ta.view_of_mut())
+            let tb = Vec.filled(g.len(), 0.0f32)
+            mul_into(g.view_of(), av.view_of(), mut tb.view_of_mut())
+            accum_grad(mut t, a, ta.view_of())
+            accum_grad(mut t, b, tb.view_of())
+            true
+        }
+        .Scale => {
+            let a = t.nodes[idx].a
+            let alpha = t.nodes[idx].alpha
+            let g = t.nodes[idx].grad.clone()
+            let out = Vec.filled(g.len(), 0.0f32)
+            let ov = out.view_of_mut()
+            let i: u64 = 0
+            while i < g.len() {
+                ov[i] = g[i] * alpha
+                i += 1
+            }
+            accum_grad(mut t, a, ov)
+            true
+        }
+        .ReLU => {
+            let a = t.nodes[idx].a
+            let g = t.nodes[idx].grad.clone()
+            let xv = t.nodes[a].value.clone()
+            let out = Vec.filled(g.len(), 0.0f32)
+            let ov = out.view_of_mut()
+            let i: u64 = 0
+            while i < g.len() {
+                ov[i] = if xv[i] > 0.0f32 { g[i] } else { 0.0f32 }
+                i += 1
+            }
+            accum_grad(mut t, a, ov)
+            true
+        }
+        .Tanh => {
+            let a = t.nodes[idx].a
+            let g = t.nodes[idx].grad.clone()
+            let yv = t.nodes[idx].value.clone()
+            let out = Vec.filled(g.len(), 0.0f32)
+            let ov = out.view_of_mut()
+            let i: u64 = 0
+            while i < g.len() {
+                ov[i] = g[i] * (1.0f32 - yv[i] * yv[i])
+                i += 1
+            }
+            accum_grad(mut t, a, ov)
+            true
+        }
+        .CrossEntropy => {
+            let a = t.nodes[idx].a
+            let rows = t.nodes[idx].shape[0]
+            let cols = t.nodes[idx].shape[1]
+            let gs = t.nodes[idx].grad[0]
+            let probs = t.nodes[idx].saved.clone()
+            let targets = t.nodes[idx].targets.clone()
+            let gx = Vec.filled(rows * cols, 0.0f32)
+            let gv = gx.view_of_mut()
+            let inv = gs / rows.to_f32()
+            for i in 0..rows {
+                let tgt = targets[i]
+                for c in 0..cols {
+                    let p = probs[i * cols + c]
+                    let one: f32 = if c == tgt { 1.0f32 } else { 0.0f32 }
+                    gv[i * cols + c] = (p - one) * inv
+                }
+            }
+            accum_grad(mut t, a, gv)
+            true
+        }
+        .Matmul => false,
+        .Linear => false,
+    }
+}
+
+priv fn linear_backward(mut t: Tape, idx: u64) {
+    let x = t.nodes[idx].a
+    let w = t.nodes[idx].b
+    let bias = t.nodes[idx].c
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let n = t.nodes[w].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let xv = t.nodes[x].value.view_of()
+    let wv = t.nodes[w].value.view_of()
+    // grad_x[m, k] = g[m, n] @ w[k, n]^T, via a transposed w and the tiled kernel
+    let wt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(wv, mut wt.view_of_mut(), k, n)
+    let gx = Vec.filled(m * k, 0.0f32)
+    matmul_f32(gv, wt.view_of(), mut gx.view_of_mut(), m, n, k)
+    // grad_w[k, n] = x[m, k]^T @ g[m, n]
+    let xt = Vec.filled(k * m, 0.0f32)
+    transpose_f32(xv, mut xt.view_of_mut(), m, k)
+    let gw = Vec.filled(k * n, 0.0f32)
+    matmul_f32(xt.view_of(), gv, mut gw.view_of_mut(), k, m, n)
+    let gb = Vec.filled(n, 0.0f32)
+    let gbv = gb.view_of_mut()
+    for i in 0..m {
+        for j in 0..n {
+            gbv[j] += gv[i * n + j]
+        }
+    }
+    accum_grad(mut t, x, gx.view_of())
+    accum_grad(mut t, w, gw.view_of())
+    accum_grad(mut t, bias, gbv)
+}
+
+priv fn par_chunk_rows(m: u64) -> u64 {
+    if m < 4u64 { m } else if m >= 128u64 { 16u64 } else { 4u64 }
+}
+
+priv fn linear_backward_par(mut t: Tape, idx: u64) needs { std.tasks.Tasks } {
+    let x = t.nodes[idx].a
+    let w = t.nodes[idx].b
+    let bias = t.nodes[idx].c
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let n = t.nodes[w].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let xv = t.nodes[x].value.view_of()
+    let wv = t.nodes[w].value.view_of()
+    let wt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(wv, mut wt.view_of_mut(), k, n)
+    let gx = Vec.filled(m * k, 0.0f32)
+    matmul_f32_par(gv, wt.view_of(), mut gx.view_of_mut(), m, n, k, par_chunk_rows(m))
+    let xt = Vec.filled(k * m, 0.0f32)
+    transpose_f32(xv, mut xt.view_of_mut(), m, k)
+    let gw = Vec.filled(k * n, 0.0f32)
+    matmul_f32_par(xt.view_of(), gv, mut gw.view_of_mut(), k, m, n, par_chunk_rows(k))
+    let gb = Vec.filled(n, 0.0f32)
+    let gbv = gb.view_of_mut()
+    for i in 0..m {
+        for j in 0..n {
+            gbv[j] += gv[i * n + j]
+        }
+    }
+    accum_grad(mut t, x, gx.view_of())
+    accum_grad(mut t, w, gw.view_of())
+    accum_grad(mut t, bias, gbv)
+}
+
+priv fn matmul_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let b = t.nodes[idx].b
+    let m = t.nodes[a].shape[0]
+    let k = t.nodes[a].shape[1]
+    let n = t.nodes[b].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let av = t.nodes[a].value.view_of()
+    let bv = t.nodes[b].value.view_of()
+    let bt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(bv, mut bt.view_of_mut(), k, n)
+    let ga = Vec.filled(m * k, 0.0f32)
+    matmul_f32(gv, bt.view_of(), mut ga.view_of_mut(), m, n, k)
+    let at = Vec.filled(k * m, 0.0f32)
+    transpose_f32(av, mut at.view_of_mut(), m, k)
+    let gb = Vec.filled(k * n, 0.0f32)
+    matmul_f32(at.view_of(), gv, mut gb.view_of_mut(), k, m, n)
+    accum_grad(mut t, a, ga.view_of())
+    accum_grad(mut t, b, gb.view_of())
+}
+
+priv fn matmul_backward_par(mut t: Tape, idx: u64) needs { std.tasks.Tasks } {
+    let a = t.nodes[idx].a
+    let b = t.nodes[idx].b
+    let m = t.nodes[a].shape[0]
+    let k = t.nodes[a].shape[1]
+    let n = t.nodes[b].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let av = t.nodes[a].value.view_of()
+    let bv = t.nodes[b].value.view_of()
+    let bt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(bv, mut bt.view_of_mut(), k, n)
+    let ga = Vec.filled(m * k, 0.0f32)
+    matmul_f32_par(gv, bt.view_of(), mut ga.view_of_mut(), m, n, k, par_chunk_rows(m))
+    let at = Vec.filled(k * m, 0.0f32)
+    transpose_f32(av, mut at.view_of_mut(), m, k)
+    let gb = Vec.filled(k * n, 0.0f32)
+    matmul_f32_par(at.view_of(), gv, mut gb.view_of_mut(), k, m, n, par_chunk_rows(k))
+    accum_grad(mut t, a, ga.view_of())
+    accum_grad(mut t, b, gb.view_of())
+}
+
+/// Backpropagate from `root` with an initial gradient of ones in every element.
+pub fn Tape.backward(mut t: Tape, root: u64) -> () fails { Error } {
+    seed_backward(mut t, root)?
+    let idx = t.nodes.len()
+    while idx > 0 {
+        idx -= 1
+        if !t.nodes[idx].has_grad { continue }
+        if !backward_small(mut t, idx) {
+            match t.nodes[idx].op {
+                .Matmul => matmul_backward(mut t, idx),
+                .Linear => linear_backward(mut t, idx),
+                _ => (),
+            }
+        }
+    }
+}
+
+/// Backpropagate with the `Matmul` and `Linear` gradients split across `std.tasks.Tasks`.
+pub fn Tape.backward_par(mut t: Tape, root: u64) -> () needs { std.tasks.Tasks } fails { Error } {
+    seed_backward(mut t, root)?
+    let idx = t.nodes.len()
+    while idx > 0 {
+        idx -= 1
+        if !t.nodes[idx].has_grad { continue }
+        if !backward_small(mut t, idx) {
+            match t.nodes[idx].op {
+                .Matmul => matmul_backward_par(mut t, idx),
+                .Linear => linear_backward_par(mut t, idx),
+                _ => (),
+            }
+        }
+    }
+}
+
+/// `y = x @ w + b` with the matmul split across `std.tasks.Tasks`.
+pub fn Tape.linear_par(mut t: Tape, x: u64, w: u64, b: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if x >= t.nodes.len() || w >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[x].shape.len() != 2 || t.nodes[w].shape.len() != 2 || t.nodes[b].shape.len() != 1 {
+        fail Error.NotMatrix
+    }
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let wk = t.nodes[w].shape[0]
+    let n = t.nodes[w].shape[1]
+    if wk != k { fail Error.MatmulInner }
+    if t.nodes[b].shape[0] != n { fail Error.ShapeMismatch }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    let out = Vec.filled(m * n, 0.0f32)
+    matmul_f32_par(
+        t.nodes[x].value.view_of(),
+        t.nodes[w].value.view_of(),
+        mut out.view_of_mut(),
+        m,
+        k,
+        n,
+        par_chunk_rows(m),
+    )
+    let ov = out.view_of_mut()
+    let bv = t.nodes[b].value.view_of()
+    for i in 0..m {
+        for j in 0..n {
+            ov[i * n + j] += bv[j]
+        }
+    }
+    let shape: Vec<u64> = [m, n]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Linear, a: x, b: w, c: b, value: out, shape })
+    id
+}

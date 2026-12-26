@@ -1,0 +1,4 @@
+/// bloodTorch: tensors, autodiff and training demos in pure Blood.
+Workspace {
+    members: ["torch", "demos", "bench"]
+}

@@ -1,0 +1,7 @@
+/data/
+/.local/
+__pycache__/
+*.pyc
+/build/
+*.o
+*.out

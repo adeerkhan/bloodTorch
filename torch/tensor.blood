@@ -1,0 +1,398 @@
+/// Row-major `f32` tensors and the SIMD kernels under them.
+namespace torch
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// A tensor shape must have at least one dimension.
+    BadShape
+    /// The element count of `data` does not match the product of `shape`.
+    NumelMismatch
+    /// Two operands of a binary operation have different element counts.
+    ShapeMismatch
+    /// An operation that needs a matrix got a tensor with another rank.
+    NotMatrix
+    /// `matmul`: left columns (`k`) differ from right rows (`k`).
+    MatmulInner
+    /// A label is outside `0..classes`.
+    BadTarget
+    /// A required dimension is zero.
+    ZeroDim
+}
+
+/// A dense row-major tensor of `f32` values. `data.len()` equals the product of `shape`.
+pub struct Tensor {
+    pub data: Vec<f32>
+    pub shape: Vec<u64>
+}
+
+/// The product of `shape` (`1` for an empty shape).
+pub fn numel(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for s in shape { n *= s }
+    n
+}
+
+pub fn Tensor.from_data(move data: Vec<f32>, move shape: Vec<u64>) -> Tensor fails { Error } {
+    if shape.len() == 0 { fail Error.BadShape }
+    if numel(shape.view_of()) != data.len() { fail Error.NumelMismatch }
+    Tensor { data, shape }
+}
+
+pub fn Tensor.zeros(move shape: Vec<u64>) -> Tensor {
+    let n = numel(shape.view_of())
+    Tensor { data: Vec.filled(n, 0.0f32), shape }
+}
+
+pub fn Tensor.filled(move shape: Vec<u64>, value: f32) -> Tensor {
+    let n = numel(shape.view_of())
+    Tensor { data: Vec.filled(n, value), shape }
+}
+
+pub fn Tensor.len(t: Tensor) -> u64 { t.data.len() }
+pub fn Tensor.ndim(t: Tensor) -> u64 { t.shape.len() }
+pub fn Tensor.rows(t: Tensor) -> u64 { t.shape[0] }
+pub fn Tensor.cols(t: Tensor) -> u64 { t.shape[1] }
+
+/// Borrow the values as a flat slice.
+pub fn Tensor.view(t: Tensor) -> [f32] { t.data.view_of() }
+
+// --- Elementwise kernels ------------------------------------------------------
+
+@inline(always)
+priv fn add_into(a: [f32], b: [f32], mut out: [f32])
+    requires a.len() == b.len() && out.len() == a.len() {
+    let n = a.len()
+    let w = (n / 8) * 8
+    let i: u64 = 0
+    while i < w {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(va + vb, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = a[i] + b[i]
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn sub_into(a: [f32], b: [f32], mut out: [f32])
+    requires a.len() == b.len() && out.len() == a.len() {
+    let n = a.len()
+    let w = (n / 8) * 8
+    let i: u64 = 0
+    while i < w {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(va - vb, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = a[i] - b[i]
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn mul_into(a: [f32], b: [f32], mut out: [f32])
+    requires a.len() == b.len() && out.len() == a.len() {
+    let n = a.len()
+    let w = (n / 8) * 8
+    let i: u64 = 0
+    while i < w {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(va * vb, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = a[i] * b[i]
+        i += 1
+    }
+}
+
+pub fn Tensor.add(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.data.len() != b.data.len() { fail Error.ShapeMismatch }
+    if a.shape.len() != b.shape.len() { fail Error.ShapeMismatch }
+    for i in 0..a.shape.len() {
+        if a.shape[i] != b.shape[i] { fail Error.ShapeMismatch }
+    }
+    let out = Tensor.zeros(a.shape.clone())
+    add_into(a.data.view_of(), b.data.view_of(), mut out.data.view_of_mut())
+    out
+}
+
+pub fn Tensor.sub(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.data.len() != b.data.len() { fail Error.ShapeMismatch }
+    let out = Tensor.zeros(a.shape.clone())
+    sub_into(a.data.view_of(), b.data.view_of(), mut out.data.view_of_mut())
+    out
+}
+
+pub fn Tensor.mul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.data.len() != b.data.len() { fail Error.ShapeMismatch }
+    let out = Tensor.zeros(a.shape.clone())
+    mul_into(a.data.view_of(), b.data.view_of(), mut out.data.view_of_mut())
+    out
+}
+
+pub fn Tensor.scale(t: Tensor, alpha: f32) -> Tensor {
+    let out = Tensor.zeros(t.shape.clone())
+    let iv = t.data.view_of()
+    let ov = out.data.view_of_mut()
+    let i: u64 = 0
+    while i < iv.len() {
+        ov[i] = iv[i] * alpha
+        i += 1
+    }
+    out
+}
+
+pub fn Tensor.relu(t: Tensor) -> Tensor {
+    let out = Tensor.zeros(t.shape.clone())
+    let iv = t.data.view_of()
+    let ov = out.data.view_of_mut()
+    let i: u64 = 0
+    while i < iv.len() {
+        ov[i] = if iv[i] > 0.0f32 { iv[i] } else { 0.0f32 }
+        i += 1
+    }
+    out
+}
+
+pub fn Tensor.tanh(t: Tensor) -> Tensor {
+    let out = Tensor.zeros(t.shape.clone())
+    let iv = t.data.view_of()
+    let ov = out.data.view_of_mut()
+    let i: u64 = 0
+    while i < iv.len() {
+        ov[i] = std.f32.tanh(iv[i])
+        i += 1
+    }
+    out
+}
+
+/// Sum of all elements.
+pub fn Tensor.sum(t: Tensor) -> f32 {
+    let s: f32 = 0.0
+    for x in t.data { s += x }
+    s
+}
+
+/// Mean of all elements.
+pub fn Tensor.mean(t: Tensor) -> f32 {
+    t.sum() / t.data.len().to_f32()
+}
+
+// --- Matrix kernels -----------------------------------------------------------
+
+/// Dot product of two equal-length slices with an 8-lane SIMD body.
+@inline
+pub fn dot_f32(x: [f32], y: [f32]) -> f32 {
+    let n = x.len()
+    let w = (n / 8) * 8
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < w {
+        let vx = std.simd.f32x8.load_slice(x, i)
+        let vy = std.simd.f32x8.load_slice(y, i)
+        acc = std.simd.f32x8.fma(vx, vy, acc)
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        s += x[i] * y[i]
+        i += 1
+    }
+    s
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]`, row-major. The main loop runs 4 rows of `a` by
+/// 16 columns of `b` per tile, holding eight `f32x8` accumulators in registers.
+/// Leftover rows and columns use a scalar loop.
+pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    for idx in 0..m * n { c[idx] = 0.0f32 }
+    let i: u64 = 0
+    while i + 4 <= m {
+        let j: u64 = 0
+        while j + 16 <= n {
+            let acc00 = std.simd.f32x8.splat(0.0)
+            let acc01 = std.simd.f32x8.splat(0.0)
+            let acc10 = std.simd.f32x8.splat(0.0)
+            let acc11 = std.simd.f32x8.splat(0.0)
+            let acc20 = std.simd.f32x8.splat(0.0)
+            let acc21 = std.simd.f32x8.splat(0.0)
+            let acc30 = std.simd.f32x8.splat(0.0)
+            let acc31 = std.simd.f32x8.splat(0.0)
+            let p: u64 = 0
+            while p < k {
+                let b0 = std.simd.f32x8.load_slice(b, p * n + j)
+                let b1 = std.simd.f32x8.load_slice(b, p * n + j + 8)
+                let a0 = std.simd.f32x8.splat(a[(i + 0) * k + p])
+                let a1 = std.simd.f32x8.splat(a[(i + 1) * k + p])
+                let a2 = std.simd.f32x8.splat(a[(i + 2) * k + p])
+                let a3 = std.simd.f32x8.splat(a[(i + 3) * k + p])
+                acc00 = std.simd.f32x8.fma(a0, b0, acc00)
+                acc01 = std.simd.f32x8.fma(a0, b1, acc01)
+                acc10 = std.simd.f32x8.fma(a1, b0, acc10)
+                acc11 = std.simd.f32x8.fma(a1, b1, acc11)
+                acc20 = std.simd.f32x8.fma(a2, b0, acc20)
+                acc21 = std.simd.f32x8.fma(a2, b1, acc21)
+                acc30 = std.simd.f32x8.fma(a3, b0, acc30)
+                acc31 = std.simd.f32x8.fma(a3, b1, acc31)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(acc00, mut c, (i + 0) * n + j)
+            std.simd.f32x8.store_slice(acc01, mut c, (i + 0) * n + j + 8)
+            std.simd.f32x8.store_slice(acc10, mut c, (i + 1) * n + j)
+            std.simd.f32x8.store_slice(acc11, mut c, (i + 1) * n + j + 8)
+            std.simd.f32x8.store_slice(acc20, mut c, (i + 2) * n + j)
+            std.simd.f32x8.store_slice(acc21, mut c, (i + 2) * n + j + 8)
+            std.simd.f32x8.store_slice(acc30, mut c, (i + 3) * n + j)
+            std.simd.f32x8.store_slice(acc31, mut c, (i + 3) * n + j + 8)
+            j += 16
+        }
+        while j < n {
+            let p: u64 = 0
+            while p < k {
+                let bp = b[p * n + j]
+                c[(i + 0) * n + j] += a[(i + 0) * k + p] * bp
+                c[(i + 1) * n + j] += a[(i + 1) * k + p] * bp
+                c[(i + 2) * n + j] += a[(i + 2) * k + p] * bp
+                c[(i + 3) * n + j] += a[(i + 3) * k + p] * bp
+                p += 1
+            }
+            j += 1
+        }
+        i += 4
+    }
+    while i < m {
+        let j: u64 = 0
+        while j < n {
+            let p: u64 = 0
+            let acc: f32 = 0.0
+            while p < k {
+                acc += a[i * k + p] * b[p * n + j]
+                p += 1
+            }
+            c[i * n + j] = acc
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// `c[m, n] = a[m, k] * b[n, k]^T`: rows of `a` dotted with rows of `b`.
+pub fn matmul_bt_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == n * k && c.len() == m * n {
+    for i in 0..m {
+        for j in 0..n {
+            c[i * n + j] = dot_f32(a[i * k .. i * k + k], b[j * k .. j * k + k])
+        }
+    }
+}
+
+/// Copy the transpose: `out[n, m] = a[m, n]^T`.
+pub fn transpose_f32(a: [f32], mut out: [f32], m: u64, n: u64)
+    requires a.len() == m * n && out.len() == m * n {
+    for i in 0..m {
+        for j in 0..n {
+            out[j * m + i] = a[i * n + j]
+        }
+    }
+}
+
+/// Mean cross-entropy over `rows` rows of `logits[rows, cols]` against class labels.
+/// Writes the row softmax probabilities into `probs` and returns the mean loss.
+pub fn cross_entropy_f32(logits: [f32], targets: [u64], mut probs: [f32], rows: u64, cols: u64) -> f32 fails { Error }
+    requires logits.len() == rows * cols && targets.len() == rows && probs.len() == rows * cols {
+    let total: f32 = 0.0
+    for i in 0..rows {
+        let base = i * cols
+        let t = targets[i]
+        if t >= cols { fail Error.BadTarget }
+        let mx: f32 = logits[base]
+        for c in 1..cols {
+            let v = logits[base + c]
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0
+        for c in 0..cols {
+            let e = std.f32.exp(logits[base + c] - mx)
+            probs[base + c] = e
+            sum += e
+        }
+        let inv = 1.0f32 / sum
+        for c in 0..cols { probs[base + c] *= inv }
+        // logsumexp - logit[target]
+        total += (mx + std.f32.ln(sum)) - logits[base + t]
+    }
+    total / rows.to_f32()
+}
+
+/// `matmul` for rank-2 tensors.
+pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.shape.len() != 2 || b.shape.len() != 2 { fail Error.NotMatrix }
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    if b.shape[0] != k { fail Error.MatmulInner }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    let out = Tensor.zeros([m, n])
+    matmul_f32(
+        a.data.view_of(),
+        b.data.view_of(),
+        mut out.data.view_of_mut(),
+        m,
+        k,
+        n,
+    )
+    out
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks
+/// handed to `std.tasks.Tasks`.
+pub fn matmul_f32_par(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64, chunk_rows: u64)
+    needs { std.tasks.Tasks }
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n && chunk_rows > 0 {
+    let chunk_elems = chunk_rows * n
+    std.tasks.par_for_chunks_mut<f32>(mut c, chunk_elems, { chunk: u64, mut part: [f32] =>
+        let row0 = chunk * chunk_rows
+        let rows = part.len() / n
+        matmul_f32(a[row0 * k .. (row0 + rows) * k], b, mut part, rows, k, n)
+    })
+}
+
+/// `matmul` with output rows split across `std.tasks.Tasks` workers.
+pub fn Tensor.matmul_par(a: Tensor, b: Tensor, chunk_rows: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    if a.shape.len() != 2 || b.shape.len() != 2 { fail Error.NotMatrix }
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    if b.shape[0] != k { fail Error.MatmulInner }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    if chunk_rows == 0 { fail Error.ZeroDim }
+    let out = Tensor.zeros([m, n])
+    matmul_f32_par(
+        a.data.view_of(),
+        b.data.view_of(),
+        mut out.data.view_of_mut(),
+        m,
+        k,
+        n,
+        chunk_rows,
+    )
+    out
+}
+
+/// Transpose of a rank-2 tensor.
+pub fn Tensor.transpose(t: Tensor) -> Tensor fails { Error } {
+    if t.shape.len() != 2 { fail Error.NotMatrix }
+    let m = t.shape[0]
+    let n = t.shape[1]
+    let out = Tensor.zeros([n, m])
+    transpose_f32(t.data.view_of(), mut out.data.view_of_mut(), m, n)
+    out
+}
