@@ -492,6 +492,13 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
   allocating; after switching to a grow-only prefix buffer, interleaved old/new
   MNIST runs went from 875-896 ms to 764-768 ms per epoch (forward 151-157 ->
   126-128 ms, backward 512-523 -> 487-493 ms, Adam 179-185 -> 115-122 ms).
+- **Parallel chunk tuning**: `results/chunk_tuning.txt` (`bench.main M K N CHUNK`,
+  28-thread pool): for 64x784x128, 4-row chunks gave 0.088 ms (147 GFLOP/s) vs 8-row
+  0.098 ms, 16-row 0.140 ms and 32-row 0.243 ms — small shapes need small chunks;
+  for 512³ and 1024³, 4-16-row chunks were all ~0.48-0.72 ms and ~3.6-3.9 ms across
+  runs (run-to-run noise larger than the chunk differences). `par_chunk_rows` keeps 4
+  for m < 128 and 16 for m >= 128, which gave the best MNIST epoch times in
+  interleaved runs.
 - **LTO/PGO**: `--lto thin` and `--lto full` build and run but showed no consistent
   gain (within run noise). `--pgo generate` writes `.profraw`, but the documented
   `--pgo use=merged.profdata` flow needs `llvm-profdata`, which is not installed

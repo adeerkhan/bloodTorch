@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-26T17:36:05.062596+00:00",
+  "generated_at": "2026-12-26T17:37:35.824730+00:00",
   "git": {
-    "commit": "50b89ca",
+    "commit": "1ec650b",
     "branch": "master"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -156,6 +156,14 @@
       "what": "blood profile allocation hotspots after scratch-buffer reuse",
       "command": "PROF_DIR=/tmp/opencode/prof blood profile --release --alloc demos.main -- --epochs 1 --train-limit 64",
       "last_line": "  std.rt.buf_regrow_u8_val_aligned (alloc=2 copy=0, blood$std.rt.buf_regrow_u8_val_slow$86dbf92f765a75f287c136663f1f1675)"
+    },
+    {
+      "file": "chunk_tuning.txt",
+      "exists": true,
+      "status": "MEASURED",
+      "what": "PoolTasks matmul chunk-size tuning across shapes",
+      "command": "blood build --release bench.main -o /tmp/bench && /tmp/bench M K N CHUNK",
+      "last_line": "shape=1024 1024 1024 chunk=64: par 5.340521 ms  402.1112636763342 GFLOP/s"
     }
   ]
 }

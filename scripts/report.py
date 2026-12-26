@@ -56,6 +56,8 @@ EVIDENCE = [
      "blood profile fallback (libprof.so) hot functions and static findings", "measured"),
     ("profile_alloc_mnist.txt", "PROF_DIR=/tmp/opencode/prof blood profile --release --alloc demos.main -- --epochs 1 --train-limit 64",
      "blood profile allocation hotspots after scratch-buffer reuse", "measured"),
+    ("chunk_tuning.txt", "blood build --release bench.main -o /tmp/bench && /tmp/bench M K N CHUNK",
+     "PoolTasks matmul chunk-size tuning across shapes", "measured"),
 ]
 
 RED = "#dc1f3a"
