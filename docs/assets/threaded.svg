@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" width="760" height="360" role="img">
+<title>Matmul throughput, all threads</title>
+<rect width="760" height="360" rx="14" fill="#ffffff"/>
+<text x="28" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">Matmul throughput, all threads</text>
+<text x="28" y="56" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">GFLOP/s with Blood PoolTasks (28t) vs PyTorch default (20t); representative paired run.</text>
+<line x1="62" y1="294.0" x2="736" y2="294.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="54" y="298.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">0</text>
+<line x1="62" y1="242.0" x2="736" y2="242.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="54" y="246.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">225</text>
+<line x1="62" y1="190.0" x2="736" y2="190.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="54" y="194.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">450</text>
+<line x1="62" y1="138.0" x2="736" y2="138.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="54" y="142.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">675</text>
+<line x1="62" y1="86.0" x2="736" y2="86.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="54" y="90.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">900</text>
+<rect x="109.2" y="269.0" width="34.0" height="25.0" rx="4" fill="#dc1f3a"/>
+<text x="126.2" y="264.0" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">108</text>
+<rect x="149.2" y="146.8" width="34.0" height="147.2" rx="4" fill="#2563eb"/>
+<text x="166.2" y="141.8" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">637</text>
+<text x="146.2" y="318" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">64x784x128</text>
+<rect x="277.8" y="255.2" width="34.0" height="38.8" rx="4" fill="#dc1f3a"/>
+<text x="294.8" y="250.2" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">168</text>
+<rect x="317.8" y="161.1" width="34.0" height="132.9" rx="4" fill="#2563eb"/>
+<text x="334.8" y="156.1" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">575</text>
+<text x="314.8" y="318" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">784x64x128</text>
+<rect x="446.2" y="176.8" width="34.0" height="117.2" rx="4" fill="#dc1f3a"/>
+<text x="463.2" y="171.8" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">507</text>
+<rect x="486.2" y="119.0" width="34.0" height="175.0" rx="4" fill="#2563eb"/>
+<text x="503.2" y="114.0" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">757</text>
+<text x="483.2" y="318" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">512³</text>
+<rect x="614.8" y="105.6" width="34.0" height="188.4" rx="4" fill="#dc1f3a"/>
+<text x="631.8" y="100.6" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">815</text>
+<rect x="654.8" y="108.6" width="34.0" height="185.4" rx="4" fill="#2563eb"/>
+<text x="671.8" y="103.6" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#111827">802</text>
+<text x="651.8" y="318" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">1024³</text>
+<rect x="62" y="332" width="12" height="12" rx="3" fill="#dc1f3a"/>
+<text x="80" y="342" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#111827">Blood PoolTasks</text>
+<rect x="196.0" y="332" width="12" height="12" rx="3" fill="#2563eb"/>
+<text x="214.0" y="342" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#111827">PyTorch default</text>
+<text x="736" y="342" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">GFLOP/s</text>
+</svg>

@@ -208,16 +208,56 @@ pub fn dot_f32(x: [f32], y: [f32]) -> f32 {
     s
 }
 
-/// `c[m, n] = a[m, k] * b[k, n]`, row-major. The main loop runs 4 rows of `a` by
-/// 16 columns of `b` per tile, holding eight `f32x8` accumulators in registers.
-/// Leftover rows and columns use a scalar loop.
-pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
-    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+/// Pack `b[k, n]` into contiguous 16-column panels `[n / 16][k][16]`.
+@overflow(wrap)
+pub fn pack_b_panels(b: [f32], k: u64, n: u64) -> Vec<f32>
+    requires b.len() == k * n {
+    let full_tiles = n / 16u64
+    let packed = Vec.filled(full_tiles * k * 16u64, 0.0f32)
+    let pv = packed.view_of_mut()
+    for jt in 0..full_tiles {
+        let j = jt * 16u64
+        let base = jt * k * 16u64
+        for p in 0..k {
+            let src = p * n + j
+            let dst = base + p * 16u64
+            let v0 = std.simd.f32x8.load_slice(b, src)
+            let v1 = std.simd.f32x8.load_slice(b, src + 8)
+            std.simd.f32x8.store_slice(v0, mut pv, dst)
+            std.simd.f32x8.store_slice(v1, mut pv, dst + 8)
+        }
+    }
+    packed
+}
+
+/// Multiply using pre-packed 16-column panels of `b` (see [[pack_b_panels]]); `b` is
+/// still read for the columns past the last full 16-wide tile.
+@overflow(wrap)
+pub fn matmul_f32_packed(
+    a: [f32],
+    b: [f32],
+    packed: [f32],
+    mut c: [f32],
+    m: u64,
+    k: u64,
+    n: u64,
+) requires a.len() == m * k && b.len() == k * n && c.len() == m * n &&
+    packed.len() == (n / 16u64) * k * 16u64 {
     for idx in 0..m * n { c[idx] = 0.0f32 }
-    let i: u64 = 0
-    while i + 4 <= m {
-        let j: u64 = 0
-        while j + 16 <= n {
+    let full_tiles = n / 16u64
+    for jt in 0..full_tiles {
+        let j = jt * 16u64
+        let panel = packed[jt * k * 16u64 .. (jt + 1u64) * k * 16u64]
+        let i: u64 = 0
+        while m - i >= 4 {
+            let o0 = (i + 0) * k
+            let o1 = (i + 1) * k
+            let o2 = (i + 2) * k
+            let o3 = (i + 3) * k
+            let a0s = a[o0 .. o0 + k]
+            let a1s = a[o1 .. o1 + k]
+            let a2s = a[o2 .. o2 + k]
+            let a3s = a[o3 .. o3 + k]
             let acc00 = std.simd.f32x8.splat(0.0)
             let acc01 = std.simd.f32x8.splat(0.0)
             let acc10 = std.simd.f32x8.splat(0.0)
@@ -227,13 +267,15 @@ pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
             let acc30 = std.simd.f32x8.splat(0.0)
             let acc31 = std.simd.f32x8.splat(0.0)
             let p: u64 = 0
-            while p < k {
-                let b0 = std.simd.f32x8.load_slice(b, p * n + j)
-                let b1 = std.simd.f32x8.load_slice(b, p * n + j + 8)
-                let a0 = std.simd.f32x8.splat(a[(i + 0) * k + p])
-                let a1 = std.simd.f32x8.splat(a[(i + 1) * k + p])
-                let a2 = std.simd.f32x8.splat(a[(i + 2) * k + p])
-                let a3 = std.simd.f32x8.splat(a[(i + 3) * k + p])
+            let off: u64 = 0
+            while k - p >= 1 {
+                let brow = panel[off .. off + 16]
+                let b0 = std.simd.f32x8.load_slice(brow, 0)
+                let b1 = std.simd.f32x8.load_slice(brow, 8)
+                let a0 = std.simd.f32x8.splat(a0s[p])
+                let a1 = std.simd.f32x8.splat(a1s[p])
+                let a2 = std.simd.f32x8.splat(a2s[p])
+                let a3 = std.simd.f32x8.splat(a3s[p])
                 acc00 = std.simd.f32x8.fma(a0, b0, acc00)
                 acc01 = std.simd.f32x8.fma(a0, b1, acc01)
                 acc10 = std.simd.f32x8.fma(a1, b0, acc10)
@@ -243,6 +285,7 @@ pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
                 acc30 = std.simd.f32x8.fma(a3, b0, acc30)
                 acc31 = std.simd.f32x8.fma(a3, b1, acc31)
                 p += 1
+                off += 16
             }
             std.simd.f32x8.store_slice(acc00, mut c, (i + 0) * n + j)
             std.simd.f32x8.store_slice(acc01, mut c, (i + 0) * n + j + 8)
@@ -252,36 +295,44 @@ pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
             std.simd.f32x8.store_slice(acc21, mut c, (i + 2) * n + j + 8)
             std.simd.f32x8.store_slice(acc30, mut c, (i + 3) * n + j)
             std.simd.f32x8.store_slice(acc31, mut c, (i + 3) * n + j + 8)
-            j += 16
+            i += 4
         }
-        while j < n {
+    }
+    // Remaining columns for the full row tiles.
+    let full_cols = full_tiles * 16u64
+    let i_full = m - (m % 4u64)
+    for ii in 0..i_full {
+        for j in full_cols..n {
             let p: u64 = 0
+            let acc: f32 = 0.0
             while p < k {
-                let bp = b[p * n + j]
-                c[(i + 0) * n + j] += a[(i + 0) * k + p] * bp
-                c[(i + 1) * n + j] += a[(i + 1) * k + p] * bp
-                c[(i + 2) * n + j] += a[(i + 2) * k + p] * bp
-                c[(i + 3) * n + j] += a[(i + 3) * k + p] * bp
+                acc += a[ii * k + p] * b[p * n + j]
                 p += 1
             }
-            j += 1
+            c[ii * n + j] = acc
         }
-        i += 4
     }
-    while i < m {
+    // Remaining rows across every column.
+    for ii in i_full..m {
         let j: u64 = 0
         while j < n {
             let p: u64 = 0
             let acc: f32 = 0.0
             while p < k {
-                acc += a[i * k + p] * b[p * n + j]
+                acc += a[ii * k + p] * b[p * n + j]
                 p += 1
             }
-            c[i * n + j] = acc
+            c[ii * n + j] = acc
             j += 1
         }
-        i += 1
     }
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]`, row-major: packs `b` and runs [[matmul_f32_packed]].
+pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    let packed = pack_b_panels(b, k, n)
+    matmul_f32_packed(a, b, packed.view_of(), mut c, m, k, n)
 }
 
 /// `c[m, n] = a[m, k] * b[n, k]^T`: rows of `a` dotted with rows of `b`.
@@ -353,15 +404,25 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
 }
 
 /// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks
-/// handed to `std.tasks.Tasks`.
+/// handed to `std.tasks.Tasks`. `b` is packed once before the workers start.
 pub fn matmul_f32_par(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64, chunk_rows: u64)
     needs { std.tasks.Tasks }
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n && chunk_rows > 0 {
+    let packed = pack_b_panels(b, k, n)
+    let packed_v = packed.view_of()
     let chunk_elems = chunk_rows * n
     std.tasks.par_for_chunks_mut<f32>(mut c, chunk_elems, { chunk: u64, mut part: [f32] =>
         let row0 = chunk * chunk_rows
         let rows = part.len() / n
-        matmul_f32(a[row0 * k .. (row0 + rows) * k], b, mut part, rows, k, n)
+        matmul_f32_packed(
+            a[row0 * k .. (row0 + rows) * k],
+            b,
+            packed_v,
+            mut part,
+            rows,
+            k,
+            n,
+        )
     })
 }
 

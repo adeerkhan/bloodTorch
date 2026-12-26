@@ -71,3 +71,20 @@ pub fn bench_add_1m(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_adam_100k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 100_352u64  // 784 * 128, the MNIST hidden-layer weight size
+    let tape = torch.Tape.new()
+    let pid = tape.param(Vec.filled(n, 0.001f32), [784, 128]) ?? return 0
+    tape.nodes[pid].grad = Vec.filled(n, 0.01f32)
+    tape.nodes[pid].has_grad = true
+    let params: Vec<u64> = [pid]
+    let opt = torch.Adam.new(0.001f32)
+    opt.prepare(tape, params.view_of())
+    let acc: u64 = 0
+    while b.step() {
+        opt.step(mut tape, params.view_of())
+        acc = acc.wrapping_add(tape.value_of(pid)[0].to_bits().to_u64())
+    }
+    acc
+}
