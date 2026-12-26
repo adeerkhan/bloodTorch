@@ -389,3 +389,114 @@ test "transpose attention gradient matches finite differences" {
         assert close_tol(gq[i], num, 2e-2f32)
     }
 }
+
+priv fn ops2_loss(xv: [f32], gv: [f32], wv: [f32]) -> f32 {
+    let tape = torch.Tape.new()
+    let x = tape.leaf(xv.to_vec(), [4, 4]) ?? return 0.0f32
+    let gamma = tape.leaf(gv.to_vec(), [4]) ?? return 0.0f32
+    let w = tape.leaf(wv.to_vec(), [4, 3]) ?? return 0.0f32
+    let rn = tape.rms_norm(x, gamma, 1e-5f32) ?? return 0.0f32
+    let ro = tape.rope(rn, 2, 2, 2, 10000.0f32) ?? return 0.0f32
+    let ln = tape.linear_nb(ro, w) ?? return 0.0f32
+    let gathered = tape.gather_rows(ln, [3, 1]) ?? return 0.0f32
+    let loss = tape.cross_entropy(gathered, [2, 0]) ?? return 0.0f32
+    tape.value_of(loss)[0]
+}
+
+test "rms_norm, rope, linear_nb and gather_rows gradients match finite differences" {
+    let x: Vec<f32> = [0.5f32, -0.3f32, 1.2f32, 0.1f32, -1.0f32, 0.7f32, 0.2f32, -0.4f32,
+        0.3f32, 0.6f32, -0.2f32, 0.9f32, -0.5f32, 0.1f32, 0.4f32, -0.8f32]
+    let gamma: Vec<f32> = [1.1f32, 0.7f32, 1.3f32, 0.9f32]
+    let w: Vec<f32> = [
+        0.2f32, -0.1f32, 0.3f32,
+        -0.4f32, 0.5f32, 0.1f32,
+        0.3f32, 0.2f32, -0.2f32,
+        -0.1f32, 0.4f32, 0.5f32,
+    ]
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.clone(), [4, 4])?
+    let gid = tape.leaf(gamma.clone(), [4])?
+    let wid = tape.leaf(w.clone(), [4, 3])?
+    let rn = tape.rms_norm(xid, gid, 1e-5f32)?
+    let ro = tape.rope(rn, 2, 2, 2, 10000.0f32)?
+    let ln = tape.linear_nb(ro, wid)?
+    let gathered = tape.gather_rows(ln, [3, 1])?
+    let loss = tape.cross_entropy(gathered, [2, 0])?
+    tape.backward(loss)?
+    let eps: f32 = 1e-3f32
+    let gx = tape.grad_of(xid).clone()
+    let gg = tape.grad_of(gid).clone()
+    let gw = tape.grad_of(wid).clone()
+    for i in 0..16 {
+        let plus = x.clone()
+        let minus = x.clone()
+        let pv = plus.view_of_mut()
+        let mv = minus.view_of_mut()
+        pv[i] += eps
+        mv[i] -= eps
+        let num = (ops2_loss(plus.view_of(), gamma.view_of(), w.view_of())
+            - ops2_loss(minus.view_of(), gamma.view_of(), w.view_of())) / (2.0f32 * eps)
+        assert close_tol(gx[i], num, 2e-2f32)
+    }
+    for i in 0..4 {
+        let plus = gamma.clone()
+        let minus = gamma.clone()
+        let pv = plus.view_of_mut()
+        let mv = minus.view_of_mut()
+        pv[i] += eps
+        mv[i] -= eps
+        let num = (ops2_loss(x.view_of(), plus.view_of(), w.view_of())
+            - ops2_loss(x.view_of(), minus.view_of(), w.view_of())) / (2.0f32 * eps)
+        assert close_tol(gg[i], num, 2e-2f32)
+    }
+    for i in 0..12 {
+        let plus = w.clone()
+        let minus = w.clone()
+        let pv = plus.view_of_mut()
+        let mv = minus.view_of_mut()
+        pv[i] += eps
+        mv[i] -= eps
+        let num = (ops2_loss(x.view_of(), gamma.view_of(), plus.view_of())
+            - ops2_loss(x.view_of(), gamma.view_of(), minus.view_of())) / (2.0f32 * eps)
+        assert close_tol(gw[i], num, 2e-2f32)
+    }
+}
+
+priv fn att_long_loss(qv: [f32]) -> f32 {
+    let seq: u64 = 20u64
+    let rows: u64 = 40u64
+    let d: u64 = 8u64
+    let tape = torch.Tape.new()
+    let q = tape.leaf(qv.to_vec(), [rows, d]) ?? return 0.0f32
+    let targets = Vec.with_capacity(rows)
+    for i in 0..rows { targets.push(i % 8u64) }
+    let att = tape.attention(q, q, q, 2, seq, 2) ?? return 0.0f32
+    let loss = tape.cross_entropy(att, targets.view_of()) ?? return 0.0f32
+    tape.value_of(loss)[0]
+}
+
+test "attention works past 16 positions (seq_len 20) and its gradient matches finite differences" {
+    let rows: u64 = 40u64
+    let d: u64 = 8u64
+    let q = Vec.with_capacity(rows * d)
+    for i in 0..rows * d { q.push(std.f32.sin(i.to_f32() * 0.37f32) * 0.5f32) }
+    let tape = torch.Tape.new()
+    let qid = tape.leaf(q.clone(), [rows, d])?
+    let targets = Vec.with_capacity(rows)
+    for i in 0..rows { targets.push(i % 8u64) }
+    let att = tape.attention(qid, qid, qid, 2, 20, 2)?
+    let loss = tape.cross_entropy(att, targets.view_of())?
+    tape.backward(loss)?
+    let gq = tape.grad_of(qid).clone()
+    let eps: f32 = 1e-3f32
+    for i in [0u64, 7u64, 8u64, 159u64, 160u64, 319u64] {
+        let plus = q.clone()
+        let minus = q.clone()
+        let pv = plus.view_of_mut()
+        let mv = minus.view_of_mut()
+        pv[i] += eps
+        mv[i] -= eps
+        let num = (att_long_loss(plus.view_of()) - att_long_loss(minus.view_of())) / (2.0f32 * eps)
+        assert close_tol(gq[i], num, 2e-2f32)
+    }
+}

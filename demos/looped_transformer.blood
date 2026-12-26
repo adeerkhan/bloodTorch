@@ -1,0 +1,474 @@
+/// A reduced cached-weight looped transformer on the 16-note chain puzzle,
+/// a port of Bend-lab's examples/looped_transformer/main.bend (a Bend arm of
+/// burn-lab/looped).
+///
+/// Four stored blocks: one prelude, two shared middle blocks applied `passes`
+/// times (feeding `start + RMSNorm(prev)`, with no learned gate), and one coda.
+/// d=32, 4 heads of 8, FF=64, vocab 39, seq len 66, batch 8, answer-only
+/// cross-entropy. RMSNorm eps 1e-5, RoPE base 10000, SiLU gated MLP.
+/// AdamW lr 3e-4, beta1 0.9, beta2 0.95, eps 1e-8, wd 0.1.
+///
+/// Parameter order and initialisation mirror BendTorch's `Layer.dump` order:
+/// every weight is uniform in [-0.5, 0.5) from BendTorch's `rand_f32(i, seed)`
+/// with seed 12345, stored transposed into bloodTorch's [in, out] layout.
+///
+/// Modes:
+///   grads [passes]                  loss + every gradient on batch 0 (bit-decimal)
+///   train <steps> <passes>         BendTorch-style loss lines + final_loss
+///   eval <passes> <eval-file>      accuracy lines over all steps of the file
+namespace demos.looped_transformer
+
+priv const D: u64 = 32u64
+priv const H: u64 = 4u64
+priv const HD: u64 = 8u64
+priv const FF: u64 = 64u64
+priv const V: u64 = 39u64
+priv const SL: u64 = 66u64
+priv const B: u64 = 8u64
+priv const R: u64 = 528u64
+priv const EPS: f32 = 1e-5f32
+priv const BASE: f32 = 10000.0f32
+priv const BATCH_BYTES: u64 = 1056u64
+priv const TOTAL_PARAMS: u64 = 43_776u64
+priv const LR: f32 = 0.0003f32
+priv const BETA1: f32 = 0.9f32
+priv const BETA2: f32 = 0.95f32
+priv const ADAM_EPS: f32 = 1.0e-8f32
+priv const WD: f32 = 0.1f32
+priv const SEED: u64 = 12345u64
+
+@derive(Copy)
+pub struct Block {
+    pub ln1: u64
+    pub wq: u64
+    pub wk: u64
+    pub wv: u64
+    pub wo: u64
+    pub ln2: u64
+    pub wg: u64
+    pub wu: u64
+    pub wd: u64
+}
+
+pub struct LoopedLm {
+    pub tape: torch.Tape
+    pub params: Vec<u64>
+    pub emb: u64
+    pub prelude: Block
+    pub mid0: Block
+    pub mid1: Block
+    pub loop_norm: u64
+    pub coda: Block
+    pub lnf: u64
+    pub head: u64
+}
+
+/// BendTorch's `mix32` (different constants from the counter-noise mix32).
+priv fn bend_mix32(x: u32) -> u32 {
+    let x64 = x.to_u64()
+    let a = x64 ^ (x64 >> 16u64)
+    let b = (a * 2146121005u64) & 0xffffffffu64
+    let c = b ^ (b >> 15u64)
+    let d = (c * 2221713035u64) & 0xffffffffu64
+    (d ^ (d >> 16u64)).to_u32()
+}
+
+/// BendTorch's `rand_f32(i, seed)`: uniform in [-0.5, 0.5).
+pub fn rand_f32(i: u64, seed: u64) -> f32 {
+    let inner = bend_mix32(i.to_u32()).to_u64()
+    let h = bend_mix32(((seed ^ inner) & 0xffffffffu64).to_u32())
+    h.to_f32() / 4294967296.0f32 - 0.5f32
+}
+
+priv fn take_norm(mut tape: torch.Tape, f: [f32], at: u64) -> (u64, u64) fails { torch.Error } {
+    let data = f[at..at + D].to_vec()
+    let id = tape.param(data, [D])?
+    (id, at + D)
+}
+
+/// Take `in_dim * out_dim` values in Bend's `[out, in]` order and store them
+/// in bloodTorch's `[in, out]` order.
+priv fn take_weight(mut tape: torch.Tape, f: [f32], at: u64, in_dim: u64, out_dim: u64) -> (u64, u64) fails { torch.Error } {
+    let data = Vec.filled(in_dim * out_dim, 0.0f32)
+    let dv = data.view_of_mut()
+    for i in 0..out_dim {
+        for j in 0..in_dim {
+            dv[j * out_dim + i] = f[at + i * in_dim + j]
+        }
+    }
+    let id = tape.param(data, [in_dim, out_dim])?
+    (id, at + in_dim * out_dim)
+}
+
+priv fn take_block(mut tape: torch.Tape, f: [f32], at: u64) -> (Block, u64) fails { torch.Error } {
+    let cur = at
+    let ln1 = 0u64
+    let wq = 0u64
+    let wk = 0u64
+    let wv = 0u64
+    let wo = 0u64
+    let ln2 = 0u64
+    let wg = 0u64
+    let wu = 0u64
+    let wd = 0u64
+    let (a, c) = take_norm(mut tape, f, cur)?
+    ln1 = a
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, D)?
+    wq = b
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, D)?
+    wk = b
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, D)?
+    wv = b
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, D)?
+    wo = b
+    cur = c
+    let (a, c) = take_norm(mut tape, f, cur)?
+    ln2 = a
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, FF)?
+    wg = b
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, D, FF)?
+    wu = b
+    cur = c
+    let (b, c) = take_weight(mut tape, f, cur, FF, D)?
+    wd = b
+    cur = c
+    (Block { ln1, wq, wk, wv, wo, ln2, wg, wu, wd }, cur)
+}
+
+pub fn LoopedLm.new(seed: u64) -> LoopedLm fails { torch.Error } {
+    let flat = Vec.with_capacity(TOTAL_PARAMS)
+    for i in 0..TOTAL_PARAMS { flat.push(rand_f32(i, seed)) }
+    let fv = flat.view_of()
+    let tape = torch.Tape.new()
+    let emb_data = fv[0..V * D].to_vec()
+    let emb = tape.param(emb_data, [V, D])?
+    let cur: u64 = V * D
+    let (prelude, c1) = take_block(mut tape, fv, cur)?
+    cur = c1
+    let (mid0, c2) = take_block(mut tape, fv, cur)?
+    cur = c2
+    let (mid1, c3) = take_block(mut tape, fv, cur)?
+    cur = c3
+    let (loop_norm, c4) = take_norm(mut tape, fv, cur)?
+    cur = c4
+    let (coda, c5) = take_block(mut tape, fv, cur)?
+    cur = c5
+    let (lnf, c6) = take_norm(mut tape, fv, cur)?
+    cur = c6
+    // head: Bend [V, D] (out V, in D) -> bloodTorch [D, V]
+    let (head, c7) = take_weight(mut tape, fv, cur, D, V)?
+    cur = c7
+    if cur != TOTAL_PARAMS { fail torch.Error.BadShape }
+    let params = tape.params.clone()
+    LoopedLm { tape, params, emb, prelude, mid0, mid1, loop_norm, coda, lnf, head }
+}
+
+/// Flat parameter bytes in `LoopedLm.new` order (little-endian f32).
+pub fn LoopedLm.to_bytes(model: LoopedLm) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(TOTAL_PARAMS * 4u64)
+    for idx in 0..40u64 {
+        for v in model.tape.value_of(model.params[idx]) {
+            out.push_u32_le(v.to_bits())
+        }
+    }
+    out.into_vec()
+}
+
+/// Build a model from `LoopedLm.to_bytes` bytes (all-zero Adam state).
+pub fn LoopedLm.from_bytes(bytes: [u8]) -> LoopedLm fails { torch.Error }
+    requires bytes.len() == TOTAL_PARAMS * 4u64 {
+    let tape = torch.Tape.new()
+    let off = 0u64
+    let emb_data = floats_of(bytes, off, V * D)
+    let emb = tape.param(emb_data, [V, D])?
+    off += (V * D) * 4u64
+    let (prelude, c1) = block_from_bytes(mut tape, bytes, off)?
+    off = c1
+    let (mid0, c2) = block_from_bytes(mut tape, bytes, off)?
+    off = c2
+    let (mid1, c3) = block_from_bytes(mut tape, bytes, off)?
+    off = c3
+    let (loop_norm, c4) = norm_from_bytes(mut tape, bytes, off)?
+    off = c4
+    let (coda, c5) = block_from_bytes(mut tape, bytes, off)?
+    off = c5
+    let (lnf, c6) = norm_from_bytes(mut tape, bytes, off)?
+    off = c6
+    let (head, c7) = weight_from_bytes(mut tape, bytes, off, D, V)?
+    off = c7
+    if off != TOTAL_PARAMS * 4u64 { fail torch.Error.BadShape }
+    let params = tape.params.clone()
+    LoopedLm { tape, params, emb, prelude, mid0, mid1, loop_norm, coda, lnf, head }
+}
+
+priv fn floats_of(bytes: [u8], at: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(n)
+    for i in 0..n {
+        let o = at + i * 4u64
+        let w = bytes[o].to_u32()
+            | (bytes[o + 1u64].to_u32() << 8u32)
+            | (bytes[o + 2u64].to_u32() << 16u32)
+            | (bytes[o + 3u64].to_u32() << 24u32)
+        out.push(std.f32.from_bits(w))
+    }
+    out
+}
+
+priv fn norm_from_bytes(mut tape: torch.Tape, bytes: [u8], at: u64) -> (u64, u64) fails { torch.Error } {
+    let data = floats_of(bytes, at, D)
+    let id = tape.param(data, [D])?
+    (id, at + D * 4u64)
+}
+
+/// Reads Blood's [in, out] flat layout directly.
+priv fn weight_from_bytes(mut tape: torch.Tape, bytes: [u8], at: u64, in_dim: u64, out_dim: u64) -> (u64, u64) fails { torch.Error } {
+    let data = floats_of(bytes, at, in_dim * out_dim)
+    let id = tape.param(data, [in_dim, out_dim])?
+    (id, at + in_dim * out_dim * 4u64)
+}
+
+priv fn block_from_bytes(mut tape: torch.Tape, bytes: [u8], at: u64) -> (Block, u64) fails { torch.Error } {
+    let cur = at
+    let (ln1, c1) = norm_from_bytes(mut tape, bytes, cur)?
+    cur = c1
+    let (wq, c2) = weight_from_bytes(mut tape, bytes, cur, D, D)?
+    cur = c2
+    let (wk, c3) = weight_from_bytes(mut tape, bytes, cur, D, D)?
+    cur = c3
+    let (wv, c4) = weight_from_bytes(mut tape, bytes, cur, D, D)?
+    cur = c4
+    let (wo, c5) = weight_from_bytes(mut tape, bytes, cur, D, D)?
+    cur = c5
+    let (ln2, c6) = norm_from_bytes(mut tape, bytes, cur)?
+    cur = c6
+    let (wg, c7) = weight_from_bytes(mut tape, bytes, cur, D, FF)?
+    cur = c7
+    let (wu, c8) = weight_from_bytes(mut tape, bytes, cur, D, FF)?
+    cur = c8
+    let (wd, c9) = weight_from_bytes(mut tape, bytes, cur, FF, D)?
+    cur = c9
+    (Block { ln1, wq, wk, wv, wo, ln2, wg, wu, wd }, cur)
+}
+
+/// Initialise from BendTorch's random init, or load `LOOP_LOAD` when set.
+priv fn model_for_run() -> LoopedLm needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let load_path = std.sys.Env.var("LOOP_LOAD") ?? ""
+    if load_path.len() > 0u64 {
+        let bytes = std.sys.Fs.read(load_path)?
+        if bytes.len() != TOTAL_PARAMS * 4u64 { fail std.Malformed { at: 0 } }
+        return LoopedLm.from_bytes(bytes.view_of())?
+    }
+    LoopedLm.new(SEED)?
+}
+
+priv fn save_params_if_requested(model: LoopedLm) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let save_path = std.sys.Env.var("LOOP_SAVE") ?? ""
+    if save_path.len() > 0u64 {
+        std.sys.Fs.write(save_path, LoopedLm.to_bytes(model))?
+    }
+}
+
+pub fn LoopedLm.param_name(idx: u64) -> str {
+    if idx == 0u64 { return "emb" }
+    if idx == 28u64 { return "loop_norm" }
+    if idx == 38u64 { return "lnf" }
+    if idx == 39u64 { return "head" }
+    let f = (idx - 1u64) % 9u64
+    let cf = if idx >= 29u64 { idx - 29u64 } else { 0u64 }
+    if idx <= 9u64 { return if f == 0u64 { "prelude.ln1" } else if f == 1u64 { "prelude.wq" } else if f == 2u64 { "prelude.wk" } else if f == 3u64 { "prelude.wv" } else if f == 4u64 { "prelude.wo" } else if f == 5u64 { "prelude.ln2" } else if f == 6u64 { "prelude.wg" } else if f == 7u64 { "prelude.wu" } else { "prelude.wd" } }
+    if idx <= 18u64 { return if f == 0u64 { "mid0.ln1" } else if f == 1u64 { "mid0.wq" } else if f == 2u64 { "mid0.wk" } else if f == 3u64 { "mid0.wv" } else if f == 4u64 { "mid0.wo" } else if f == 5u64 { "mid0.ln2" } else if f == 6u64 { "mid0.wg" } else if f == 7u64 { "mid0.wu" } else { "mid0.wd" } }
+    if idx <= 27u64 { return if f == 0u64 { "mid1.ln1" } else if f == 1u64 { "mid1.wq" } else if f == 2u64 { "mid1.wk" } else if f == 3u64 { "mid1.wv" } else if f == 4u64 { "mid1.wo" } else if f == 5u64 { "mid1.ln2" } else if f == 6u64 { "mid1.wg" } else if f == 7u64 { "mid1.wu" } else { "mid1.wd" } }
+    if cf == 0u64 { "coda.ln1" } else if cf == 1u64 { "coda.wq" } else if cf == 2u64 { "coda.wk" } else if cf == 3u64 { "coda.wv" } else if cf == 4u64 { "coda.wo" } else if cf == 5u64 { "coda.ln2" } else if cf == 6u64 { "coda.wg" } else if cf == 7u64 { "coda.wu" } else { "coda.wd" }
+}
+
+pub fn LoopedLm.param_count() -> u64 { 40u64 }
+
+priv fn block_forward(mut lm: LoopedLm, bp: Block, h: u64) -> u64 fails { torch.Error } {
+    let n1 = lm.tape.rms_norm(h, bp.ln1, EPS)?
+    let q = lm.tape.linear_nb(n1, bp.wq)?
+    let k = lm.tape.linear_nb(n1, bp.wk)?
+    let v = lm.tape.linear_nb(n1, bp.wv)?
+    let qr = lm.tape.rope(q, B, SL, H, BASE)?
+    let kr = lm.tape.rope(k, B, SL, H, BASE)?
+    let att = lm.tape.attention(qr, kr, v, B, SL, H)?
+    let proj = lm.tape.linear_nb(att, bp.wo)?
+    let h1 = lm.tape.add(h, proj)?
+    let n2 = lm.tape.rms_norm(h1, bp.ln2, EPS)?
+    let gate = lm.tape.linear_nb(n2, bp.wg)?
+    let gate_act = lm.tape.silu(gate)?
+    let up = lm.tape.linear_nb(n2, bp.wu)?
+    let m = lm.tape.mul(gate_act, up)?
+    let down = lm.tape.linear_nb(m, bp.wd)?
+    lm.tape.add(h1, down)?
+}
+
+/// Forward from `x` (B * SL token ids) through the prelude, the looped middle and the
+/// coda; returns the logits node id `[R, V]`.
+pub fn LoopedLm.logits_id(mut lm: LoopedLm, passes: u64, x: [u64]) -> u64 fails { torch.Error } {
+    let h0 = lm.tape.embedding(lm.emb, x)?
+    let start = block_forward(mut lm, lm.prelude, h0)?
+    let cur = if passes == 0u64 { start } else {
+        let first = block_forward(mut lm, lm.mid0, start)?
+        block_forward(mut lm, lm.mid1, first)?
+    }
+    if passes > 1u64 {
+        for _ in 1..passes {
+            let msg = lm.tape.rms_norm(cur, lm.loop_norm, EPS)?
+            let inp = lm.tape.add(start, msg)?
+            let a = block_forward(mut lm, lm.mid0, inp)?
+            cur = block_forward(mut lm, lm.mid1, a)?
+        }
+    }
+    let after = block_forward(mut lm, lm.coda, cur)?
+    let nf = lm.tape.rms_norm(after, lm.lnf, EPS)?
+    lm.tape.linear_nb(nf, lm.head)?
+}
+
+/// Forward logits for evaluation, dropping the graph afterwards.
+pub fn LoopedLm.forward_logits(mut lm: LoopedLm, passes: u64, x: [u64]) -> Vec<f32> fails { torch.Error } {
+    let id = lm.logits_id(passes, x)?
+    let v = lm.tape.value_of(id).to_vec()
+    lm.tape.reset()
+    v
+}
+
+/// Answer-only loss: gather the last position of each sequence (row b*SL + SL-1), then
+/// mean cross-entropy against the answer target token.
+pub fn LoopedLm.loss(mut lm: LoopedLm, passes: u64, x: [u64], y: [u64]) -> u64 fails { torch.Error } {
+    let logits = lm.logits_id(passes, x)?
+    let idx: Vec<u64> = [65u64, 131u64, 197u64, 263u64, 329u64, 395u64, 461u64, 527u64]
+    let ans = lm.tape.gather_rows(logits, idx.view_of())?
+    let targets = Vec.with_capacity(B)
+    for b in 0..B { targets.push(y[b * SL + (SL - 1u64)]) }
+    lm.tape.cross_entropy(ans, targets.view_of())?
+}
+
+pub fn load_batch(bytes: [u8], step: u64) -> (Vec<u64>, Vec<u64>) {
+    let off = step * BATCH_BYTES
+    let x = Vec.with_capacity(R)
+    let y = Vec.with_capacity(R)
+    for i in 0..R { x.push(bytes[off + i].to_u64()) }
+    for i in 0..R { y.push(bytes[off + R + i].to_u64()) }
+    (x, y)
+}
+
+priv fn print_loss_value(label: str, v: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${label} ${v}\n")?
+}
+
+priv fn print_bits_line(name: str, vals: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(16u64 + vals.len() * 11u64)
+    b.push_str(name)
+    for v in vals {
+        b.push_byte(32u8)
+        b.push_u64(v.to_bits().to_u64())
+    }
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+pub fn run_train(steps: u64, passes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let train_bytes = std.sys.Fs.read("data/bendtorch/looped/train.bin")?
+    let lm = model_for_run()?
+    let params = lm.params.clone()
+    let opt = torch.Adam.new(LR)
+    opt.wd = WD
+    opt.beta1 = BETA1
+    opt.beta2 = BETA2
+    opt.eps = ADAM_EPS
+    opt.prepare(lm.tape, params.view_of())
+    let prev: f32 = 0.0f32
+    for step in 0..steps {
+        print_loss_value("loss", prev)?
+        let (x, y) = load_batch(train_bytes.view_of(), step)
+        let loss = lm.loss(passes, x.view_of(), y.view_of())?
+        prev = lm.tape.value_of(loss)[0]
+        lm.tape.backward(loss)?
+        opt.step(mut lm.tape, params.view_of())
+        lm.tape.reset()
+    }
+    print_loss_value("final_loss", prev)?
+    save_params_if_requested(lm)?
+    0
+}
+
+pub fn run_grads(passes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let train_bytes = std.sys.Fs.read("data/bendtorch/looped/train.bin")?
+    let lm = model_for_run()?
+    let (x, y) = load_batch(train_bytes.view_of(), 0u64)
+    let loss = lm.loss(passes, x.view_of(), y.view_of())?
+    let loss_val = lm.tape.value_of(loss)[0]
+    print_bits_line("loss", [loss_val])?
+    lm.tape.backward(loss)?
+    for idx in 0..40u64 {
+        let name = std.text.concat("grad.", LoopedLm.param_name(idx))
+        print_bits_line(name, lm.tape.grad_of(lm.params[idx]))?
+    }
+    0
+}
+
+pub fn run_eval(passes: u64, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    let nsteps = bytes.len() / BATCH_BYTES
+    let lm = model_for_run()?
+    for step in 0..nsteps {
+        let (x, y) = load_batch(bytes.view_of(), step)
+        let logits = lm.forward_logits(passes, x.view_of())?
+        let ok: u64 = 0
+        for b in 0..B {
+            let row = b * SL + (SL - 1u64)
+            let base = row * V
+            let best: u64 = 0
+            let bestv = logits[base]
+            for c in 1..V {
+                let v = logits[base + c]
+                if v > bestv {
+                    bestv = v
+                    best = c
+                }
+            }
+            if best == y[row] { ok += 1 }
+        }
+        let acc = ok.to_f32() / B.to_f32()
+        std.sys.Stdio.write_out("accuracy ${acc}\n")?
+    }
+    0
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let args = std.os.args()
+    if args.len() == 0u64 { fail std.Malformed { at: 0 } }
+    let mode = args[0].clone()
+    if mode == "grads" {
+        let passes = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 1u64 } else { 1u64 }
+        return run_grads(passes)?
+    }
+    if mode == "train" {
+        if args.len() < 3u64 { fail std.Malformed { at: 0 } }
+        let steps = std.num.parse_u64(args[1]) ?? 0u64
+        let passes = std.num.parse_u64(args[2]) ?? 0u64
+        if steps == 0u64 || passes == 0u64 { fail std.Malformed { at: 0 } }
+        return run_train(steps, passes)?
+    }
+    if mode == "eval" {
+        if args.len() < 3u64 { fail std.Malformed { at: 0 } }
+        let passes = std.num.parse_u64(args[1]) ?? 0u64
+        let path = args[2].clone()
+        if passes == 0u64 { fail std.Malformed { at: 0 } }
+        return run_eval(passes, path)?
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

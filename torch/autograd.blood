@@ -23,6 +23,10 @@ pub enum Op {
     Transpose
     RowBias
     Attention
+    RmsNorm
+    RoPE
+    LinearNB
+    GatherRows
 }
 
 pub struct Node {
@@ -419,6 +423,130 @@ pub fn Tape.row_bias(mut t: Tape, a: u64, bias: u64) -> u64 fails { Error } {
     id
 }
 
+/// No-bias linear layer: `y = x @ w` for `x[rows, in_dim]`, `w[in_dim, out_dim]`.
+pub fn Tape.linear_nb(mut t: Tape, x: u64, w: u64) -> u64 fails { Error } {
+    if x >= t.nodes.len() || w >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[x].shape.len() != 2 || t.nodes[w].shape.len() != 2 { fail Error.NotMatrix }
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let wk = t.nodes[w].shape[0]
+    let n = t.nodes[w].shape[1]
+    if wk != k { fail Error.MatmulInner }
+    if m == 0u64 || k == 0u64 || n == 0u64 { fail Error.ZeroDim }
+    let out = Vec.filled(m * n, 0.0f32)
+    matmul_f32(
+        t.nodes[x].value.view_of(),
+        t.nodes[w].value.view_of(),
+        mut out.view_of_mut(),
+        m,
+        k,
+        n,
+    )
+    let shape: Vec<u64> = [m, n]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .LinearNB, a: x, b: w, value: out, shape })
+    id
+}
+
+/// RMSNorm over `[rows, d]` with learnable `gamma` (`[d]`): `y = x * rsqrt(mean(x^2) + eps) * gamma`.
+/// Saves `rstd` per row in `saved` and `xhat = x * rstd` in `saved2`.
+pub fn Tape.rms_norm(mut t: Tape, a: u64, gamma: u64, eps: f32) -> u64 fails { Error } {
+    if a >= t.nodes.len() || gamma >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let d = t.nodes[a].shape[1]
+    if t.nodes[gamma].value.len() != d { fail Error.ShapeMismatch }
+    if rows == 0u64 || d == 0u64 { fail Error.ZeroDim }
+    let xv = t.nodes[a].value.view_of()
+    let gv = t.nodes[gamma].value.view_of()
+    let out = Vec.filled(rows * d, 0.0f32)
+    let xhat = Vec.filled(rows * d, 0.0f32)
+    let rstd = Vec.filled(rows, 0.0f32)
+    let ov = out.view_of_mut()
+    let xhv = xhat.view_of_mut()
+    let rv = rstd.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let ss: f32 = 0.0f32
+        for c in 0..d { ss += xv[base + c] * xv[base + c] }
+        let rs = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + eps)
+        rv[r] = rs
+        for c in 0..d {
+            let xh = xv[base + c] * rs
+            xhv[base + c] = xh
+            ov[base + c] = xh * gv[c]
+        }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .RmsNorm, a, b: gamma, value: out, shape, saved: rstd, saved2: xhat })
+    id
+}
+
+/// Rotary position embedding on `[batch * seq_len, heads * head_dim]`: pair `j` with
+/// `j + head_dim/2`, angle `(row % seq_len) * base^(-2j/head_dim)`. Forward rotation
+/// matches PyTorch's `rotate_half` RoPE; backward is the inverse rotation.
+pub fn Tape.rope(mut t: Tape, a: u64, batch: u64, seq_len: u64, heads: u64, base: f32) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = batch * seq_len
+    let d = t.nodes[a].shape[1]
+    if t.nodes[a].shape[0] != rows { fail Error.ShapeMismatch }
+    if heads == 0u64 || d % heads != 0u64 { fail Error.ZeroDim }
+    let hd = d / heads
+    if hd < 2u64 || hd % 2u64 != 0u64 { fail Error.BadShape }
+    if rows == 0u64 || seq_len == 0u64 { fail Error.ZeroDim }
+    let half = hd / 2u64
+    let inv = Vec.filled(half, 0.0f32)
+    let invv = inv.view_of_mut()
+    for j in 0..half {
+        invv[j] = 1.0f32 / std.f32.pow(base, (2u64 * j).to_f32() / hd.to_f32())
+    }
+    let xv = t.nodes[a].value.view_of()
+    let out = Vec.filled(rows * d, 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        let pos = (r % seq_len).to_f32()
+        for h in 0..heads {
+            let base_off = (r * heads + h) * hd
+            for j in 0..half {
+                let ang = pos * invv[j]
+                let c = std.f32.cos(ang)
+                let sn = std.f32.sin(ang)
+                let x0 = xv[base_off + j]
+                let x1 = xv[base_off + j + half]
+                ov[base_off + j] = x0 * c - x1 * sn
+                ov[base_off + j + half] = x0 * sn + x1 * c
+            }
+        }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .RoPE, a, alpha: base, value: out, shape, saved_dims: [batch, seq_len, heads] })
+    id
+}
+
+/// Select rows `indices` from `a[rows, cols]`; output `[indices.len(), cols]`.
+pub fn Tape.gather_rows(mut t: Tape, a: u64, indices: [u64]) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if indices.len() == 0u64 || cols == 0u64 { fail Error.ZeroDim }
+    let av = t.nodes[a].value.view_of()
+    let out = Vec.filled(indices.len() * cols, 0.0f32)
+    let ov = out.view_of_mut()
+    for q in 0..indices.len() {
+        let r = indices[q]
+        if r >= rows { fail Error.BadTarget }
+        for c in 0..cols { ov[q * cols + c] = av[r * cols + c] }
+    }
+    let shape: Vec<u64> = [indices.len(), cols]
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .GatherRows, a, targets: indices.to_vec(), value: out, shape })
+    id
+}
+
 /// Multi-head causal self-attention: `q`, `k`, `v` are `[batch * seq_len, d]` with
 /// `d % heads == 0`; returns `[batch * seq_len, d]`. Scores are scaled by
 /// `1 / sqrt(d / heads)`. Saves the attention probabilities
@@ -445,13 +573,14 @@ pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: 
     let qv = t.nodes[q].value.view_of()
     let kv = t.nodes[k].value.view_of()
     let vv = t.nodes[v].value.view_of()
+    let scores = Vec.filled(seq_len, 0.0f32)
+    let sv = scores.view_of_mut()
     for bi in 0..batch {
         for hi in 0..heads {
             for i in 0..seq_len {
                 let qrow = bi * seq_len + i
                 let qbase = qrow * d + hi * hd
                 let pbase = ((bi * heads + hi) * seq_len + i) * seq_len
-                let scores: [f32; 16] = [0.0f32; 16]
                 let mx: f32 = -1.0e30f32
                 for j in 0..=i {
                     let krow = bi * seq_len + j
@@ -459,18 +588,18 @@ pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: 
                     let dot: f32 = 0.0f32
                     for dd in 0..hd { dot += qv[qbase + dd] * kv[kbase + dd] }
                     let sc = dot * scale
-                    scores[j] = sc
+                    sv[j] = sc
                     if sc > mx { mx = sc }
                 }
                 let sum: f32 = 0.0f32
                 for j in 0..=i {
-                    let e = std.f32.exp(scores[j] - mx)
-                    scores[j] = e
+                    let e = std.f32.exp(sv[j] - mx)
+                    sv[j] = e
                     sum += e
                 }
                 let inv = 1.0f32 / sum
                 for j in 0..=i {
-                    let p = scores[j] * inv
+                    let p = sv[j] * inv
                     pv[pbase + j] = p
                     let vrow = bi * seq_len + j
                     let vbase = vrow * d + hi * hd
@@ -479,7 +608,6 @@ pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: 
             }
         }
     }
-    // Supports seq_len <= 16 (scores are a fixed 16-element stack array).
     let shape = t.nodes[q].shape.clone()
     let id = t.nodes.len()
     t.nodes.push(Node { op: .Attention, a: q, b: k, c: v, alpha: scale, value: out, shape, saved: probs, saved_dims: [batch, seq_len, heads] })
@@ -579,6 +707,11 @@ priv fn seed_backward(mut t: Tape, root: u64) -> () fails { Error } {
             for j in 0..gl { t.nodes[i].grad[j] = 0.0f32 }
             t.nodes[i].has_grad = false
         }
+        // Parameters that take no part in this graph still need a zero gradient
+        // buffer of their own length for optimizers.
+        if t.nodes[i].param && t.nodes[i].grad.len() != t.nodes[i].value.len() {
+            t.nodes[i].grad = Vec.filled(t.nodes[i].value.len(), 0.0f32)
+        }
     }
     let rn = t.nodes[root].value.len()
     t.nodes[root].grad = Vec.filled(rn, 1.0f32)
@@ -668,25 +801,26 @@ priv fn attention_backward_generic(mut t: Tape, idx: u64) {
     let dqv = dq.view_of_mut()
     let dkv = dk.view_of_mut()
     let dvv = dv.view_of_mut()
+    let dp = Vec.filled(seq_len, 0.0f32)
+    let dpv = dp.view_of_mut()
     for bi in 0..batch {
         for hi in 0..heads {
             for i in 0..seq_len {
                 let qrow = bi * seq_len + i
                 let qbase = qrow * d + hi * hd
                 let pbase = ((bi * heads + hi) * seq_len + i) * seq_len
-                let dp: [f32; 16] = [0.0f32; 16]
                 let dotp: f32 = 0.0f32
                 for j in 0..=i {
                     let vrow = bi * seq_len + j
                     let vbase = vrow * d + hi * hd
                     let s: f32 = 0.0f32
                     for dd in 0..hd { s += g[qbase + dd] * vv[vbase + dd] }
-                    dp[j] = s
+                    dpv[j] = s
                     dotp += probs[pbase + j] * s
                 }
                 for j in 0..=i {
                     let p = probs[pbase + j]
-                    let ds = p * (dp[j] - dotp) * scale
+                    let ds = p * (dpv[j] - dotp) * scale
                     let krow = bi * seq_len + j
                     let kbase = krow * d + hi * hd
                     for dd in 0..hd {
@@ -701,6 +835,75 @@ priv fn attention_backward_generic(mut t: Tape, idx: u64) {
     accum_grad(mut t, q, dq.view_of())
     accum_grad(mut t, k, dk.view_of())
     accum_grad(mut t, v, dv.view_of())
+}
+
+priv fn rms_norm_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let gamma = t.nodes[idx].b
+    let rows = t.nodes[idx].shape[0]
+    let d = t.nodes[idx].shape[1]
+    let g = t.nodes[idx].grad.clone()
+    let rstd = t.nodes[idx].saved.clone()
+    let xhat = t.nodes[idx].saved2.clone()
+    let gv = t.nodes[gamma].value.clone()
+    let dx = Vec.filled(rows * d, 0.0f32)
+    let dgamma = Vec.filled(d, 0.0f32)
+    let dxv = dx.view_of_mut()
+    let dgv = dgamma.view_of_mut()
+    for r in 0..rows {
+        let base = r * d
+        let rs = rstd[r]
+        let dot: f32 = 0.0f32
+        for c in 0..d {
+            let dy = g[base + c]
+            dot += dy * gv[c] * xhat[base + c]
+            dgv[c] += dy * xhat[base + c]
+        }
+        let mean_dot = dot / d.to_f32()
+        for c in 0..d {
+            let dy = g[base + c]
+            dxv[base + c] = rs * (dy * gv[c] - xhat[base + c] * mean_dot)
+        }
+    }
+    accum_grad(mut t, a, dx.view_of())
+    accum_grad(mut t, gamma, dgamma.view_of())
+}
+
+priv fn rope_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let batch = t.nodes[idx].saved_dims[0]
+    let seq_len = t.nodes[idx].saved_dims[1]
+    let heads = t.nodes[idx].saved_dims[2]
+    let base = t.nodes[idx].alpha
+    let rows = batch * seq_len
+    let d = t.nodes[idx].shape[1]
+    let hd = d / heads
+    let half = hd / 2u64
+    let inv = Vec.filled(half, 0.0f32)
+    let invv = inv.view_of_mut()
+    for j in 0..half {
+        invv[j] = 1.0f32 / std.f32.pow(base, (2u64 * j).to_f32() / hd.to_f32())
+    }
+    let gv = t.nodes[idx].grad.clone()
+    let dx = Vec.filled(rows * d, 0.0f32)
+    let dxv = dx.view_of_mut()
+    for r in 0..rows {
+        let pos = (r % seq_len).to_f32()
+        for h in 0..heads {
+            let base_off = (r * heads + h) * hd
+            for j in 0..half {
+                let ang = pos * invv[j]
+                let c = std.f32.cos(ang)
+                let sn = std.f32.sin(ang)
+                let g0 = gv[base_off + j]
+                let g1 = gv[base_off + j + half]
+                // inverse rotation: [c, s; -s, c]
+                dxv[base_off + j] = g0 * c + g1 * sn
+                dxv[base_off + j + half] = -g0 * sn + g1 * c
+            }
+        }
+    }
+    accum_grad(mut t, a, dx.view_of())
 }
 
 /// Backpropagate every op except `Matmul` and `Linear`. Returns false for those two.
@@ -902,8 +1105,31 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
             attention_backward_generic(mut t, idx)
             true
         }
+        .RmsNorm => {
+            rms_norm_backward(mut t, idx)
+            true
+        }
+        .RoPE => {
+            rope_backward(mut t, idx)
+            true
+        }
+        .GatherRows => {
+            let a = t.nodes[idx].a
+            let cols = t.nodes[idx].shape[1]
+            let g = t.nodes[idx].grad.clone()
+            let ids = t.nodes[idx].targets.clone()
+            let dx = Vec.filled(t.nodes[a].value.len(), 0.0f32)
+            let dxv = dx.view_of_mut()
+            for q in 0..ids.len() {
+                let r = ids[q]
+                for c in 0..cols { dxv[r * cols + c] += g[q * cols + c] }
+            }
+            accum_grad(mut t, a, dx.view_of())
+            true
+        }
         .Matmul => false,
         .Linear => false,
+        .LinearNB => false,
     }
 }
 
@@ -937,6 +1163,48 @@ priv fn linear_backward(mut t: Tape, idx: u64) {
     accum_grad(mut t, x, gx.view_of())
     accum_grad(mut t, w, gw.view_of())
     accum_grad(mut t, bias, gbv)
+}
+
+priv fn linear_nb_backward(mut t: Tape, idx: u64) {
+    let x = t.nodes[idx].a
+    let w = t.nodes[idx].b
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let n = t.nodes[w].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let xv = t.nodes[x].value.view_of()
+    let wv = t.nodes[w].value.view_of()
+    let wt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(wv, mut wt.view_of_mut(), k, n)
+    let gx = Vec.filled(m * k, 0.0f32)
+    matmul_f32(gv, wt.view_of(), mut gx.view_of_mut(), m, n, k)
+    let xt = Vec.filled(k * m, 0.0f32)
+    transpose_f32(xv, mut xt.view_of_mut(), m, k)
+    let gw = Vec.filled(k * n, 0.0f32)
+    matmul_f32(xt.view_of(), gv, mut gw.view_of_mut(), k, m, n)
+    accum_grad(mut t, x, gx.view_of())
+    accum_grad(mut t, w, gw.view_of())
+}
+
+priv fn linear_nb_backward_par(mut t: Tape, idx: u64) needs { std.tasks.Tasks } {
+    let x = t.nodes[idx].a
+    let w = t.nodes[idx].b
+    let m = t.nodes[x].shape[0]
+    let k = t.nodes[x].shape[1]
+    let n = t.nodes[w].shape[1]
+    let gv = t.nodes[idx].grad.view_of()
+    let xv = t.nodes[x].value.view_of()
+    let wv = t.nodes[w].value.view_of()
+    let wt = Vec.filled(n * k, 0.0f32)
+    transpose_f32(wv, mut wt.view_of_mut(), k, n)
+    let gx = Vec.filled(m * k, 0.0f32)
+    matmul_f32_par(gv, wt.view_of(), mut gx.view_of_mut(), m, n, k, par_chunk_rows(m))
+    let xt = Vec.filled(k * m, 0.0f32)
+    transpose_f32(xv, mut xt.view_of_mut(), m, k)
+    let gw = Vec.filled(k * n, 0.0f32)
+    matmul_f32_par(xt.view_of(), gv, mut gw.view_of_mut(), k, m, n, par_chunk_rows(k))
+    accum_grad(mut t, x, gx.view_of())
+    accum_grad(mut t, w, gw.view_of())
 }
 
 priv fn par_chunk_rows(m: u64) -> u64 {
@@ -1026,6 +1294,7 @@ pub fn Tape.backward(mut t: Tape, root: u64) -> () fails { Error } {
             match t.nodes[idx].op {
                 .Matmul => matmul_backward(mut t, idx),
                 .Linear => linear_backward(mut t, idx),
+                .LinearNB => linear_nb_backward(mut t, idx),
                 _ => (),
             }
         }
@@ -1043,6 +1312,7 @@ pub fn Tape.backward_par(mut t: Tape, root: u64) -> () needs { std.tasks.Tasks }
             match t.nodes[idx].op {
                 .Matmul => matmul_backward_par(mut t, idx),
                 .Linear => linear_backward_par(mut t, idx),
+                .LinearNB => linear_nb_backward_par(mut t, idx),
                 _ => (),
             }
         }
