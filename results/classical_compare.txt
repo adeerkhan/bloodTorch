@@ -1,4 +1,7 @@
 cancer-knn: blood 0.978102189781 numpy 0.978102189781 bend-lab 0.978102189781 PASS
 wine-pca: blood 0.275442604414 numpy 0.275442604414 bend-lab 0.275442604414 PASS
 iris-mlp: blood 0.986666700000 numpy 0.986666666667 bend-lab 0.973333333333 | loss 1.0798371 (1.0798368) -> 0.0421533 (0.0421533) PASS
+wine-kmeans: blood inertia 50645.645000 sizes [2384, 990, 3123] | numpy 50645.562500 [2384, 990, 3123] | bend-lab 50645.644560 [2384, 990, 3123] PASS
+cancer-naive-bayes: blood 0.985401450000 numpy 0.985401459854 bend-lab 0.985401459854 PASS
+iris-crossval: blood mean 0.93333334 | numpy mean 0.93333333 | bend seed42 0.93333330 | numpy-record 0.95333333 PASS
 classical twins: PASS

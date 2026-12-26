@@ -1,0 +1,100 @@
+/// Gaussian naive Bayes over breast cancer, a port of Bend-lab's
+/// examples/classification/naive_bayes/main.bend: first 4/5 of the 683 rows train,
+/// last 1/5 test; per-class means and population variances; scikit-learn's
+/// var_smoothing = 1e-9 * max variance; log-prior = ln(max(share, 1e-12)).
+namespace demos.cancer_naive_bayes
+
+priv const DIM: u64 = 9u64
+
+pub struct ClassParams {
+    pub mean: Vec<f32>
+    pub var: Vec<f32>
+    pub log_prior: f32
+}
+
+priv fn score(p: ClassParams, row: [f32]) -> f32 {
+    let total: f32 = p.log_prior
+    for j in 0..DIM {
+        let v = std.f32.max(p.var[j], 0.000000001f32)
+        let d = row[j] - p.mean[j]
+        total += -0.5f32 * (std.f32.ln(6.2831855f32 * v) + (d * d) / v)
+    }
+    total
+}
+
+priv fn params_of(x: [f32], y: [u64], c: u64, train_n: u64) -> ClassParams {
+    let count: u64 = 0
+    for i in 0..train_n {
+        if y[i] == c { count += 1 }
+    }
+    let mean = Vec.filled(DIM, 0.0f32)
+    let mv = mean.view_of_mut()
+    for i in 0..train_n {
+        if y[i] == c {
+            for j in 0..DIM { mv[j] += x[i * DIM + j] }
+        }
+    }
+    for j in 0..DIM { mv[j] = mv[j] / count.to_f32() }
+    let var = Vec.filled(DIM, 0.0f32)
+    let vv = var.view_of_mut()
+    for i in 0..train_n {
+        if y[i] == c {
+            for j in 0..DIM {
+                let d = x[i * DIM + j] - mv[j]
+                vv[j] += d * d
+            }
+        }
+    }
+    let maxv: f32 = 0.0f32
+    for j in 0..DIM {
+        vv[j] = vv[j] / count.to_f32()
+        if vv[j] > maxv { maxv = vv[j] }
+    }
+    let eps = maxv * 0.000000001f32
+    for j in 0..DIM { vv[j] += eps }
+    let share = count.to_f32() / train_n.to_f32()
+    let lp = std.f32.ln(std.f32.max(share, 0.000000000001f32))
+    ClassParams { mean, var, log_prior: lp }
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("data/bendtorch/classical/cancer_train.csv")?
+    let lines = text.lines()
+    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
+    let rows = lines.len() - 1u64
+    let x = Vec.with_capacity(rows * DIM)
+    let y = Vec.with_capacity(rows)
+    for li in 1..lines.len() {
+        let cells = lines[li].split(",")
+        if cells.len() < DIM + 1u64 { fail std.Malformed { at: li } }
+        for j in 0..DIM {
+            x.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
+        }
+        let lab = std.num.parse_f64(cells[DIM]) ?? 0.0f64
+        y.push(if lab == 1.0f64 { 1u64 } else { 0u64 })
+    }
+    let train_n = rows * 4u64 / 5u64
+    let test_n = rows - train_n
+    let zero = params_of(x.view_of(), y.view_of(), 0u64, train_n)
+    let one = params_of(x.view_of(), y.view_of(), 1u64, train_n)
+    let xv = x.view_of()
+    let yv = y.view_of()
+    let right: u64 = 0
+    for i in train_n..rows {
+        let row = xv[i * DIM .. (i + 1u64) * DIM]
+        let pred = if score(one, row) > score(zero, row) { 1u64 } else { 0u64 }
+        if pred == yv[i] { right += 1 }
+    }
+    let acc = right.to_f32() / test_n.to_f32()
+    std.sys.Stdio.write_out("train rows: $train_n\n")?
+    std.sys.Stdio.write_out("test rows: $test_n\n")?
+    std.sys.Stdio.write_out("accuracy: ${acc}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

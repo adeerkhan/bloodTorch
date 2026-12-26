@@ -1,0 +1,118 @@
+/// k-means over the wine dataset, a port of Bend-lab's
+/// examples/unsupervised/kmeans/main.bend (+ mlbend-cluster):
+/// standardise the 11 features, start centres at the first 3 rows, run 10 Lloyd
+/// rounds (assign to nearest centre, ties to the first; move centre to the mean of
+/// its rows), then print inertia and cluster sizes.
+namespace demos.wine_kmeans
+
+priv const DIM: u64 = 11u64
+priv const K: u64 = 3u64
+priv const ROUNDS: u64 = 10u64
+
+priv fn nearest(centres: [f32], row: [f32], k: u64) -> u64 {
+    let best: u64 = 0
+    let best_d: f32 = 1.0e30f32
+    for c in 0..k {
+        let dist: f32 = 0.0f32
+        for j in 0..DIM {
+            let diff = row[j] - centres[c * DIM + j]
+            dist += diff * diff
+        }
+        if dist < best_d {
+            best_d = dist
+            best = c
+        }
+    }
+    best
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("data/bendtorch/classical/wine_train.csv")?
+    let lines = text.lines()
+    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
+    let rows = lines.len() - 1u64
+    let raw = Vec.with_capacity(rows * DIM)
+    for li in 1..lines.len() {
+        let cells = lines[li].split(",")
+        if cells.len() < DIM + 2u64 { fail std.Malformed { at: li } }
+        for j in 0..DIM {
+            raw.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
+        }
+    }
+    let rv = raw.view_of()
+    let x = Vec.filled(rows * DIM, 0.0f32)
+    let xv = x.view_of_mut()
+    for j in 0..DIM {
+        let sum: f64 = 0.0
+        for i in 0..rows { sum += rv[i * DIM + j].to_f64() }
+        let mu = (sum / rows.to_f64()).to_f32()
+        let v: f64 = 0.0
+        for i in 0..rows {
+            let d = rv[i * DIM + j].to_f64() - mu.to_f64()
+            v += d * d
+        }
+        let sd = std.f64.sqrt(v / rows.to_f64()).to_f32()
+        let denom = std.f32.max(sd, 0.0001f32)
+        for i in 0..rows {
+            xv[i * DIM + j] = (rv[i * DIM + j] - mu) / denom
+        }
+    }
+    // Centres start at the first K rows.
+    let centres = Vec.with_capacity(K * DIM)
+    for i in 0..K {
+        for j in 0..DIM { centres.push(xv[i * DIM + j]) }
+    }
+    let labels = Vec.filled(rows, 0u64)
+    for _ in 0..ROUNDS {
+        let lv = labels.view_of_mut()
+        let cv = centres.view_of()
+        for i in 0..rows {
+            lv[i] = nearest(cv, xv[i * DIM .. (i + 1u64) * DIM], K)
+        }
+        let sums = Vec.filled(K * DIM, 0.0f64)
+        let counts = Vec.filled(K, 0u64)
+        let sv = sums.view_of_mut()
+        let kv = counts.view_of_mut()
+        for i in 0..rows {
+            let c = lv[i]
+            kv[c] += 1
+            for j in 0..DIM { sv[c * DIM + j] += xv[i * DIM + j].to_f64() }
+        }
+        let cm = centres.view_of_mut()
+        for c in 0..K {
+            if kv[c] > 0u64 {
+                for j in 0..DIM {
+                    cm[c * DIM + j] = (sv[c * DIM + j] / kv[c].to_f64()).to_f32()
+                }
+            }
+        }
+    }
+    // Final assignment, inertia and sizes.
+    let lv = labels.view_of_mut()
+    let cv = centres.view_of()
+    let inertia: f64 = 0.0
+    for i in 0..rows {
+        let c = nearest(cv, xv[i * DIM .. (i + 1u64) * DIM], K)
+        lv[i] = c
+        let dist: f64 = 0.0
+        for j in 0..DIM {
+            let d = (xv[i * DIM + j] - cv[c * DIM + j]).to_f64()
+            dist += d * d
+        }
+        inertia += dist
+    }
+    let sizes = Vec.filled(K, 0u64)
+    let szv = sizes.view_of_mut()
+    for i in 0..rows { szv[lv[i]] += 1 }
+    let inertia_f = inertia.to_f32()
+    std.sys.Stdio.write_out("inertia: ${inertia_f}\n")?
+    std.sys.Stdio.write_out("cluster sizes: ${szv[0]} ${szv[1]} ${szv[2]}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

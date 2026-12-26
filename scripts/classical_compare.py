@@ -102,6 +102,115 @@ def iris_numpy():
     return before, after, acc
 
 
+def kmeans_numpy():
+    lines = [l for l in (DATA / "wine_train.csv").read_text().split("\n") if l.strip()]
+    x = np.array([[float(c) for c in l.split(",")[:-2]] for l in lines[1:]], dtype=np.float32)
+    x = (x - x.mean(0)) / x.std(0)
+    centres = x[:3].copy()
+    for _ in range(10):
+        d = ((x[:, None, :] - centres[None, :, :]) ** 2).sum(2)
+        labels = d.argmin(1)
+        centres = np.stack([x[labels == c].mean(0) for c in range(3)])
+    labels = ((x[:, None, :] - centres[None, :, :]) ** 2).sum(2).argmin(1)
+    d = ((x - centres[labels]) ** 2).sum(1)
+    inertia = float(d.sum())
+    sizes = [int((labels == c).sum()) for c in range(3)]
+    return inertia, sizes
+
+
+def nb_numpy():
+    lines = [l for l in (DATA / "cancer_train.csv").read_text().split("\n") if l.strip()]
+    arr = np.array([[float(c) for c in l.split(",")] for l in lines[1:]], dtype=np.float64)
+    x, y = arr[:, :-1], arr[:, -1].astype(int)
+    split = len(x) * 4 // 5
+    xtr, ytr, xte, yte = x[:split], y[:split], x[split:], y[split:]
+    means = np.stack([xtr[ytr == c].mean(0) for c in range(2)])
+    vars_ = np.stack([xtr[ytr == c].var(0) for c in range(2)])
+    eps = vars_.max(axis=1, keepdims=True) * 1e-9
+    vars_ = vars_ + eps
+    priors = np.array([np.log(max((ytr == c).mean(), 1e-12)) for c in range(2)])
+
+    def score(c, rows):
+        v = np.maximum(vars_[c], 1e-9)
+        return priors[c] - 0.5 * (np.log(6.2831855 * v) + (rows - means[c]) ** 2 / v).sum(1)
+
+    pred = (score(1, xte) > score(0, xte)).astype(int)
+    return float((pred == yte).mean())
+
+
+def xoshiro_folds(y, seed=42):
+    M = 0xFFFFFFFF
+
+    def rotl(x, l):
+        return ((x << l) | (x >> (32 - l))) & M
+
+    def mix(z):
+        z &= M
+        yy = ((z ^ (z >> 16)) * 569420461) & M
+        ww = ((yy ^ (yy >> 15)) * 1935289751) & M
+        return (ww ^ (ww >> 15)) & M
+
+    def seed_of(s):
+        return [mix(s + 2654435769), mix(s + 1013904242), mix(s + 3668340011), mix(s + 2027808484)]
+
+    def nxt(st):
+        a, b, c, d = st
+        c1 = (c ^ a) & M
+        d1 = (d ^ b) & M
+        out = (rotl((b * 5) & M, 7) * 9) & M
+        st[:] = [(a ^ d1) & M, (b ^ c1) & M, (c1 ^ ((b << 9) & M)) & M, rotl(d1, 11)]
+        return out
+
+    def below(st, n):
+        if n < 2:
+            return 0
+        th = (0 - n) % n
+        while True:
+            xv = nxt(st)
+            if xv >= th:
+                return xv % n
+
+    folds = np.zeros(len(y), dtype=np.int64)
+    for c in range(3):
+        st = seed_of(seed + c)
+        idx = [i for i, lab in enumerate(y) if lab == c]
+        for i in range(len(idx) - 1, 0, -1):
+            j = below(st, i + 1)
+            idx[i], idx[j] = idx[j], idx[i]
+        for pos, row in enumerate(idx):
+            folds[row] = pos % 5
+    return folds
+
+
+def crossval_numpy():
+    lines = [l for l in (DATA / "iris.data").read_text().split("\n") if l.strip()]
+    x = np.array([[float(c) for c in l.split(",")[:4]] for l in lines], dtype=np.float64)
+    y = np.array([0 if l.split(",")[4] == "Iris-setosa" else 1 if l.split(",")[4] == "Iris-versicolor" else 2 for l in lines])
+    folds = xoshiro_folds(y)
+    scores = []
+    for f in range(5):
+        test = np.where(folds == f)[0]
+        train = np.where(folds != f)[0]
+        mean, sd = x[train].mean(0), x[train].std(0)
+        sd = np.where(sd == 0, 1.0, sd)
+        xt = (x[train] - mean) / sd
+        xs = (x[test] - mean) / sd
+        w = np.zeros((4, 3))
+        b = np.zeros(3)
+        onehot = np.eye(3)[y[train]]
+        for _ in range(60):
+            logits = xt @ w + b
+            logits = logits - logits.max(axis=1, keepdims=True)
+            pr = np.exp(logits)
+            pr = pr / pr.sum(axis=1, keepdims=True)
+            grad = (pr - onehot) / len(train)
+            w = w - 0.5 * (xt.T @ grad)
+            b = b - 0.5 * grad.sum(axis=0)
+        pred = np.argmax(xs @ w + b, axis=1)
+        scores.append(float((pred == y[test]).mean()))
+    return folds, scores
+
+
 def main():
     os.chdir(ROOT)
     failures = []
@@ -152,6 +261,41 @@ def main():
           f"{'PASS' if ok else 'FAIL'}")
     if not ok:
         failures.append("iris-mlp")
+    # wine-kmeans
+    rec_wk = json.load(open("results/bend_lab_wine_kmeans.json"))["metrics"]
+    out = build_and_run(tmp, "demos.wine_kmeans.main")
+    b_iner = float(re.search(r"inertia: ([0-9.eE+-]+)", out).group(1))
+    b_sizes = [int(v) for v in re.search(r"cluster sizes: ([0-9 ]+)", out).group(1).split()]
+    n_iner, n_sizes = kmeans_numpy()
+    ok = abs(b_iner - n_iner) <= 1.0 and b_sizes == n_sizes and b_sizes == rec_wk["cluster_sizes"]["bend"] and abs(b_iner - rec_wk["inertia"]["bend"]) <= 1e-3
+    print(f"wine-kmeans: blood inertia {b_iner:.6f} sizes {b_sizes} | numpy {n_iner:.6f} {n_sizes} | bend-lab {rec_wk['inertia']['bend']:.6f} {rec_wk['cluster_sizes']['bend']} {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        failures.append("wine-kmeans")
+
+    # cancer-naive-bayes
+    rec_nb = json.load(open("results/bend_lab_cancer_naive_bayes.json"))["metrics"]
+    out = build_and_run(tmp, "demos.cancer_naive_bayes.main")
+    b_acc = float(re.search(r"accuracy: ([0-9.eE+-]+)", out).group(1))
+    n_acc = nb_numpy()
+    rec_acc = rec_nb["accuracy"]["bend"]
+    ok = abs(b_acc - n_acc) <= 1e-6 and abs(b_acc - rec_acc) <= 1e-6
+    print(f"cancer-naive-bayes: blood {b_acc:.12f} numpy {n_acc:.12f} bend-lab {rec_acc:.12f} {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        failures.append("cancer-naive-bayes")
+
+    # iris-crossval (seed 42)
+    rec_cv = json.load(open("results/bend_lab_iris_crossval.json"))["metrics"]
+    rec_cv_run = json.load(open("results/bend_lab_iris_crossval_run.json"))["seed_runs"][0]["metrics"]
+    out = build_and_run(tmp, "demos.iris_crossval.main")
+    b_mean = float(re.search(r"mean accuracy: ([0-9.eE+-]+)", out).group(1))
+    b_folds = [int(v) for v in re.search(r"folds: (.*)", out).group(1).split()]
+    n_folds, n_scores = crossval_numpy()
+    n_mean = float(np.mean(n_scores))
+    ok = b_folds == n_folds.tolist() and abs(b_mean - n_mean) <= 1e-5 and abs(b_mean - rec_cv_run["mean_accuracy"]["bend"]) <= 1e-5
+    print(f"iris-crossval: blood mean {b_mean:.8f} | numpy mean {n_mean:.8f} | bend seed42 {rec_cv_run['mean_accuracy']['bend']:.8f} | numpy-record {rec_cv['mean_accuracy']['bend']:.8f} {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        failures.append("iris-crossval")
+
     if failures:
         print("FAILED: " + ", ".join(failures))
         sys.exit(1)
