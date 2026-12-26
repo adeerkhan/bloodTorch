@@ -1,2 +1,15 @@
-mnist twin: blood loss 0.51486576 hits 9108/10000 | torch loss 0.51486576 hits 9108/10000
-mnist twin: loss error 0.001 of tolerance; hits match; PASS
+mnist sgd: blood loss 1.63114050 hits 8036 | torch loss 1.63114059 hits 8036 | err 0.005 of tol | PASS
+mnist momentum: blood loss 1.08541540 hits 8311 | torch loss 1.08541536 hits 8311 | err 0.003 of tol | PASS
+mnist adam: blood loss 1.23139180 hits 8552 | torch loss 1.23139131 hits 8552 | err 0.037 of tol | PASS
+mnist adamw: blood loss 1.23155710 hits 8552 | torch loss 1.23155653 hits 8552 | err 0.042 of tol | PASS
+mnist batch 37 sgd: blood loss 2.26236320 hits 3337 | torch loss 2.26236320 hits 3337 | err 0.000 of tol | PASS
+mnist batch 37 momentum: blood loss 2.27272900 hits 3295 | torch loss 2.27272892 hits 3295 | err 0.003 of tol | PASS
+mnist batch 37 adam: blood loss 2.23866990 hits 4191 | torch loss 2.23866963 hits 4191 | err 0.011 of tol | PASS
+mnist batch 37 adamw: blood loss 2.23867130 hits 4191 | torch loss 2.23867106 hits 4191 | err 0.010 of tol | PASS
+mnist batch 8191 sgd: blood loss 2.29537320 hits 1700 | torch loss 2.29537153 hits 1700 | err 0.070 of tol | PASS
+mnist invalid args ['--epochs', '1', '--batches', '1', '--batch', '0']: exit 1 PASS
+mnist invalid args ['--epochs', '1', '--batches', '1', '--batch', '60001']: exit 1 PASS
+mnist invalid args ['--epochs', '1', '--batches', '601', '--opt', 'sgd', '--lr', '0.1']: exit 1 PASS
+mnist invalid args ['--epochs', '1', '--batches', '1', '--opt', 'sgd', '--lr', 'bad']: exit 1 PASS
+mnist full epoch sgd: blood loss 0.51486576 hits 9108 | torch loss 0.51486576 hits 9108 | err 0.001 of tol | PASS
+mnist twin: PASS

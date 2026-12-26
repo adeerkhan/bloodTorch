@@ -151,10 +151,9 @@ priv fn add_param_grad(mut model: Llama, idx: u64, contrib: [f32]) {
     }
 }
 
-pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
-    let sf = step.to_f32()
-    let bc1 = 1.0f32 - std.f32.pow(beta1, sf)
-    let bc2 = 1.0f32 - std.f32.pow(beta2, sf)
+/// AdamW with explicit bias-correction denominators `bc1 = 1 - beta1^t`, `bc2 = 1 - beta2^t`
+/// (the layout BendTorch checkpoints store).
+pub fn Llama.adamw_step_bc(mut model: Llama, bc1: f32, bc2: f32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
     for pi in 0..LLAMA_PARAMS {
         let n = model.p[pi].data.len()
         let i: u64 = 0
@@ -174,6 +173,126 @@ pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f32, beta2:
             i += 1
         }
     }
+}
+
+pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
+    let sf = step.to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(beta1, sf)
+    let bc2 = 1.0f32 - std.f32.pow(beta2, sf)
+    model.adamw_step_bc(bc1, bc2, lr, beta1, beta2, eps, wd)
+}
+
+// --- checkpoints and inference ---------------------------------------------------
+
+/// BendTorch's `Train.save` layout: every parameter, then Adam's first and second moments,
+/// then `1 - beta1^t` and `1 - beta2^t`, all little-endian f32.
+pub fn Llama.to_checkpoint_bytes(model: Llama, bc1: f32, bc2: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((3u64 * LLAMA_FLOATS + 2u64) * 4u64)
+    for pi in 0..LLAMA_PARAMS {
+        for v in model.p[pi].data {
+            out.push_u32_le(v.to_bits())
+        }
+    }
+    for pi in 0..LLAMA_PARAMS {
+        for v in model.p[pi].m {
+            out.push_u32_le(v.to_bits())
+        }
+    }
+    for pi in 0..LLAMA_PARAMS {
+        for v in model.p[pi].v {
+            out.push_u32_le(v.to_bits())
+        }
+    }
+    out.push_u32_le(bc1.to_bits())
+    out.push_u32_le(bc2.to_bits())
+    out.into_vec()
+}
+
+/// Restore parameters and Adam moments from a BendTorch/bloodTorch checkpoint. Returns
+/// `(model, bc1, bc2)`.
+pub fn llama_from_checkpoint_bytes(bytes: [u8]) -> (Llama, f32, f32) requires bytes.len() == (3u64 * LLAMA_FLOATS + 2u64) * 4u64 {
+    let params: Vec<Param> = []
+    let total = 3u64 * LLAMA_FLOATS
+    let vals = Vec.with_capacity(total + 2u64)
+    for i in 0..total + 2u64 {
+        let at = i * 4u64
+        let w = bytes[at].to_u32()
+            | (bytes[at + 1u64].to_u32() << 8u32)
+            | (bytes[at + 2u64].to_u32() << 16u32)
+            | (bytes[at + 3u64].to_u32() << 24u32)
+        vals.push(std.f32.from_bits(w))
+    }
+    let vv = vals.view_of()
+    let p_off: u64 = 0
+    let m_off: u64 = LLAMA_FLOATS
+    let v_off: u64 = 2u64 * LLAMA_FLOATS
+    for idx in 0..LLAMA_PARAMS {
+        let n = llama_param_size(idx)
+        params.push(Param {
+            data: vv[p_off .. p_off + n].to_vec(),
+            grad: Vec.filled(n, 0.0f32),
+            m: vv[m_off .. m_off + n].to_vec(),
+            v: vv[v_off .. v_off + n].to_vec(),
+        })
+        p_off += n
+        m_off += n
+        v_off += n
+    }
+    let bc1 = vv[total]
+    let bc2 = vv[total + 1u64]
+    (Llama { p: params }, bc1, bc2)
+}
+
+/// Forward for `batch` sequences (`batch * 16` rows), returning the `[batch*16, 65]` logits.
+pub fn Llama.logits(model: Llama, x: [u64], batch: u64) -> Vec<f32> requires x.len() == batch * LLAMA_T {
+    let rows = batch * LLAMA_T
+    let h = Vec.filled(rows * LLAMA_D, 0.0f32)
+    let hv = h.view_of_mut()
+    let emb = model.p[LLAMA_EMB].data.view_of()
+    for r in 0..rows {
+        let tok = x[r]
+        for i in 0..LLAMA_D {
+            hv[r * LLAMA_D + i] = emb[tok * LLAMA_D + i]
+        }
+    }
+    for l in 0..2u64 {
+        let ln1_idx = llama_layer_index(l, 0u64)
+        let wq_idx = llama_layer_index(l, 1u64)
+        let wk_idx = llama_layer_index(l, 2u64)
+        let wv_idx = llama_layer_index(l, 3u64)
+        let wo_idx = llama_layer_index(l, 4u64)
+        let ln2_idx = llama_layer_index(l, 5u64)
+        let wg_idx = llama_layer_index(l, 6u64)
+        let wu_idx = llama_layer_index(l, 7u64)
+        let wd_idx = llama_layer_index(l, 8u64)
+        let (n1, _, _) = rmsnorm_fwd(h.view_of(), model.p[ln1_idx].data.view_of(), rows, LLAMA_D)
+        let q_lin = linear_fwd(n1.view_of(), model.p[wq_idx].data.view_of(), rows, LLAMA_D, LLAMA_D)
+        let k_lin = linear_fwd(n1.view_of(), model.p[wk_idx].data.view_of(), rows, LLAMA_D, LLAMA_KVD)
+        let v_lin = linear_fwd(n1.view_of(), model.p[wv_idx].data.view_of(), rows, LLAMA_D, LLAMA_KVD)
+        let q = rope_apply(q_lin.view_of(), LLAMA_H, false, rows)
+        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false, rows)
+        let (attn_core, _) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of(), batch)
+        let attn_proj = linear_fwd(attn_core.view_of(), model.p[wo_idx].data.view_of(), rows, LLAMA_D, LLAMA_D)
+        let h1 = Vec.filled(rows * LLAMA_D, 0.0f32)
+        let h1v = h1.view_of_mut()
+        for i in 0..rows * LLAMA_D { h1v[i] = h[i] + attn_proj[i] }
+        let (n2, _, _) = rmsnorm_fwd(h1.view_of(), model.p[ln2_idx].data.view_of(), rows, LLAMA_D)
+        let g = linear_fwd(n2.view_of(), model.p[wg_idx].data.view_of(), rows, LLAMA_D, LLAMA_FF)
+        let u = linear_fwd(n2.view_of(), model.p[wu_idx].data.view_of(), rows, LLAMA_D, LLAMA_FF)
+        let m = Vec.filled(rows * LLAMA_FF, 0.0f32)
+        let mv = m.view_of_mut()
+        for i in 0..rows * LLAMA_FF {
+            let sig = 1.0f32 / (1.0f32 + std.f32.exp(-g[i]))
+            mv[i] = (g[i] * sig) * u[i]
+        }
+        let dproj = linear_fwd(m.view_of(), model.p[wd_idx].data.view_of(), rows, LLAMA_FF, LLAMA_D)
+        let h2 = Vec.filled(rows * LLAMA_D, 0.0f32)
+        let h2v = h2.view_of_mut()
+        for i in 0..rows * LLAMA_D { h2v[i] = h1[i] + dproj[i] }
+        h = h2
+    }
+    let (nf, _, _) = rmsnorm_fwd(h.view_of(), model.p[LLAMA_LNF].data.view_of(), rows, LLAMA_D)
+    linear_fwd(nf.view_of(), model.p[LLAMA_HEAD].data.view_of(), rows, LLAMA_D, LLAMA_V)
 }
 
 // --- primitives -----------------------------------------------------------------
@@ -270,8 +389,8 @@ priv fn rmsnorm_bwd(dy: [f32], z: [f32], rstd: [f32], g: [f32], rows: u64, d: u6
     (dx, dg)
 }
 
-priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
-    let out = Vec.filled(LLAMA_R * heads * LLAMA_HD, 0.0f32)
+priv fn rope_apply(x: [f32], heads: u64, invert: bool, rows: u64) -> Vec<f32> {
+    let out = Vec.filled(rows * heads * LLAMA_HD, 0.0f32)
     let ov = out.view_of_mut()
     let inv: [f32; 4] = [0.0f32; 4]
     let base: f32 = 10000.0f32
@@ -279,7 +398,7 @@ priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
         let exp = (2.0f32 * j.to_f32()) / LLAMA_HD.to_f32()
         inv[j] = 1.0f32 / std.f32.pow(base, exp)
     }
-    for r in 0..LLAMA_R {
+    for r in 0..rows {
         let pos = (r % LLAMA_T).to_f32()
         for j in 0..4u64 {
             let ang = inv[j] * pos
@@ -303,12 +422,12 @@ priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
 }
 
 /// Causal grouped-query attention forward: returns `(core [R, D], probs [B*H*T*T])`.
-priv fn attention_fwd(q: [f32], k: [f32], v: [f32]) -> (Vec<f32>, Vec<f32>) {
-    let core = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
-    let probs = Vec.filled(LLAMA_B * LLAMA_H * LLAMA_T * LLAMA_T, 0.0f32)
+priv fn attention_fwd(q: [f32], k: [f32], v: [f32], batch: u64) -> (Vec<f32>, Vec<f32>) {
+    let core = Vec.filled((batch * LLAMA_T) * LLAMA_D, 0.0f32)
+    let probs = Vec.filled(batch * LLAMA_H * LLAMA_T * LLAMA_T, 0.0f32)
     let cv = core.view_of_mut()
     let pv = probs.view_of_mut()
-    for b in 0..LLAMA_B {
+    for b in 0..batch {
         for h in 0..LLAMA_H {
             let kvh = h / 2u64
             for i in 0..LLAMA_T {
@@ -358,14 +477,15 @@ priv fn attention_fwd(q: [f32], k: [f32], v: [f32]) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Attention forward+backward helpers; returns `(dq_rope, dk_rope, dv)`.
-priv fn attention_bwd(da: [f32], q: [f32], k: [f32], v: [f32], probs: [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let dq = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
-    let dk = Vec.filled(LLAMA_R * LLAMA_KVD, 0.0f32)
-    let dv = Vec.filled(LLAMA_R * LLAMA_KVD, 0.0f32)
+priv fn attention_bwd(da: [f32], q: [f32], k: [f32], v: [f32], probs: [f32], batch: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let rows = batch * LLAMA_T
+    let dq = Vec.filled(rows * LLAMA_D, 0.0f32)
+    let dk = Vec.filled(rows * LLAMA_KVD, 0.0f32)
+    let dv = Vec.filled(rows * LLAMA_KVD, 0.0f32)
     let dqv = dq.view_of_mut()
     let dkv = dk.view_of_mut()
     let dvv = dv.view_of_mut()
-    for b in 0..LLAMA_B {
+    for b in 0..batch {
         for h in 0..LLAMA_H {
             let kvh = h / 2u64
             for i in 0..LLAMA_T {
@@ -436,9 +556,9 @@ pub fn Llama.forward(model: Llama, x: [u64], y: [u64]) -> Cache fails { Error }
         let q_lin = linear_fwd(n1.view_of(), model.p[wq_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         let k_lin = linear_fwd(n1.view_of(), model.p[wk_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
         let v_lin = linear_fwd(n1.view_of(), model.p[wv_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
-        let q = rope_apply(q_lin.view_of(), LLAMA_H, false)
-        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false)
-        let (attn_core, probs) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of())
+        let q = rope_apply(q_lin.view_of(), LLAMA_H, false, LLAMA_R)
+        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false, LLAMA_R)
+        let (attn_core, probs) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of(), LLAMA_B)
         let attn_proj = linear_fwd(attn_core.view_of(), model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         let h1 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
         let h1v = h1.view_of_mut()
@@ -572,9 +692,9 @@ pub fn Llama.backward(mut model: Llama, cache: Cache) {
         let (da_core, dwo) = linear_bwd(dh1.view_of(), core_v, model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         add_param_grad(mut model, wo_idx, dwo.view_of())
 
-        let (dq_rope, dk_rope, dv) = attention_bwd(da_core.view_of(), q_v, k_v, v_v, probs_v)
-        let dq = rope_apply(dq_rope.view_of(), LLAMA_H, true)
-        let dk = rope_apply(dk_rope.view_of(), LLAMA_KV, true)
+        let (dq_rope, dk_rope, dv) = attention_bwd(da_core.view_of(), q_v, k_v, v_v, probs_v, LLAMA_B)
+        let dq = rope_apply(dq_rope.view_of(), LLAMA_H, true, LLAMA_R)
+        let dk = rope_apply(dk_rope.view_of(), LLAMA_KV, true, LLAMA_R)
         let wq_idx = llama_layer_index(li, 1u64)
         let wk_idx = llama_layer_index(li, 2u64)
         let wv_idx = llama_layer_index(li, 3u64)

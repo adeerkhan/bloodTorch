@@ -101,6 +101,42 @@ def main():
         compare("train 20", bt, tt, failures)
         r64 = parse64(ref("train64", "20"))
         check64("train 20", bt, tt, r64, failures)
+
+        # Generation: 100 steps, then 64 chars greedily from the prompt; PyTorch,
+        # given Blood's trained weights, must produce the same ids.
+        prompt = "ROMEO:\nBut soft, wh"
+        out = subprocess.run([binary, "sample", "100", "64", prompt], capture_output=True,
+                              text=True, check=True, env=env).stdout
+        ids_line = next(line for line in out.splitlines() if line.startswith("ids"))
+        blood_ids = ids_line.split()[1:]
+        ref_ids = subprocess.run([sys.executable, "reference/tiny_ref.py", "generate", prompt, "64"],
+                                  input=out, capture_output=True, text=True, check=True,
+                                  env=env).stdout.split()[1:]
+        same = sum(1 for a, b in zip(blood_ids, ref_ids) if a == b)
+        print(f"tiny generation: 64 characters, {same}/64 the same as PyTorch's from the same weights")
+        if blood_ids != ref_ids:
+            failures.append("generation mismatch between Blood and PyTorch")
+
+        # Checkpoints: save after 30 steps, resume for 20; the final weights must be
+        # the same bits as 50 uninterrupted steps.
+        ck = Path(tmp) / "ck.bin"
+        subprocess.run([binary, "save", "30", str(ck)], capture_output=True, text=True,
+                       check=True, env=env)
+        saved_size = ck.stat().st_size
+        resumed_out = subprocess.run([binary, "resume", str(ck), "30", "20"], capture_output=True,
+                                      text=True, check=True, env=env).stdout
+        whole_out = subprocess.run([binary, "train", "50"], capture_output=True, text=True,
+                                    check=True, env=env).stdout
+        finals_resumed = [line for line in resumed_out.splitlines() if line.startswith("final.")]
+        finals_whole = [line for line in whole_out.splitlines() if line.startswith("final.")]
+        same_bits = bool(finals_resumed) and finals_resumed == finals_whole
+        print(f"tiny checkpoint: save after 30 steps ({saved_size} bytes), resume for 20: "
+              f"the final weights {'are' if same_bits else 'are NOT'} the same bits as 50 steps without a stop")
+        if not same_bits:
+            failures.append("checkpoint resume differs from uninterrupted training")
+        expected_size = (3 * 22752 + 2) * 4
+        if saved_size != expected_size:
+            failures.append(f"checkpoint is {saved_size} bytes, expected BendTorch layout {expected_size}")
     if failures:
         print("\n".join(failures[:20]))
         sys.exit(1)

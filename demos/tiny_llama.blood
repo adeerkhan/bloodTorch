@@ -1,21 +1,26 @@
 /// Exact twin of BendTorch's demo/tiny_llama.bend: loads data/bendtorch/tiny/init.bin
 /// and batches.bin, prints the loss and gradients or trains with AdamW, printing
 /// every f32 as the decimal of its 32 bits in BendTorch's output format.
+///
+/// Modes (matching BendTorch's demo/tiny_llama.bend):
+///   grads                                  loss and every gradient on batch 0
+///   train [steps]                        train from batch 0, then print final weights
+///   sample <steps> <chars> <prompt>      train, then continue the prompt greedily
+///   save <steps> <file>                  train, then write a BendTorch-format checkpoint
+///   resume <file> <from> <steps>         read a checkpoint and train on from batch <from>
 namespace demos.tiny_llama
 
 priv const BATCH_BYTES: u64 = 34u64 // B=2 * (T+1=17)
 priv const STEPS: u64 = 2000u64
+priv const LR: f32 = 3.0e-3f32
+priv const BETA1: f32 = 0.9f32
+priv const BETA2: f32 = 0.999f32
+priv const ADAM_EPS: f32 = 1.0e-8f32
+priv const WD: f32 = 0.01f32
+priv const CHECKPOINT_BYTES: u64 = (3u64 * torch.LLAMA_FLOATS + 2u64) * 4u64
 
 priv fn f32_bits(x: f32) -> u64 {
     x.to_bits().to_u64()
-}
-
-priv fn push_sep(mut b: std.bytes.Bytes) {
-    b.push_byte(32u8)
-}
-
-priv fn push_nl(mut b: std.bytes.Bytes) {
-    b.push_byte(10u8)
 }
 
 priv fn print_bits_line(name: str, vals: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -69,27 +74,105 @@ priv fn run_grads(mut model: torch.Llama, batches: [u8]) needs { std.sys.Stdio }
         let name = std.text.concat("grad.", torch.llama_param_name(idx))
         print_bits_line(name, model.p[idx].grad.view_of())?
     }
-    // keep model alive to end of scope
-    if model.p.len() == 0u64 { }
 }
 
-priv fn run_train(mut model: torch.Llama, batches: [u8], steps: u64) needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+/// Train from batch `start` for `steps` steps, printing each step's loss before its update.
+/// Returns the resulting `(bc1, bc2)` bias-correction state.
+priv fn train_steps(
+    mut model: torch.Llama,
+    batches: [u8],
+    start: u64,
+    steps: u64,
+    start_bc1: f32,
+    start_bc2: f32,
+) -> (f32, f32) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let bc1 = start_bc1
+    let bc2 = start_bc2
     for step in 0..steps {
-        let (x, y) = load_batch(batches, step)
+        let gstep = start + step
+        if gstep >= STEPS { fail std.Malformed { at: 0 } }
+        let (x, y) = load_batch(batches, gstep)
         model.zero_grad()
         let cache = model.forward(x.view_of(), y.view_of())?
         print_loss(cache.loss)?
         model.backward(cache)
-        model.adamw_step(step + 1u64, 3.0e-3f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.01f32)
+        let next_bc1 = bc1 + (1.0f32 - BETA1) * (1.0f32 - bc1)
+        let next_bc2 = bc2 + (1.0f32 - BETA2) * (1.0f32 - bc2)
+        model.adamw_step_bc(next_bc1, next_bc2, LR, BETA1, BETA2, ADAM_EPS, WD)
+        bc1 = next_bc1
+        bc2 = next_bc2
     }
+    (bc1, bc2)
+}
+
+/// Index of byte `c` in the vocabulary (0 if absent), like BendTorch's `index_of`.
+priv fn vocab_index(vocab: [u8], c: u8) -> u64 {
+    for i in 0..vocab.len() {
+        if vocab[i] == c { return i }
+    }
+    0u64
+}
+
+/// Train, then continue the last 16 characters of `prompt` by `n` characters greedily.
+priv fn sample_loop(
+    model: torch.Llama,
+    vocab: [u8],
+    prompt: str,
+    n: u64,
+) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let pb = std.bytes.of_str(prompt)
+    if pb.len() < torch.LLAMA_T { fail std.Malformed { at: 0 } }
+    let start = pb.len() - torch.LLAMA_T
+    let window = Vec.with_capacity(torch.LLAMA_T)
+    for i in 0..torch.LLAMA_T {
+        window.push(vocab_index(vocab, pb.view_of()[start + i]))
+    }
+    let generated: Vec<u64> = []
+    for _ in 0..n {
+        let logits = model.logits(window.view_of(), 1u64)
+        let base = (torch.LLAMA_T - 1u64) * torch.LLAMA_V
+        let best: u64 = 0
+        let bestv = logits[base]
+        for c in 1..torch.LLAMA_V {
+            let v = logits[base + c]
+            if v > bestv {
+                bestv = v
+                best = c
+            }
+        }
+        generated.push(best)
+        let wv = window.view_of_mut()
+        for i in 0..torch.LLAMA_T - 1u64 {
+            wv[i] = wv[i + 1u64]
+        }
+        wv[torch.LLAMA_T - 1u64] = best
+    }
+    let ids_buf = std.bytes.Bytes.with_capacity(16u64 + n * 4u64)
+    ids_buf.push_str("ids")
+    for id in generated {
+        ids_buf.push_byte(32u8)
+        ids_buf.push_u64(id)
+    }
+    ids_buf.push_byte(10u8)
+    std.sys.Stdio.write_out(ids_buf.view_of())?
+    let text_buf = std.bytes.Bytes.with_capacity(n + 8u64)
+    text_buf.push_str("text ")
+    for id in generated {
+        text_buf.push_byte(vocab[id])
+    }
+    text_buf.push_byte(10u8)
+    std.sys.Stdio.write_out(text_buf.view_of())?
     print_finals(model)?
+}
+
+priv fn load_model(init_bytes: [u8]) -> torch.Llama {
+    torch.Llama.from_init_bytes(init_bytes)
 }
 
 priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
     let args = std.os.args()
     if args.len() == 0u64 { fail std.Malformed { at: 0 } }
     let mode = args[0].clone()
-    let steps = if mode == "train" && args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 20u64 } else { 20u64 }
     let data_dir = std.path.join("data", "bendtorch/tiny")
     let init_path = std.path.join(data_dir, "init.bin")
     let batch_path = std.path.join(data_dir, "batches.bin")
@@ -97,12 +180,45 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
     let batch_bytes = std.sys.Fs.read(batch_path)?
     if init_bytes.len() != torch.LLAMA_FLOATS * 4u64 { fail std.Malformed { at: 0 } }
     if batch_bytes.len() != STEPS * BATCH_BYTES { fail std.Malformed { at: 0 } }
-    let model = torch.Llama.from_init_bytes(init_bytes.view_of())
+    let model = load_model(init_bytes)
+
     if mode == "grads" {
         run_grads(mut model, batch_bytes.view_of())?
     } else if mode == "train" {
+        let steps = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 20u64 } else { 20u64 }
         if steps > STEPS { fail std.Malformed { at: 0 } }
-        run_train(mut model, batch_bytes.view_of(), steps)?
+        let _ = train_steps(mut model, batch_bytes.view_of(), 0u64, steps, 0.0f32, 0.0f32)?
+        print_finals(model)?
+    } else if mode == "save" {
+        if args.len() < 3u64 { fail std.Malformed { at: 0 } }
+        let steps = std.num.parse_u64(args[1]) ?? 20u64
+        let path = args[2].clone()
+        if steps > STEPS { fail std.Malformed { at: 0 } }
+        let (bc1, bc2) = train_steps(mut model, batch_bytes.view_of(), 0u64, steps, 0.0f32, 0.0f32)?
+        let ck = model.to_checkpoint_bytes(bc1, bc2)
+        if ck.len() != CHECKPOINT_BYTES { fail std.Malformed { at: 0 } }
+        std.sys.Fs.write(path, ck)?
+        std.sys.Stdio.write_out("saved ${path}\n")?
+    } else if mode == "resume" {
+        if args.len() < 4u64 { fail std.Malformed { at: 0 } }
+        let path = args[1].clone()
+        let from = std.num.parse_u64(args[2]) ?? 0u64
+        let steps = std.num.parse_u64(args[3]) ?? 0u64
+        let ck = std.sys.Fs.read(path)?
+        if ck.len() != CHECKPOINT_BYTES { fail std.Malformed { at: 0 } }
+        let (restored, bc1, bc2) = torch.llama_from_checkpoint_bytes(ck.view_of())
+        let _ = train_steps(mut restored, batch_bytes.view_of(), from, steps, bc1, bc2)?
+        print_finals(restored)?
+    } else if mode == "sample" {
+        if args.len() < 4u64 { fail std.Malformed { at: 0 } }
+        let steps = std.num.parse_u64(args[1]) ?? 100u64
+        let chars = std.num.parse_u64(args[2]) ?? 64u64
+        let prompt = args[3].clone()
+        if steps > STEPS { fail std.Malformed { at: 0 } }
+        let _ = train_steps(mut model, batch_bytes.view_of(), 0u64, steps, 0.0f32, 0.0f32)?
+        let vocab = std.sys.Fs.read(std.path.join(data_dir, "vocab.txt"))?
+        if vocab.len() != torch.LLAMA_V { fail std.Malformed { at: 0 } }
+        sample_loop(model, vocab.view_of(), prompt, chars)?
     } else {
         fail std.Malformed { at: 0 }
     }

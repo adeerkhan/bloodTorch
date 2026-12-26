@@ -1,4 +1,6 @@
 tiny grads: 22753 numbers, 4171 bit-identical, worst 0.016 of tolerance
-tiny train 20: 22772 numbers, 1130 bit-identical, worst 0.809 of tolerance
-tiny train 20 vs float64: worst element 0.747 of tolerance
+tiny train 20: 22772 numbers, 2037 bit-identical, worst 0.802 of tolerance
+tiny train 20 vs float64: worst element 0.741 of tolerance
+tiny generation: 64 characters, 64/64 the same as PyTorch's from the same weights
+tiny checkpoint: save after 30 steps (273032 bytes), resume for 20: the final weights are the same bits as 50 steps without a stop
 tiny twin: PASS

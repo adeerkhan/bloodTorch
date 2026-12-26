@@ -99,17 +99,31 @@ pub fn init_normal_vec(mut rng: std.rand.Rng, n: u64, scale: f32) -> Vec<f32> {
     out
 }
 
-/// Plain SGD: `param -= lr * grad`.
-@derive(Copy)
+/// SGD with optional momentum: `v = momentum * v + grad; param -= lr * v`.
 pub struct SGD {
     pub lr: f32 = 0.1f32
+    pub momentum: f32 = 0.0f32
+    pub velocity: Vec<Vec<f32>> = []
 }
 
 pub fn SGD.new(lr: f32) -> SGD {
     SGD { lr }
 }
 
-pub fn SGD.step(opt: SGD, mut t: Tape, params: [u64]) {
+pub fn SGD.with_momentum(lr: f32, momentum: f32) -> SGD {
+    SGD { lr, momentum }
+}
+
+/// Allocate velocity buffers matching `params` when momentum is non-zero.
+pub fn SGD.prepare(mut opt: SGD, t: Tape, params: [u64]) {
+    opt.velocity = []
+    for pid in params {
+        let n = t.nodes[pid].value.len()
+        opt.velocity.push(Vec.filled(n, 0.0f32))
+    }
+}
+
+pub fn SGD.step(mut opt: SGD, mut t: Tape, params: [u64]) {
     for k in 0..params.len() {
         let pid = params[k]
         let n = t.nodes[pid].value.len()
@@ -117,7 +131,13 @@ pub fn SGD.step(opt: SGD, mut t: Tape, params: [u64]) {
         while j < n {
             let g = t.nodes[pid].grad[j]
             let cur = t.nodes[pid].value[j]
-            t.nodes[pid].value[j] = cur - opt.lr * g
+            if opt.momentum == 0.0f32 {
+                t.nodes[pid].value[j] = cur - opt.lr * g
+            } else {
+                let v = opt.momentum * opt.velocity[k][j] + g
+                opt.velocity[k][j] = v
+                t.nodes[pid].value[j] = cur - opt.lr * v
+            }
             j += 1
         }
     }
