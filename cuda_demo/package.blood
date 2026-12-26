@@ -1,0 +1,12 @@
+/// CUDA matmul demo: compiles tiled kernels with NVRTC from Blood, runs them on the
+/// GPU through the CUDA driver API, checks them against the CPU kernel and prints
+/// CPU vs GPU timings.
+Package {
+    name: "cuda_demo"
+    entry: "cuda_demo.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "torch", caps: [.Scheduler], allow_ffi: true },
+        Dep { name: "cuda", allow_ffi: true },
+    ]
+}

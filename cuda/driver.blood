@@ -1,0 +1,254 @@
+/// CUDA driver API + NVRTC bindings and small safe wrappers.
+namespace cuda
+
+@derive(Eq, Show)
+pub enum Error {
+    /// A CUDA driver call returned a non-zero `CUresult`.
+    Driver { code: i32, op: str }
+    /// An NVRTC call returned a non-zero `nvrtcResult`.
+    Nvrtc { code: i32, log: str }
+    /// A zero-sized allocation or empty kernel source.
+    BadInput
+}
+
+/// CUDA driver API.
+pub shareable extern service Driver {
+    pub fn cuInit(flags: u32) -> i32 = "cuInit";
+    pub fn cuDeviceGet(mut dev: i32, ordinal: i32) -> i32 = "cuDeviceGet";
+    pub fn cuDeviceGetName(@ptr mut name: [u8], len: i32, dev: i32) -> i32 = "cuDeviceGetName";
+    pub fn cuDeviceGetAttribute(mut value: i32, attribute: i32, dev: i32) -> i32 = "cuDeviceGetAttribute";
+    pub fn cuCtxCreate_v2(mut ctx: u64, flags: u32, dev: i32) -> i32 = "cuCtxCreate_v2";
+    pub fn cuCtxDestroy_v2(ctx: u64) -> i32 = "cuCtxDestroy_v2";
+    pub fn cuModuleLoadData(mut module: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData";
+    pub fn cuModuleUnload(module: u64) -> i32 = "cuModuleUnload";
+    pub fn cuModuleGetFunction(mut func: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction";
+    pub fn cuMemAlloc_v2(mut ptr: u64, bytes: u64) -> i32 = "cuMemAlloc_v2";
+    pub fn cuMemFree_v2(ptr: u64) -> i32 = "cuMemFree_v2";
+    pub fn cuMemcpyHtoD_f32(dst: u64, @ptr src: [f32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    pub fn cuMemcpyHtoD_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    pub fn cuMemcpyDtoH_f32(@ptr mut dst: [f32], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    pub fn cuMemcpyDtoH_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    pub fn cuLaunchKernel(
+        f: u64,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        shmem: u32,
+        stream: u64,
+        params: u64,
+        extra: u64,
+    ) -> i32 = "cuLaunchKernel";
+    pub fn cuCtxSynchronize() -> i32 = "cuCtxSynchronize";
+    pub fn malloc(n: u64) -> u64 = "malloc";
+    pub fn free(p: u64) = "free";
+}
+
+/// The CUDA runtime compiler (NVRTC), used to compile CUDA C source into a CUBIN at run time.
+pub shareable extern service Nvrtc {
+    pub fn nvrtcCreateProgram(
+        mut prog: u64,
+        src: std.ffi.CStr,
+        name: std.ffi.CStr,
+        num_headers: i32,
+        headers: u64,
+        include_names: u64,
+    ) -> i32 = "nvrtcCreateProgram";
+    pub fn nvrtcCompileProgram(prog: u64, num_options: i32, @ptr options: [u64]) -> i32 = "nvrtcCompileProgram";
+    pub fn nvrtcGetProgramLogSize(prog: u64, mut size: u64) -> i32 = "nvrtcGetProgramLogSize";
+    pub fn nvrtcGetProgramLog(prog: u64, @ptr mut log: [u8]) -> i32 = "nvrtcGetProgramLog";
+    pub fn nvrtcGetCUBINSize(prog: u64, mut size: u64) -> i32 = "nvrtcGetCUBINSize";
+    pub fn nvrtcGetCUBIN(prog: u64, @ptr mut cubin: [u8]) -> i32 = "nvrtcGetCUBIN";
+    pub fn nvrtcDestroyProgram(mut prog: u64) -> i32 = "nvrtcDestroyProgram";
+}
+
+pub fn driver_check(code: i32, op: str) fails { Error } {
+    if code != 0i32 { fail Error.Driver { code, op: op.clone() } }
+}
+
+pub fn nvrtc_check(code: i32, op: str) fails { Error } {
+    if code != 0i32 { fail Error.Nvrtc { code, log: op.clone() } }
+}
+
+/// `cuInit(0)`.
+pub fn init() needs { Driver } fails { Error } {
+    driver_check(Driver.cuInit(0u32), "cuInit")?
+}
+
+/// `cuInit(0)`, then `cuDeviceGet(0)`, then `cuCtxCreate_v2`; returns the context handle.
+pub fn context_create() -> u64 needs { Driver } fails { Error } {
+    init()?
+    let dev: i32 = 0i32
+    driver_check(Driver.cuDeviceGet(mut dev, 0i32), "cuDeviceGet")?
+    let ctx: u64 = 0u64
+    driver_check(Driver.cuCtxCreate_v2(mut ctx, 0u32, dev), "cuCtxCreate_v2")?
+    ctx
+}
+
+pub fn context_destroy(ctx: u64) needs { Driver } {
+    let _ = Driver.cuCtxDestroy_v2(ctx)
+}
+
+/// Name of device `ordinal`.
+pub fn device_name(ordinal: i32) -> str needs { Driver } fails { Error } {
+    init()?
+    let dev: i32 = 0i32
+    driver_check(Driver.cuDeviceGet(mut dev, ordinal), "cuDeviceGet")?
+    let buf = Vec.filled(128u64, 0u8)
+    driver_check(Driver.cuDeviceGetName(mut buf.view_of_mut(), 128i32, dev), "cuDeviceGetName")?
+    let bv = buf.view_of()
+    let n: u64 = for i: u64 in 0..128u64 {
+        if bv[i] == 0u8 { break i }
+    } else {
+        128u64
+    }
+    std.bytes.to_str(bv[0u64..n]) ?? ""
+}
+
+/// Major and minor compute capability of device `ordinal` (`CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` = 75,
+/// `MINOR` = 76).
+pub fn device_compute_capability(ordinal: i32) -> (i32, i32) needs { Driver } fails { Error } {
+    init()?
+    let dev: i32 = 0i32
+    driver_check(Driver.cuDeviceGet(mut dev, ordinal), "cuDeviceGet")?
+    let major: i32 = 0i32
+    let minor: i32 = 0i32
+    driver_check(Driver.cuDeviceGetAttribute(mut major, 75i32, dev), "cuDeviceGetAttribute(major)")?
+    driver_check(Driver.cuDeviceGetAttribute(mut minor, 76i32, dev), "cuDeviceGetAttribute(minor)")?
+    (major, minor)
+}
+
+/// The `--gpu-architecture=sm_XY` option string for device `ordinal`.
+pub fn arch_option(ordinal: i32) -> str needs { Driver } fails { Error } {
+    let (major, minor) = device_compute_capability(ordinal)?
+    std.text.concat("--gpu-architecture=sm_", std.text.concat(std.text.show(major), std.text.show(minor)))
+}
+
+/// Compile CUDA C `source` named `name` with NVRTC for `arch` (for example `--gpu-architecture=sm_120`)
+/// and return the CUBIN bytes.
+pub fn compile_cubin(source: str, name: str, arch: str) -> Vec<u8> needs { Nvrtc } fails { Error } {
+    if source.len() == 0u64 { fail Error.BadInput }
+    provide { std.mem.Arena } {
+        let src_c = try { std.ffi.CStr.from_str(source)? } catch { std.Malformed { .. } => fail Error.BadInput }
+        let name_c = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => fail Error.BadInput }
+        let arch_c = try { std.ffi.CStr.from_str(arch)? } catch { std.Malformed { .. } => fail Error.BadInput }
+        let prog: u64 = 0u64
+        let rcp = Nvrtc.nvrtcCreateProgram(mut prog, src_c, name_c, 0i32, 0u64, 0u64)
+        if rcp != 0i32 { fail Error.Nvrtc { code: rcp, log: "" } }
+        let opts: Vec<u64> = [arch_c.as_ptr()]
+        let rc = Nvrtc.nvrtcCompileProgram(prog, 1i32, opts.view_of())
+        if rc != 0i32 {
+            let logsz: u64 = 0u64
+            let _ = Nvrtc.nvrtcGetProgramLogSize(prog, mut logsz)
+            let logbuf = Vec.filled(logsz, 0u8)
+            let _ = Nvrtc.nvrtcGetProgramLog(prog, mut logbuf.view_of_mut())
+            let logtxt = std.bytes.to_str(logbuf.view_of()) ?? ""
+            let _ = Nvrtc.nvrtcDestroyProgram(mut prog)
+            fail Error.Nvrtc { code: rc, log: logtxt }
+        }
+        let cubinsz: u64 = 0u64
+        let rsz = Nvrtc.nvrtcGetCUBINSize(prog, mut cubinsz)
+        if rsz != 0i32 {
+            let _ = Nvrtc.nvrtcDestroyProgram(mut prog)
+            fail Error.Nvrtc { code: rsz, log: "" }
+        }
+        let cubin = Vec.filled(cubinsz, 0u8)
+        let rget = Nvrtc.nvrtcGetCUBIN(prog, mut cubin.view_of_mut())
+        let _ = Nvrtc.nvrtcDestroyProgram(mut prog)
+        if rget != 0i32 { fail Error.Nvrtc { code: rget, log: "" } }
+        cubin
+    }
+}
+
+/// Load a CUBIN image into the current context; returns the module handle.
+pub fn module_load(cubin: [u8]) -> u64 needs { Driver } fails { Error } {
+    let module: u64 = 0u64
+    driver_check(Driver.cuModuleLoadData(mut module, cubin), "cuModuleLoadData")?
+    module
+}
+
+/// Look up kernel `name` in `module`.
+pub fn function_get(module: u64, name: str) -> u64 needs { Driver } fails { Error } {
+    provide { std.mem.Arena } {
+        let name_c = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => fail Error.BadInput }
+        let func: u64 = 0u64
+        driver_check(Driver.cuModuleGetFunction(mut func, module, name_c), "cuModuleGetFunction")?
+        func
+    }
+}
+
+/// Allocate `bytes` of device memory.
+pub fn mem_alloc(bytes: u64) -> u64 needs { Driver } fails { Error } {
+    if bytes == 0u64 { fail Error.BadInput }
+    let ptr: u64 = 0u64
+    driver_check(Driver.cuMemAlloc_v2(mut ptr, bytes), "cuMemAlloc_v2")?
+    ptr
+}
+
+pub fn mem_free(ptr: u64) needs { Driver } {
+    let _ = Driver.cuMemFree_v2(ptr)
+}
+
+pub fn copy_htod_f32(dst: u64, src: [f32]) needs { Driver } fails { Error } {
+    driver_check(Driver.cuMemcpyHtoD_f32(dst, src, src.len() * 4u64), "cuMemcpyHtoD_v2")?
+}
+
+pub fn copy_dtoh_f32(mut dst: [f32], src: u64) needs { Driver } fails { Error } {
+    driver_check(Driver.cuMemcpyDtoH_f32(mut dst, src, dst.len() * 4u64), "cuMemcpyDtoH_v2")?
+}
+
+pub fn copy_htod_bytes(dst: u64, src: [u8]) needs { Driver } fails { Error } {
+    driver_check(Driver.cuMemcpyHtoD_bytes(dst, src, src.len()), "cuMemcpyHtoD_v2")?
+}
+
+pub fn copy_dtoh_bytes(mut dst: [u8], src: u64) needs { Driver } fails { Error } {
+    driver_check(Driver.cuMemcpyDtoH_bytes(mut dst, src, dst.len()), "cuMemcpyDtoH_v2")?
+}
+
+pub fn synchronize() needs { Driver } fails { Error } {
+    driver_check(Driver.cuCtxSynchronize(), "cuCtxSynchronize")?
+}
+
+/// Launch kernel `func` on a grid of `(gx, gy, gz)` blocks of `(bx, by, bz)` threads.
+/// Each `u64` in `args` is one kernel parameter: a device address, an integer, or an
+/// `f32`'s bit pattern (`x.to_bits().to_u64()`).
+pub fn launch(
+    func: u64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shmem: u32,
+    stream: u64,
+    args: [u64],
+) needs { Driver, std.Unsafe } fails { Error } {
+    let n = args.len()
+    if n == 0u64 {
+        driver_check(
+            Driver.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, shmem, stream, 0u64, 0u64),
+            "cuLaunchKernel",
+        )?
+        return
+    }
+    let slots = Driver.malloc(n * 8u64)
+    let ptrs = Driver.malloc(n * 8u64)
+    if slots == 0u64 || ptrs == 0u64 {
+        if slots != 0u64 { Driver.free(slots) }
+        if ptrs != 0u64 { Driver.free(ptrs) }
+        fail Error.BadInput
+    }
+    let sw = std.ffi.MutPtr.from_raw<u64>(slots)
+    let pw = std.ffi.MutPtr.from_raw<u64>(ptrs)
+    for i in 0..n {
+        sw.write_at(i, args[i])
+        pw.write_at(i, slots + i * 8u64)
+    }
+    let rc = Driver.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, shmem, stream, ptrs, 0u64)
+    Driver.free(ptrs)
+    Driver.free(slots)
+    driver_check(rc, "cuLaunchKernel")?
+}

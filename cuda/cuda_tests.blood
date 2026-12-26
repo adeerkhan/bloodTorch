@@ -1,0 +1,89 @@
+/// CUDA driver API + NVRTC integration tests (requires a CUDA driver, libnvrtc and
+/// a device; skipped when the constant check below finds no driver).
+namespace cuda.tests
+
+test "driver initializes, names the device and reports a compute capability" {
+    provide { cuda.Driver } {
+        let rc = cuda.Driver.cuInit(0u32)
+        assert rc == 0i32
+        let name = cuda.device_name(0i32)?
+        assert name.len() > 0u64
+        let (major, minor) = cuda.device_compute_capability(0i32)?
+        assert major >= 1i32
+        let arch = cuda.arch_option(0i32)?
+        assert arch.starts_with("--gpu-architecture=sm_")
+        assert minor >= 0i32
+    }
+}
+
+test "nvrtc compiles a kernel and the driver runs it" {
+    provide { cuda.Driver, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let arch = cuda.arch_option(0i32)?
+        let src = "extern \"C\" __global__ void scale(float* x, float s, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = x[i] * s; }"
+        let cubin = cuda.compile_cubin(src, "scale.cu", arch)?
+        assert cubin.len() > 0u64
+        let module = cuda.module_load(cubin.view_of())?
+        let func = cuda.function_get(module, "scale")?
+        let host: Vec<f32> = [1.0f32, 2.0f32, -3.0f32, 4.5f32]
+        let dev = cuda.mem_alloc(16u64)?
+        defer cuda.mem_free(dev)
+        cuda.copy_htod_f32(dev, host.view_of())?
+        let s_bits = 2.5f32.to_bits().to_u64()
+        let args: Vec<u64> = [dev, s_bits, 4u64]
+        cuda.launch(func, 1u32, 1u32, 1u32, 4u32, 1u32, 1u32, 0u32, 0u64, args.view_of())?
+        cuda.synchronize()?
+        let out = Vec.filled(4u64, 0.0f32)
+        cuda.copy_dtoh_f32(mut out.view_of_mut(), dev)?
+        assert out.view_of() == [2.5f32, 5.0f32, -7.5f32, 11.25f32]
+    }
+}
+
+test "cuda.Matmul matches the CPU kernel on a rectangular shape" {
+    provide { cuda.Driver, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let mm = cuda.Matmul.new()?
+        let m: u64 = 5u64
+        let k: u64 = 7u64
+        let n: u64 = 9u64
+        let a = Vec.with_capacity(m * k)
+        let b = Vec.with_capacity(k * n)
+        for i in 0..m * k { a.push(((i % 5u64).to_f32() - 2.0f32) * 0.25f32) }
+        for i in 0..k * n { b.push(((i % 7u64).to_f32() - 3.0f32) * 0.125f32) }
+        let out = Vec.filled(m * n, 0.0f32)
+        mm.run(a.view_of(), b.view_of(), mut out.view_of_mut(), m, k, n)?
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = 0.0
+                for p in 0..k { want += a[i * k + p] * b[p * n + j] }
+                assert (out[i * n + j] - want).abs() < 1e-5f32
+            }
+        }
+    }
+}
+
+test "cuda.Matmul runs the 64x64 tile and matches the scalar reference" {
+    provide { cuda.Driver, cuda.Nvrtc, std.Unsafe } {
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let mm = cuda.Matmul.new()?
+        let m: u64 = 70u64
+        let k: u64 = 19u64
+        let n: u64 = 67u64
+        let a = Vec.with_capacity(m * k)
+        let b = Vec.with_capacity(k * n)
+        for i in 0..m * k { a.push(((i % 11u64).to_f32() - 5.0f32) * 0.05f32) }
+        for i in 0..k * n { b.push(((i % 13u64).to_f32() - 6.0f32) * 0.05f32) }
+        let out = Vec.filled(m * n, 0.0f32)
+        mm.run(a.view_of(), b.view_of(), mut out.view_of_mut(), m, k, n)?
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = 0.0
+                for p in 0..k { want += a[i * k + p] * b[p * n + j] }
+                assert (out[i * n + j] - want).abs() < 1e-4f32
+            }
+        }
+    }
+}

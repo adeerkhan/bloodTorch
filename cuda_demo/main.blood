@@ -1,0 +1,113 @@
+/// CUDA matmul demo: compiles the tiled kernels with NVRTC from Blood, runs them on
+/// the GPU through the CUDA driver API, checks them against the CPU kernel, and
+/// prints CPU vs GPU timing for the benchmark shapes.
+namespace cuda_demo
+
+priv fn fill_inputs(m: u64, k: u64, n: u64) -> (Vec<f32>, Vec<f32>) {
+    let a = Vec.with_capacity(m * k)
+    let b = Vec.with_capacity(k * n)
+    for i in 0..m * k { a.push(std.f32.sin(i.to_f32() * 0.37f32) * 0.1f32) }
+    for i in 0..k * n { b.push(std.f32.cos(i.to_f32() * 0.23f32) * 0.1f32) }
+    (a, b)
+}
+
+priv fn median_ms(vals: Vec<u64>) -> f64 {
+    let xs = vals.clone()
+    xs.sort()
+    let mid = xs.len() / 2u64
+    xs[mid].to_f64() / 1_000_000.0f64
+}
+
+pub fn main() -> u8 fails { cuda.Error, std.sys.IoError, torch.Error } {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        cuda.Driver,
+        cuda.Nvrtc,
+        std.Unsafe,
+    } {
+        let dev_name = cuda.device_name(0i32)?
+        let arch = cuda.arch_option(0i32)?
+        let ctx = cuda.context_create()?
+        defer cuda.context_destroy(ctx)
+        let mm = cuda.Matmul.new()?
+        std.sys.Stdio.write_out("device: $dev_name\n")?
+        std.sys.Stdio.write_out("arch: $arch\n")?
+
+        let shapes: Vec<[u64; 3]> = [
+            [64u64, 784u64, 128u64],
+            [784u64, 64u64, 128u64],
+            [512u64, 512u64, 512u64],
+            [1024u64, 1024u64, 1024u64],
+        ]
+        for sh in shapes {
+            let m = sh[0]
+            let k = sh[1]
+            let n = sh[2]
+            let (a, b) = fill_inputs(m, k, n)
+            let cpu = torch.Tensor.from_data(a.clone(), [m, k])?
+            let cpub = torch.Tensor.from_data(b.clone(), [k, n])?
+            let ref = cpu.matmul(cpub)?
+            let gpu = Vec.filled(m * n, 0.0f32)
+            mm.run(a.view_of(), b.view_of(), mut gpu.view_of_mut(), m, k, n)?
+            let max_err: f32 = 0.0f32
+            for i in 0..m * n {
+                let d = (gpu[i] - ref.data[i]).abs()
+                if d > max_err { max_err = d }
+            }
+            if max_err > 1e-3f32 {
+                std.sys.Stdio.eprintln("GPU result mismatch max_err=$max_err")
+                return 1
+            }
+            let flops = 2.0f64 * m.to_f64() * k.to_f64() * n.to_f64()
+            let chunk = if m >= 128u64 { 16u64 } else { 4u64 }
+
+            let cpu_vals: Vec<u64> = []
+            let cpu_out = torch.Tensor.zeros([m, n])
+            for _ in 0..5 {
+                let t0 = std.perf.now_ns()
+                torch.matmul_f32(a.view_of(), b.view_of(), mut cpu_out.data.view_of_mut(), m, k, n)
+                cpu_vals.push(std.perf.now_ns() - t0)
+            }
+            let cpu_ms = median_ms(cpu_vals)
+
+            let par_vals: Vec<u64> = []
+            for _ in 0..5 {
+                let t0 = std.perf.now_ns()
+                torch.matmul_f32_par(a.view_of(), b.view_of(), mut cpu_out.data.view_of_mut(), m, k, n, chunk)
+                par_vals.push(std.perf.now_ns() - t0)
+            }
+            let par_ms = median_ms(par_vals)
+
+            let e2e_vals: Vec<u64> = []
+            let gpu2 = Vec.filled(m * n, 0.0f32)
+            for _ in 0..5 {
+                let t0 = std.perf.now_ns()
+                mm.run(a.view_of(), b.view_of(), mut gpu2.view_of_mut(), m, k, n)?
+                e2e_vals.push(std.perf.now_ns() - t0)
+            }
+            let gpu_ms = median_ms(e2e_vals)
+            let use32 = !(m >= 64u64 && n >= 64u64)
+            let reps = if m >= 512u64 { 20u64 } else { 100u64 }
+            let dev_ns = mm.run_device_only(
+                a.view_of(),
+                b.view_of(),
+                mut gpu2.view_of_mut(),
+                m,
+                k,
+                n,
+                use32,
+                reps,
+            )?
+            let dev_ms = dev_ns.to_f64() / 1_000_000.0f64 / reps.to_f64()
+            let cpu_gf = flops / (cpu_ms * 1_000_000.0f64)
+            let par_gf = flops / (par_ms * 1_000_000.0f64)
+            let gpu_gf = flops / (gpu_ms * 1_000_000.0f64)
+            let dev_gf = flops / (dev_ms * 1_000_000.0f64)
+            std.sys.Stdio.write_out(
+                "shape=${m}x${k}x${n} max_err=${max_err} cpu_ms=${cpu_ms} cpu_gflops=${cpu_gf} par_ms=${par_ms} par_gflops=${par_gf} gpu_ms=${gpu_ms} gpu_gflops=${gpu_gf} gpu_device_ms=${dev_ms} gpu_device_gflops=${dev_gf}\n",
+            )?
+        }
+    }
+    0
+}

@@ -1,0 +1,6 @@
+device: NVIDIA GeForce RTX 5060 Laptop GPU
+arch: --gpu-architecture=sm_120
+shape=64x784x128 max_err=0.0 cpu_ms=0.151161 cpu_gflops=84.97599248483405 par_ms=0.146105 par_gflops=87.91660791896238 gpu_ms=0.181984 gpu_gflops=70.58343590645332 gpu_device_ms=0.03914174 gpu_device_gflops=328.16773091845175
+shape=784x64x128 max_err=0.0 cpu_ms=0.134703 cpu_gflops=95.35835133590194 par_ms=0.126087 par_gflops=101.8745469398114 gpu_ms=0.306693 gpu_gflops=41.88245574564793 gpu_device_ms=0.00482415 gpu_device_gflops=2662.656841101541
+shape=512x512x512 max_err=0.0 cpu_ms=2.860113 cpu_gflops=93.85484279816916 par_ms=0.636066 par_gflops=422.02453204541666 gpu_ms=0.584505 gpu_gflops=459.2526257260417 gpu_device_ms=0.06482985 gpu_device_gflops=4140.6151024566625
+shape=1024x1024x1024 max_err=0.0 cpu_ms=24.874437 cpu_gflops=86.33295491270817 par_ms=4.27896 par_gflops=501.8704657206424 gpu_ms=2.596358 gpu_gflops=827.1138448549854 gpu_device_ms=0.4208377 gpu_device_gflops=5102.878492112281

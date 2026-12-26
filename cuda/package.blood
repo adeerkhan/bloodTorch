@@ -1,0 +1,44 @@
+/// `cuda`: direct bindings to the CUDA driver API and NVRTC, in pure Blood.
+///
+/// Trust boundary: `ffi` links `libcuda` (the CUDA driver) and `libnvrtc` (the
+/// CUDA runtime compiler). No `std.Unsafe` is exposed to callers; the package
+/// uses it only to write the host-side kernel-argument array that `cuLaunchKernel`
+/// requires. Build needs `LIBRARY_PATH` pointing at a directory holding
+/// `libnvrtc.so` (see `scripts/setup_cuda_deps.sh`); running needs
+/// `LD_LIBRARY_PATH` to find `libnvrtc.so.12`.
+Package {
+    name: "cuda"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "cuInit",
+            "cuDeviceGet",
+            "cuDeviceGetName",
+            "cuDeviceGetAttribute",
+            "cuCtxCreate_v2",
+            "cuCtxDestroy_v2",
+            "cuModuleLoadData",
+            "cuModuleUnload",
+            "cuModuleGetFunction",
+            "cuMemAlloc_v2",
+            "cuMemFree_v2",
+            "cuMemcpyHtoD_v2",
+            "cuMemcpyDtoH_v2",
+            "cuLaunchKernel",
+            "cuCtxSynchronize",
+            "nvrtcCreateProgram",
+            "nvrtcCompileProgram",
+            "nvrtcGetProgramLogSize",
+            "nvrtcGetProgramLog",
+            "nvrtcGetCUBINSize",
+            "nvrtcGetCUBIN",
+            "nvrtcDestroyProgram",
+            "malloc",
+            "free"
+        ]
+        linux: Link {
+            libs: ["cuda", "nvrtc"]
+        }
+    }
+}

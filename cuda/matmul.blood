@@ -1,0 +1,190 @@
+/// A tiled f32 matmul compiled at run time with NVRTC and launched through the
+/// CUDA driver API. Two kernels:
+/// - `matmul64`: 64x64 block tile, 16x16 threads, each thread 4x4 outputs, k-tile 16.
+/// - `matmul32`: 32x32 block tile, 16x16 threads, each thread 2x2 outputs, k-tile 16.
+namespace cuda
+
+priv fn matmul_source() -> str {
+    let lines: Vec<str> = [
+        "extern \"C\" __global__ void matmul64(const float* A, const float* B, float* C, int M, int N, int K) {",
+        "__shared__ float As[64][16];",
+        "__shared__ float Bs[16][64];",
+        "int ty = threadIdx.y, tx = threadIdx.x;",
+        "float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;",
+        "float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;",
+        "float acc20 = 0.0f, acc21 = 0.0f, acc22 = 0.0f, acc23 = 0.0f;",
+        "float acc30 = 0.0f, acc31 = 0.0f, acc32 = 0.0f, acc33 = 0.0f;",
+        "for (int t = 0; t < K; t += 16) {",
+        "for (int i = 0; i < 4; ++i) {",
+        "int r = blockIdx.y * 64 + ty + i * 16;",
+        "int cc = t + tx;",
+        "As[ty + i * 16][tx] = (r < M && cc < K) ? A[r * K + cc] : 0.0f;",
+        "}",
+        "for (int j = 0; j < 4; ++j) {",
+        "int rr = t + ty;",
+        "int cc = blockIdx.x * 64 + tx + j * 16;",
+        "Bs[ty][tx + j * 16] = (rr < K && cc < N) ? B[rr * N + cc] : 0.0f;",
+        "}",
+        "__syncthreads();",
+        "for (int kk = 0; kk < 16; ++kk) {",
+        "float a0 = As[ty][kk], a1 = As[ty + 16][kk], a2 = As[ty + 32][kk], a3 = As[ty + 48][kk];",
+        "float b0 = Bs[kk][tx], b1 = Bs[kk][tx + 16], b2 = Bs[kk][tx + 32], b3 = Bs[kk][tx + 48];",
+        "acc00 += a0 * b0; acc01 += a0 * b1; acc02 += a0 * b2; acc03 += a0 * b3;",
+        "acc10 += a1 * b0; acc11 += a1 * b1; acc12 += a1 * b2; acc13 += a1 * b3;",
+        "acc20 += a2 * b0; acc21 += a2 * b1; acc22 += a2 * b2; acc23 += a2 * b3;",
+        "acc30 += a3 * b0; acc31 += a3 * b1; acc32 += a3 * b2; acc33 += a3 * b3;",
+        "}",
+        "__syncthreads();",
+        "}",
+        "int r0 = blockIdx.y * 64 + ty;",
+        "int c0 = blockIdx.x * 64 + tx;",
+        "if (r0 < M && c0 < N) C[r0 * N + c0] = acc00;",
+        "if (r0 < M && c0 + 16 < N) C[r0 * N + c0 + 16] = acc01;",
+        "if (r0 < M && c0 + 32 < N) C[r0 * N + c0 + 32] = acc02;",
+        "if (r0 < M && c0 + 48 < N) C[r0 * N + c0 + 48] = acc03;",
+        "if (r0 + 16 < M && c0 < N) C[(r0 + 16) * N + c0] = acc10;",
+        "if (r0 + 16 < M && c0 + 16 < N) C[(r0 + 16) * N + c0 + 16] = acc11;",
+        "if (r0 + 16 < M && c0 + 32 < N) C[(r0 + 16) * N + c0 + 32] = acc12;",
+        "if (r0 + 16 < M && c0 + 48 < N) C[(r0 + 16) * N + c0 + 48] = acc13;",
+        "if (r0 + 32 < M && c0 < N) C[(r0 + 32) * N + c0] = acc20;",
+        "if (r0 + 32 < M && c0 + 16 < N) C[(r0 + 32) * N + c0 + 16] = acc21;",
+        "if (r0 + 32 < M && c0 + 32 < N) C[(r0 + 32) * N + c0 + 32] = acc22;",
+        "if (r0 + 32 < M && c0 + 48 < N) C[(r0 + 32) * N + c0 + 48] = acc23;",
+        "if (r0 + 48 < M && c0 < N) C[(r0 + 48) * N + c0] = acc30;",
+        "if (r0 + 48 < M && c0 + 16 < N) C[(r0 + 48) * N + c0 + 16] = acc31;",
+        "if (r0 + 48 < M && c0 + 32 < N) C[(r0 + 48) * N + c0 + 32] = acc32;",
+        "if (r0 + 48 < M && c0 + 48 < N) C[(r0 + 48) * N + c0 + 48] = acc33;",
+        "}",
+        "extern \"C\" __global__ void matmul32(const float* A, const float* B, float* C, int M, int N, int K) {",
+        "__shared__ float As[32][16];",
+        "__shared__ float Bs[16][32];",
+        "int ty = threadIdx.y, tx = threadIdx.x;",
+        "float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;",
+        "for (int t = 0; t < K; t += 16) {",
+        "for (int i = 0; i < 2; ++i) {",
+        "int r = blockIdx.y * 32 + ty + i * 16;",
+        "int cc = t + tx;",
+        "As[ty + i * 16][tx] = (r < M && cc < K) ? A[r * K + cc] : 0.0f;",
+        "}",
+        "for (int j = 0; j < 2; ++j) {",
+        "int rr = t + ty;",
+        "int cc = blockIdx.x * 32 + tx + j * 16;",
+        "Bs[ty][tx + j * 16] = (rr < K && cc < N) ? B[rr * N + cc] : 0.0f;",
+        "}",
+        "__syncthreads();",
+        "for (int kk = 0; kk < 16; ++kk) {",
+        "float a0 = As[ty][kk], a1 = As[ty + 16][kk];",
+        "float b0 = Bs[kk][tx], b1 = Bs[kk][tx + 16];",
+        "acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;",
+        "}",
+        "__syncthreads();",
+        "}",
+        "int r0 = blockIdx.y * 32 + ty;",
+        "int c0 = blockIdx.x * 32 + tx;",
+        "if (r0 < M && c0 < N) C[r0 * N + c0] = acc00;",
+        "if (r0 < M && c0 + 16 < N) C[r0 * N + c0 + 16] = acc01;",
+        "if (r0 + 16 < M && c0 < N) C[(r0 + 16) * N + c0] = acc10;",
+        "if (r0 + 16 < M && c0 + 16 < N) C[(r0 + 16) * N + c0 + 16] = acc11;",
+        "}",
+    ]
+    std.text.join(lines, "\n")
+}
+/// A loaded CUDA matmul module with both kernels.
+@derive(Copy)
+pub struct Matmul {
+    pub module: u64
+    pub func64: u64
+    pub func32: u64
+}
+
+/// Compile the kernels with NVRTC for the current device and load them into the
+/// current CUDA context.
+pub fn Matmul.new() -> Matmul needs { Driver, Nvrtc } fails { Error } {
+    let arch = arch_option(0i32)?
+    let cubin = compile_cubin(matmul_source(), "matmul.cu", arch)?
+    let module = module_load(cubin.view_of())?
+    let func64 = function_get(module, "matmul64")?
+    let func32 = function_get(module, "matmul32")?
+    Matmul { module, func64, func32 }
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]` on the GPU with host copies around the launch.
+/// `a`, `b` and `c` are row-major `f32`. Uses `matmul64` when `m >= 64` and `n >= 64`,
+/// else `matmul32`.
+pub fn Matmul.run(
+    mm: Matmul,
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { Driver, std.Unsafe } fails { Error }
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    if m == 0u64 || k == 0u64 || n == 0u64 { fail Error.BadInput }
+    let da = mem_alloc(a.len() * 4u64)?
+    defer mem_free(da)
+    let db = mem_alloc(b.len() * 4u64)?
+    defer mem_free(db)
+    let dc = mem_alloc(c.len() * 4u64)?
+    defer mem_free(dc)
+    copy_htod_f32(da, a)?
+    copy_htod_f32(db, b)?
+    let args: Vec<u64> = [
+        da,
+        db,
+        dc,
+        m,
+        n,
+        k,
+    ]
+    if m >= 64u64 && n >= 64u64 {
+        let gx = ((n + 63u64) / 64u64).to_u32()
+        let gy = ((m + 63u64) / 64u64).to_u32()
+        launch(mm.func64, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
+    } else {
+        let gx = ((n + 31u64) / 32u64).to_u32()
+        let gy = ((m + 31u64) / 32u64).to_u32()
+        launch(mm.func32, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
+    }
+    synchronize()?
+    copy_dtoh_f32(mut c, dc)?
+}
+
+/// Launch `mm.func64` (or `func32` when `use32` is true) repeatedly without host copies,
+/// timing `reps` launches with the CUDA context synchronized only at the end; returns the
+/// elapsed nanoseconds of the last timed batch (device pointers are allocated once here).
+pub fn Matmul.run_device_only(
+    mm: Matmul,
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    m: u64,
+    k: u64,
+    n: u64,
+    use32: bool,
+    reps: u64,
+) -> u64 needs { Driver, std.Unsafe } fails { Error }
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    if m == 0u64 || k == 0u64 || n == 0u64 { fail Error.BadInput }
+    let da = mem_alloc(a.len() * 4u64)?
+    defer mem_free(da)
+    let db = mem_alloc(b.len() * 4u64)?
+    defer mem_free(db)
+    let dc = mem_alloc(c.len() * 4u64)?
+    defer mem_free(dc)
+    copy_htod_f32(da, a)?
+    copy_htod_f32(db, b)?
+    let args: Vec<u64> = [da, db, dc, m, n, k]
+    let func = if use32 { mm.func32 } else { mm.func64 }
+    let gx = if use32 { ((n + 31u64) / 32u64).to_u32() } else { ((n + 63u64) / 64u64).to_u32() }
+    let gy = if use32 { ((m + 31u64) / 32u64).to_u32() } else { ((m + 63u64) / 64u64).to_u32() }
+    let t0 = std.perf.now_ns()
+    for _ in 0..reps {
+        launch(func, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, 0u64, args.view_of())?
+    }
+    synchronize()?
+    let elapsed = std.perf.now_ns() - t0
+    copy_dtoh_f32(mut c, dc)?
+    elapsed
+}
