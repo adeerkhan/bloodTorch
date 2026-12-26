@@ -6,6 +6,7 @@ pub struct Adam {
     pub beta1: f32 = 0.9f32
     pub beta2: f32 = 0.999f32
     pub eps: f32 = 1e-8f32
+    pub wd: f32 = 0.0f32
     pub b1t: f32 = 1.0f32
     pub b2t: f32 = 1.0f32
     pub m: Vec<Vec<f32>> = []
@@ -43,6 +44,7 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
     let om2 = 1.0f32 - b2
     let lr = opt.lr
     let eps = opt.eps
+    let wd = opt.wd
     for k in 0..params.len() {
         let pid = params[k]
         let n = t.nodes[pid].value.len()
@@ -68,7 +70,8 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
             let mhat = mi * std.simd.f32x8.splat(inv1)
             let vhat = vi * std.simd.f32x8.splat(inv2)
             let denom = std.simd.f32x8.sqrt(vhat) + std.simd.f32x8.splat(eps)
-            let upd = cx - (mhat * std.simd.f32x8.splat(lr)) / denom
+            let decayed = cx * std.simd.f32x8.splat(1.0f32 - lr * wd)
+            let upd = decayed - (mhat * std.simd.f32x8.splat(lr)) / denom
             mi.store_slice(mut mnv, j)
             vi.store_slice(mut vnv, j)
             upd.store_slice(mut ov, j)
@@ -80,7 +83,7 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
             let vi = om2 * gx * gx + b2 * vv[j]
             mnv[j] = mi
             vnv[j] = vi
-            ov[j] = cur[j] - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)
+            ov[j] = cur[j] * (1.0f32 - lr * wd) - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)
             j += 1
         }
         opt.m[k] = mnew

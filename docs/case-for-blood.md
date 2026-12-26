@@ -210,6 +210,28 @@ CUDA step is a Blood `extern service` FFI wrapper around the driver API (or
 NVRTC + `cuLaunchKernel`) and better kernels (register tiling, vectorized loads,
 async copies).
 
+### 5.5 Bend-lab experiment: flow-2d
+
+Ported Bend-lab's rectified flow on two moons (`demos/flow2d.blood`): 3 -> 128 ->
+128 -> 2 SiLU MLP, full batch 128, AdamW lr 3e-3 wd 0.1, 6000 steps, 32 Euler
+steps. It reproduces Bend-lab's deterministic init (including the
+`1/sqrt(cols - j)` column scale quirk), interleaved normalised moons, U32 Weyl
+levels, per-step Box-Muller noise and Euler sampling. New `torch` ops: `Tape.silu`,
+`Tape.mse`, AdamW weight decay (14 tests pass).
+
+| metric | bloodTorch | PyTorch twin | Bend-lab record |
+|---|---:|---:|---:|
+| first loss | 1.476769 | 1.476769 | 1.476769 |
+| final loss | 0.846282 | 0.846501 | 0.835969 |
+| last-100 mean | 0.893105 | 0.893118 | 0.885889 |
+| sample mean (x, y) | 0.0468, -0.0717 | 0.0465, -0.0707 | 0.0487, -0.0481 |
+| sample std (x, y) | 0.6013, 0.6566 | 0.6011, 0.6577 | 0.6096, 0.6748 |
+
+All seven gates pass against PyTorch and against the Bend-lab record (tolerances
+1e-3 first loss, 0.02 final/last-100, 0.05 sample stats); the full 6000-step
+curve differs from the record by max 0.0436 (mean 0.0070). Blood ran train+sample
+in 2.85 s wall vs PyTorch's 4.00 s training loop (`results/flow2d_compare.txt`).
+
 ## 6. Why Blood might be better (the honest pitch)
 
 1. **Deterministic by construction.** Parallel and sequential training are
@@ -266,10 +288,11 @@ async copies).
 
 ## 8. Next tracks
 
-0. **BendTorch twins**: extend `demos/tiny_llama.blood` with `sample` greedy
-generation and checkpoint save/resume to run the rest of BendTorch's
-`test_tiny.py`; add `softmax/layernorm/gelu/gather/transpose` Tape ops for a
-generic transformer and mirror Bend-lab's experiment layer/results.
+0. **Bend-lab + BendTorch next**: extend `demos/tiny_llama.blood` with `sample`
+greedy generation and checkpoint save/resume (`test_tiny.py` remainder); port more
+Bend-lab tasks (diffusion-digits, looped transformer, classical ML) after adding
+`softmax/layernorm/gelu/gather/transpose` Tape ops; add a Bend-lab-style experiment
+manifest/report layer on top.
 1. **Kernel quality**: close the single-thread gap (loop unrolling/blocking
    experiments, check elimination), reuse backward scratch buffers, fuse
    softmax-CE, test `--lto thin`/PGO; tune parallel matmul chunking for small

@@ -90,6 +90,33 @@ python3 scripts/mnist_twin_compare.py   # PASS
 python3 scripts/tiny_twin_compare.py    # PASS
 ```
 
+## Bend-lab experiment: flow-2d
+
+Ported Bend-lab's rectified-flow two-moons experiment
+(`examples/diffusion/flow_matching/main.bend`): `demos/flow2d.blood` builds the
+same 3 -> 128 -> 128 -> 2 SiLU MLP with Bend-lab's exact deterministic init
+(including `1/sqrt(cols - j)` column scales), the same interleaved normalised
+moons, U32 Weyl time levels and per-step Box-Muller noise, trains 6000 full-batch
+steps with AdamW (lr 3e-3, wd 0.1), then draws 128 samples with 32 Euler steps.
+`torch` gained `SiLU`, `MSE` and AdamW weight decay for it (14 tests now).
+
+`python3 scripts/flow2d_compare.py 6000` (fresh release binary vs PyTorch twin
+and `results/bend_lab_flow2d_run.json`):
+
+| metric | bloodTorch | PyTorch twin | Bend-lab record | gate |
+|---|---:|---:|---:|---|
+| first loss | 1.476769 | 1.476769 | 1.476769 | 1e-3 |
+| final loss | 0.846282 | 0.846501 | 0.835969 | 0.02 |
+| last-100 mean | 0.893105 | 0.893118 | 0.885889 | 0.02 |
+| sample mean (x, y) | (0.0468, -0.0717) | (0.0465, -0.0707) | (0.0487, -0.0481) | 0.05 |
+| sample std (x, y) | (0.6013, 0.6566) | (0.6011, 0.6577) | (0.6096, 0.6748) | 0.05 |
+
+All seven metrics pass against PyTorch and all seven against the Bend-lab
+record; the full 6000-step loss curve differs from the record by max 0.0436
+(mean 0.0070), and Blood's binary ran the whole 6000-step train+sample in
+**2.85 s wall** vs PyTorch's **4.00 s** training loop. Saved in
+`results/flow2d_compare.txt`.
+
 ## CUDA on this machine
 
 The RTX 5060 Laptop GPU (sm_120, driver 620.85) works through the driver API. The
@@ -182,6 +209,7 @@ python3 scripts/bench_compare.py                 # isolated PyTorch/NumPy compar
 python3 scripts/mnist_compare.py                 # MNIST config sweep
 python3 scripts/mnist_twin_compare.py            # BendTorch MNIST twin
 python3 scripts/tiny_twin_compare.py             # BendTorch tiny-Llama twin
+python3 scripts/flow2d_compare.py 6000           # Bend-lab flow-2d twin
 python3 scripts/cuda_probe.py                    # NVRTC/driver CUDA matmul probe
 python3 scripts/make_charts.py                   # regenerate docs/assets/*.svg
 ```
@@ -199,9 +227,10 @@ Demo flags: `--data DIR --epochs N --batch N --hidden N --lr X --seed N
 | `demos/mnist.blood` | raw IDX loader, 784-128-10 MLP, Adam, per-epoch/phase timings, accuracy |
 | `bench/main.blood` | seq vs `PoolTasks` matmul throughput CLI |
 | `torch/llama.blood` | two-layer Llama twin: forward/backward, AdamW, init.bin loader |
+| `demos/flow2d.blood` | Bend-lab flow-2d twin: SiLU MLP, moons, Weyl levels, Box-Muller, AdamW, Euler sample |
 | `demos/mnist_twin.blood`, `demos/tiny_llama.blood` | BendTorch twin demos (same weights/batches, bit-decimal output) |
 | `reference/` | BendTorch's PyTorch twin scripts (MIT, data path patched) |
-| `scripts/mnist_twin_compare.py`, `scripts/tiny_twin_compare.py` | twin checks against PyTorch with BendTorch's tolerance |
+| `scripts/mnist_twin_compare.py`, `scripts/tiny_twin_compare.py`, `scripts/flow2d_compare.py` | twin checks against PyTorch / Bend-lab records |
 | `scripts/cuda_probe.py` | NVRTC 12.9 + CUDA driver API matmul probe (sm_120) |
 | `torch/*_tests.blood` | 13 tests: constructors, matmul vs scalar reference, transpose, CE, finite-difference gradients, parallel backward parity, Adam, tiny training |
 | `torch/bench_tests.blood` | matmul shapes, elementwise add, Adam 100k benchmarks |
@@ -226,8 +255,9 @@ Next tracks:
 
 BendTorch twins: MNIST (`0.51486576`, `9108/10000`) and two-layer Llama (grads and
 20 AdamW steps within BendTorch's tolerance, 500-step loss curve matching) both
-pass against BendTorch's PyTorch references. CUDA: NVRTC 12.9 + driver API run an
-sm_120 tiled matmul probe.
+pass against BendTorch's PyTorch references. Bend-lab flow-2d: all seven metrics
+pass against both PyTorch and the Bend-lab record (6000 train+sample steps in
+2.85 s). CUDA: NVRTC 12.9 + driver API run an sm_120 tiled matmul probe.
 
 Not yet: a Blood FFI CUDA backend, PyTorch GPU baseline (cu130 wheel), transformers,
 BLAS/CBLAS provider wiring, quantized/GGUF inference, bf16, data loaders beyond

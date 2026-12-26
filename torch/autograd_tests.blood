@@ -194,3 +194,36 @@ test "backward_par matches backward on a two-layer MLP" {
         tape.reset()
     }
 }
+
+
+priv fn silu_mse(x: [f32], tgt: [f32]) -> f32 {
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.to_vec(), [3]) ?? return 0.0f32
+    let y = tape.silu(xid) ?? return 0.0f32
+    let loss = tape.mse(y, tgt) ?? return 0.0f32
+    tape.value_of(loss)[0]
+}
+
+test "silu and mse gradients match finite differences" {
+    let x: Vec<f32> = [-1.0f32, 0.25f32, 1.5f32]
+    let tgt: Vec<f32> = [0.2f32, -0.4f32, 0.9f32]
+    let tape = torch.Tape.new()
+    let xid = tape.leaf(x.clone(), [3])?
+    let y = tape.silu(xid)?
+    let loss = tape.mse(y, tgt.view_of())?
+    tape.backward(loss)?
+    let grad = tape.grad_of(xid).clone()
+    let eps: f32 = 1e-3f32
+    for i in 0..3 {
+        let plus = x.clone()
+        let minus = x.clone()
+        let pv = plus.view_of_mut()
+        let mv = minus.view_of_mut()
+        pv[i] += eps
+        mv[i] -= eps
+        let lp = silu_mse(pv, tgt.view_of())
+        let lm = silu_mse(mv, tgt.view_of())
+        let num = (lp - lm) / (2.0f32 * eps)
+        assert close_tol(grad[i], num, 2e-2f32)
+    }
+}

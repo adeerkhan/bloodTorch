@@ -1,0 +1,208 @@
+/// Rectified flow on two moons: a port of Bend-lab's
+/// examples/diffusion/flow_matching/main.bend. Three linear layers with SiLU
+/// (3 -> 128 -> 128 -> 2), full batch of 128 points, AdamW lr 3e-3 wd 0.1 for
+/// 6000 steps, Euler sampling over 32 steps from noise_of(2000000, 256).
+/// Prints Bend-lab's log format (`loss:`, `final_loss:`, `samples:`, ...).
+namespace demos.flow2d
+
+priv const N: u64 = 128u64
+priv const IN_DIM: u64 = 3u64
+priv const HIDDEN: u64 = 128u64
+priv const OUT_DIM: u64 = 2u64
+priv const NOISE_M: u64 = 256u64
+
+priv fn mix32(z: u32) -> u32 {
+    let z64 = z.to_u64()
+    let a = (z64 ^ (z64 >> 16u64)) & 0xffffffffu64
+    let b = (a * 2246822519u64) & 0xffffffffu64
+    let c = (b ^ (b >> 13u64)) & 0xffffffffu64
+    let e = (c * 3266489917u64) & 0xffffffffu64
+    (e ^ (e >> 16u64)).to_u32()
+}
+
+priv fn uniform_at(s: u64, i: u64) -> f32 {
+    let k = (s * 2654435769u64) & 0xffffffffu64
+    let h = mix32(((k + i + 305419898u64) & 0xffffffffu64).to_u32())
+    let m = (h.to_u64() & 16777215u64) + 1u64
+    m.to_f32() / 16777216.0f32
+}
+
+pub fn noise_of(s: u64, m: u64) -> Vec<f32> {
+    let out = Vec.filled(m, 0.0f32)
+    let ov = out.view_of_mut()
+    let j: u64 = 0
+    while j < m {
+        let u0 = uniform_at(s, j)
+        let u1 = uniform_at(s, j + 1u64)
+        let r = std.f32.sqrt(0.0f32 - 2.0f32 * std.f32.ln(u0))
+        let ang = 6.2831855f32 * u1
+        ov[j] = r * std.f32.cos(ang)
+        if j + 1u64 < m { ov[j + 1u64] = r * std.f32.sin(ang) }
+        j += 2u64
+    }
+    out
+}
+
+priv fn level(s: u64, i: u64) -> f32 {
+    let h = (s * 2654435761u64 + i * 2246822519u64) & 0xffffffffu64
+    (h.to_f64() / 4294967296.0f64).to_f32()
+}
+
+/// Bend-lab's two_moons normalised to [-1, 1] per axis, interleaved order
+/// (upper0, lower0, upper1, lower1, ...).
+pub fn moons_norm() -> Vec<f32> {
+    let out = Vec.with_capacity(256u64)
+    let pi = 3.141592653589793f64
+    for k in 0..64u64 {
+        let th = pi * (k.to_f64() + 0.5f64) / 64.0f64
+        let c = std.f64.cos(th)
+        let s = std.f64.sin(th)
+        let ux = c.to_f32()
+        let uy = s.to_f32()
+        let lx = (1.0f64 - c).to_f32()
+        let ly = (0.5f64 - s).to_f32()
+        out.push((2.0f32 * ux - 1.0f32) / 3.0f32)
+        out.push((2.0f32 * uy - 0.5f32) / 1.5f32)
+        out.push((2.0f32 * lx - 1.0f32) / 3.0f32)
+        out.push((2.0f32 * ly - 0.5f32) / 1.5f32)
+    }
+    out
+}
+
+/// PyTorch weight `p[out, in]` transposed into bloodTorch's `[in, out]` order:
+/// value(i, j, seed) * 1/sqrt(in - j), matching Bend-lab's `weights(hidden)`.
+priv fn make_w(in_dim: u64, out_dim: u64, seed: u64) -> Vec<f32> {
+    let w = Vec.filled(in_dim * out_dim, 0.0f32)
+    let wv = w.view_of_mut()
+    for j in 0..in_dim {
+        let scale = 1.0f32 / std.f32.sqrt((in_dim - j).to_f32())
+        for i in 0..out_dim {
+            let v = (((3u64 * i + 5u64 * j + seed) % 7u64).to_f32()) * 0.1f32 - 0.2f32
+            wv[j * out_dim + i] = v * scale
+        }
+    }
+    w
+}
+
+priv fn mean_std(xs: [f32], dims: u64) -> (f32, f32, f32, f32) {
+    let n = xs.len() / dims
+    let m0: f64 = 0.0f64
+    let m1: f64 = 0.0f64
+    for r in 0..n {
+        m0 += xs[r * dims].to_f64()
+        m1 += xs[r * dims + 1u64].to_f64()
+    }
+    let mu0 = m0 / n.to_f64()
+    let mu1 = m1 / n.to_f64()
+    let v0: f64 = 0.0f64
+    let v1: f64 = 0.0f64
+    for r in 0..n {
+        let d0 = xs[r * dims].to_f64() - mu0
+        let d1 = xs[r * dims + 1u64].to_f64() - mu1
+        v0 += d0 * d0
+        v1 += d1 * d1
+    }
+    (
+        mu0.to_f32(),
+        mu1.to_f32(),
+        std.f64.sqrt(v0 / n.to_f64()).to_f32(),
+        std.f64.sqrt(v1 / n.to_f64()).to_f32(),
+    )
+}
+
+priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys.IoError } {
+    let data = moons_norm()
+    let tape = torch.Tape.new()
+    let w1 = tape.param(make_w(IN_DIM, HIDDEN, 1u64), [IN_DIM, HIDDEN])?
+    let b1 = tape.param(Vec.filled(HIDDEN, 0.0f32), [HIDDEN])?
+    let w2 = tape.param(make_w(HIDDEN, HIDDEN, 2u64), [HIDDEN, HIDDEN])?
+    let b2 = tape.param(Vec.filled(HIDDEN, 0.0f32), [HIDDEN])?
+    let w3 = tape.param(make_w(HIDDEN, OUT_DIM, 3u64), [HIDDEN, OUT_DIM])?
+    let b3 = tape.param(Vec.filled(OUT_DIM, 0.0f32), [OUT_DIM])?
+    let params = tape.params.clone()
+    let opt = torch.Adam.new(0.003f32)
+    opt.wd = 0.1f32
+    opt.prepare(tape, params.view_of())
+    std.sys.Stdio.write_out("hidden: 128\nsteps: $steps_req\neuler: 32\n")?
+
+    let last_loss: f32 = 0.0f32
+    for s in 0..steps_req {
+        let noise = noise_of(s, NOISE_M)
+        let inp = Vec.filled(N * IN_DIM, 0.0f32)
+        let tgt = Vec.filled(N * OUT_DIM, 0.0f32)
+        let iv = inp.view_of_mut()
+        let tv = tgt.view_of_mut()
+        let nv = noise.view_of()
+        for r in 0..N {
+            let t = level(s, r)
+            let nx = nv[r * 2u64]
+            let ny = nv[r * 2u64 + 1u64]
+            let dx = data[r * 2u64]
+            let dy = data[r * 2u64 + 1u64]
+            iv[r * IN_DIM] = nx * (1.0f32 - t) + dx * t
+            iv[r * IN_DIM + 1u64] = ny * (1.0f32 - t) + dy * t
+            iv[r * IN_DIM + 2u64] = t
+            tv[r * 2u64] = dx - nx
+            tv[r * 2u64 + 1u64] = dy - ny
+        }
+        let xid = tape.leaf(inp, [N, IN_DIM])?
+        let h1 = tape.linear(xid, w1, b1)?
+        let a1 = tape.silu(h1)?
+        let h2 = tape.linear(a1, w2, b2)?
+        let a2 = tape.silu(h2)?
+        let out = tape.linear(a2, w3, b3)?
+        let loss = tape.mse(out, tgt.view_of())?
+        let lv = tape.value_of(loss)[0]
+        last_loss = lv
+        std.sys.Stdio.write_out("loss: ${lv}\n")?
+        tape.backward(loss)?
+        opt.step(mut tape, params.view_of())
+        tape.reset()
+    }
+    std.sys.Stdio.write_out("final_loss: ${last_loss}\n")?
+
+    // Euler sample from noise_of(2000000, 256), 32 steps.
+    let x = noise_of(2000000u64, NOISE_M)
+    let dt = 1.0f32 / 32.0f32
+    for i in 0..32u64 {
+        let t = i.to_f32() / 32.0f32
+        let inp = Vec.filled(N * IN_DIM, 0.0f32)
+        let iv = inp.view_of_mut()
+        let xv = x.view_of()
+        for r in 0..N {
+            iv[r * IN_DIM] = xv[r * 2u64]
+            iv[r * IN_DIM + 1u64] = xv[r * 2u64 + 1u64]
+            iv[r * IN_DIM + 2u64] = t
+        }
+        let xid = tape.leaf(inp, [N, IN_DIM])?
+        let h1 = tape.linear(xid, w1, b1)?
+        let a1 = tape.silu(h1)?
+        let h2 = tape.linear(a1, w2, b2)?
+        let a2 = tape.silu(h2)?
+        let out = tape.linear(a2, w3, b3)?
+        let v = tape.value_of(out).to_vec()
+        let xm = x.view_of_mut()
+        for j in 0..N * OUT_DIM { xm[j] += dt * v[j] }
+        tape.reset()
+    }
+    let (dm0, dm1, ds0, ds1) = mean_std(data.view_of(), OUT_DIM)
+    let (sm0, sm1, ss0, ss1) = mean_std(x.view_of(), OUT_DIM)
+    std.sys.Stdio.write_out("data_mean: $dm0 $dm1\n")?
+    std.sys.Stdio.write_out("data_std: $ds0 $ds1\n")?
+    std.sys.Stdio.write_out("sample_mean: $sm0 $sm1\n")?
+    std.sys.Stdio.write_out("sample_std: $ss0 $ss1\n")?
+    let b = std.bytes.Bytes.with_capacity(16u64 + NOISE_M * 12u64)
+    b.push_str("samples:")
+    for v in x { b.push_byte(32u8); b.push_str(std.text.show(v)) }
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+pub fn main() -> u8 fails { torch.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let steps = if args.len() > 0u64 { std.num.parse_u64(args[0]) ?? 6000u64 } else { 6000u64 }
+        run(steps)?
+    }
+    0
+}
