@@ -334,6 +334,16 @@ launch + sync) it is ~10-17× faster than single-thread Blood CPU and 1.6-7× fa
 than 28-thread `PoolTasks` CPU matmul. Four CUDA tests pass. The local PyTorch wheel
 has no sm_120 kernels, so a PyTorch GPU comparison is pending a cu130+ wheel.
 
+### 5.9b Bend-lab periodic transformer
+
+`demos/periodic_transformer.blood` ports `examples/transformers/periodic/main.bend`
+(embedding [8, 16], RMSNorm, single-head causal attention on 2 × 16 positions,
+projection, RMSNorm, head [16, 8], no residual, AdamW lr 0.01 wd 0, 200 steps on
+periodic 0..7). `scripts/periodic_compare.py` (`results/periodic_compare.txt`):
+first loss 2.3591437 matches Bend's record 2.3591437 and PyTorch 2.3591430;
+gradients worst 0.106 of the BendTorch tolerance; 200-step loss curve max absolute
+delta 3.5e-6; final loss 0.0021144 vs PyTorch 0.0021143; accuracy 1.0 in both.
+
 ### 5.10 Bend-lab looped transformer
 
 `demos/looped_transformer.blood` ports Bend-lab's `examples/looped_transformer`

@@ -93,6 +93,7 @@ python3 scripts/tiny_twin_compare.py              # BendTorch tiny-Llama twin su
 python3 scripts/flow2d_compare.py 6000            # Bend-lab flow-2d twin
 python3 scripts/classical_compare.py              # Bend-lab classical tasks
 python3 scripts/char_lm_compare.py                # generic transformer twin
+python3 scripts/periodic_compare.py               # Bend-lab periodic transformer twin
 python3 scripts/diffusion_digits_compare.py       # Bend-lab diffusion-digits twin
 python3 scripts/report.py                         # results/report.json, index.md, summary.svg
 python3 scripts/make_charts.py                    # regenerate docs/assets/*.svg
@@ -119,6 +120,7 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 | `demos/flow2d.blood` | Bend-lab flow-2d twin: SiLU MLP, moons, Weyl levels, Box-Muller, AdamW, Euler sample |
 | `demos/diffusion_digits.blood` | Bend-lab diffusion-digits twin: 72→64→64→64 SiLU denoiser, DDPM + DDIM sampling |
 | `demos/char_lm.blood` | Generic 2-layer causal char transformer built from the Tape ops |
+| `demos/periodic_transformer.blood` | Bend-lab one-block periodic transformer with grads mode |
 | `demos/cancer_knn.blood`, `demos/wine_pca.blood`, `demos/iris_mlp.blood`, `demos/wine_kmeans.blood`, `demos/cancer_naive_bayes.blood`, `demos/iris_crossval.blood` | Bend-lab classical tasks |
 | `bench/main.blood`, `torch/bench_tests.blood` | matmul, add, cross-entropy, softmax and Adam benchmarks |
 | `reference/` | BendTorch's PyTorch twin scripts (MIT, data path patched) |
@@ -226,6 +228,22 @@ summation over 6497 rows drifts, which is why Bend-lab's own test uses tolerance
 1.0. `iris-crossval` reproduces Bend's xoshiro128** stratified folds and matches
 Bend's seed-42 run; the NumPy record in `results/latest-numpy` came from a
 different trainer/fold snapshot.
+
+## Bend-lab periodic transformer
+
+`demos/periodic_transformer.blood` ports Bend-lab's
+`examples/transformers/periodic/main.bend`: embedding [8, 16], RMSNorm,
+single-head causal attention over 2 sequences of 16 positions, output projection,
+RMSNorm, linear head [16, 8] (no residual, matching the actual Bend example),
+mean cross-entropy, 200 AdamW steps (lr 0.01, wd 0) on the periodic sequence
+0..7. `scripts/periodic_compare.py`:
+
+- first loss **2.3591437** matches Bend-lab's recorded **2.3591437** (PyTorch twin
+  2.3591430);
+- final loss 0.0021144 vs PyTorch 0.0021143, accuracy **1.0** both;
+- gradients on step 0: 1,313 numbers, worst **0.106** of the BendTorch tolerance;
+- 200-step loss curve max |delta| **3.5e-6** (absolute), an honest float32 drift
+  after Adam (`results/periodic_compare.txt`).
 
 ## GPU MNIST MLP training in Blood
 

@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-26T16:55:09.359479+00:00",
+  "generated_at": "2026-12-26T16:58:38.467100+00:00",
   "git": {
-    "commit": "ee53fbb",
+    "commit": "657c87f",
     "branch": "master"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -60,6 +60,14 @@
       "what": "Bend-lab diffusion-digits twin vs NumPy and Bend record",
       "command": "python3 scripts/diffusion_digits_compare.py",
       "last_line": "diffusion-digits twin: PASS"
+    },
+    {
+      "file": "periodic_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab periodic transformer twin vs PyTorch",
+      "command": "python3 scripts/periodic_compare.py",
+      "last_line": "periodic transformer twin: PASS"
     },
     {
       "file": "looped_compare.txt",

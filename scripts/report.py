@@ -32,6 +32,8 @@ EVIDENCE = [
      "Generic 2-layer causal char transformer twin vs PyTorch", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
+    ("periodic_compare.txt", "python3 scripts/periodic_compare.py",
+     "Bend-lab periodic transformer twin vs PyTorch", "PASS"),
     ("looped_compare.txt", "python3 scripts/looped_compare.py --full",
      "Bend-lab looped transformer port: grads, 20 steps, 2000-step plain/looped + eval-all vs PyTorch", "PASS"),
     ("bench_compare.md", "python3 scripts/bench_compare.py",

@@ -1,0 +1,5 @@
+periodic grads: 1313 numbers, 80 bit-identical, worst 0.106 of tolerance
+periodic train 200 losses: max |blood - torch| 3.517e-06 (abs tol 1e-3) PASS
+periodic loss: blood 2.3591437 -> 0.0021144, torch 2.3591430 -> 0.0021143
+periodic final_loss: blood 0.0020965, torch 0.0020965; accuracy blood 1.0, torch 1.0
+periodic transformer twin: PASS

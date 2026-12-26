@@ -1,0 +1,181 @@
+/// One-block causal transformer on the periodic sequence 0..7, a port of Bend-lab's
+/// examples/transformers/periodic/main.bend: embedding [8, 16], RMSNorm, single-head
+/// causal attention (2 sequences of 16 positions, width 16), residual, RMSNorm, linear
+/// head [16, 8], mean cross-entropy, 200 AdamW steps (lr 0.01, wd 0).
+namespace demos.periodic_transformer
+
+priv const V: u64 = 8u64
+priv const D: u64 = 16u64
+priv const T: u64 = 16u64
+priv const B: u64 = 2u64
+priv const R: u64 = 32u64
+priv const EPS: f32 = 1e-5f32
+
+pub struct PeriodicModel {
+    pub tape: torch.Tape
+    pub params: Vec<u64>
+    pub emb: u64
+    pub ln1: u64
+    pub wq: u64
+    pub wk: u64
+    pub wv: u64
+    pub wo: u64
+    pub lnf: u64
+    pub head: u64
+}
+
+priv fn value(i: u64, j: u64, seed: u64) -> f32 {
+    (((3u64 * i + 5u64 * j + seed) % 7u64).to_f32()) * 0.1f32 - 0.2f32
+}
+
+priv fn init_matrix(rows: u64, cols: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(rows * cols)
+    for i in 0..rows {
+        for j in 0..cols { out.push(value(i, j, seed)) }
+    }
+    out
+}
+
+/// Bend stores linear weights as [out, in]; bloodTorch wants [in, out].
+priv fn init_weight(in_dim: u64, out_dim: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.filled(in_dim * out_dim, 0.0f32)
+    let ov = out.view_of_mut()
+    for i in 0..out_dim {
+        for j in 0..in_dim {
+            ov[j * out_dim + i] = value(i, j, seed)
+        }
+    }
+    out
+}
+
+pub fn PeriodicModel.new() -> PeriodicModel fails { torch.Error } {
+    let tape = torch.Tape.new()
+    let emb = tape.param(init_matrix(V, D, 1u64), [V, D])?
+    let ln1 = tape.param(Vec.filled(D, 1.0f32), [D])?
+    let wq = tape.param(init_weight(D, D, 2u64), [D, D])?
+    let wk = tape.param(init_weight(D, D, 3u64), [D, D])?
+    let wv = tape.param(init_weight(D, D, 4u64), [D, D])?
+    let wo = tape.param(init_weight(D, D, 5u64), [D, D])?
+    let lnf = tape.param(Vec.filled(D, 1.0f32), [D])?
+    let head = tape.param(init_weight(D, V, 6u64), [D, V])?
+    let params = tape.params.clone()
+    PeriodicModel { tape, params, emb, ln1, wq, wk, wv, wo, lnf, head }
+}
+
+pub fn PeriodicModel.loss(mut lm: PeriodicModel, x: [u64], y: [u64]) -> u64 fails { torch.Error } {
+    let h0 = lm.tape.embedding(lm.emb, x)?
+    let n1 = lm.tape.rms_norm(h0, lm.ln1, EPS)?
+    let q = lm.tape.linear_nb(n1, lm.wq)?
+    let k = lm.tape.linear_nb(n1, lm.wk)?
+    let v = lm.tape.linear_nb(n1, lm.wv)?
+    let att = lm.tape.attention(q, k, v, B, T, 1u64)?
+    let proj = lm.tape.linear_nb(att, lm.wo)?
+    let nf = lm.tape.rms_norm(proj, lm.lnf, EPS)?
+    let logits = lm.tape.linear_nb(nf, lm.head)?
+    lm.tape.cross_entropy(logits, y)?
+}
+
+pub fn accuracy(lm: PeriodicModel, logits: [f32], y: [u64]) -> f64 {
+    let correct: u64 = 0
+    for r in 0..R {
+        let base = r * V
+        let best: u64 = 0
+        let bestv = logits[base]
+        for c in 1..V {
+            let v = logits[base + c]
+            if v > bestv {
+                bestv = v
+                best = c
+            }
+        }
+        if best == y[r] { correct += 1 }
+    }
+    correct.to_f64() / R.to_f64()
+}
+
+pub fn run_train() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+    let lm = PeriodicModel.new()?
+    let x = Vec.with_capacity(R)
+    let y = Vec.with_capacity(R)
+    for i in 0..R {
+        x.push(i % V)
+        y.push((i + 1u64) % V)
+    }
+    let opt = torch.Adam.new(0.01f32)
+    opt.wd = 0.0f32
+    opt.prepare(lm.tape, lm.params.view_of())
+    for _ in 0..200u64 {
+        let loss = lm.loss(x.view_of(), y.view_of())?
+        let lv = lm.tape.value_of(loss)[0]
+        std.sys.Stdio.write_out("loss: ${lv}\n")?
+        lm.tape.backward(loss)?
+        opt.step(mut lm.tape, lm.params.view_of())
+        lm.tape.reset()
+    }
+    // Final forward for final_loss and accuracy.
+    let loss = lm.loss(x.view_of(), y.view_of())?
+    let final_loss = lm.tape.value_of(loss)[0]
+    let h0 = lm.tape.embedding(lm.emb, x.view_of())?
+    let n1 = lm.tape.rms_norm(h0, lm.ln1, EPS)?
+    let q = lm.tape.linear_nb(n1, lm.wq)?
+    let k = lm.tape.linear_nb(n1, lm.wk)?
+    let v = lm.tape.linear_nb(n1, lm.wv)?
+    let att = lm.tape.attention(q, k, v, B, T, 1u64)?
+    let proj = lm.tape.linear_nb(att, lm.wo)?
+    let nf = lm.tape.rms_norm(proj, lm.lnf, EPS)?
+    let lg = lm.tape.linear_nb(nf, lm.head)?
+    let lgv = lm.tape.value_of(lg).to_vec()
+    let acc = accuracy(lm, lgv.view_of(), y.view_of())
+    std.sys.Stdio.write_out("final_loss: ${final_loss}\n")?
+    std.sys.Stdio.write_out("accuracy: ${acc}\n")?
+    0
+}
+
+priv fn print_bits_line(name: str, vals: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(16u64 + vals.len() * 11u64)
+    b.push_str(name)
+    for v in vals {
+        b.push_byte(32u8)
+        b.push_u64(v.to_bits().to_u64())
+    }
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+pub fn run_grads() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+    let lm = PeriodicModel.new()?
+    let x = Vec.with_capacity(R)
+    let y = Vec.with_capacity(R)
+    for i in 0..R {
+        x.push(i % V)
+        y.push((i + 1u64) % V)
+    }
+    let loss = lm.loss(x.view_of(), y.view_of())?
+    let lv = lm.tape.value_of(loss)[0]
+    print_bits_line("loss", [lv])?
+    lm.tape.backward(loss)?
+    print_bits_line("grad.emb", lm.tape.grad_of(lm.emb))?
+    print_bits_line("grad.ln1", lm.tape.grad_of(lm.ln1))?
+    print_bits_line("grad.wq", lm.tape.grad_of(lm.wq))?
+    print_bits_line("grad.wk", lm.tape.grad_of(lm.wk))?
+    print_bits_line("grad.wv", lm.tape.grad_of(lm.wv))?
+    print_bits_line("grad.wo", lm.tape.grad_of(lm.wo))?
+    print_bits_line("grad.lnf", lm.tape.grad_of(lm.lnf))?
+    print_bits_line("grad.head", lm.tape.grad_of(lm.head))?
+    0
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, torch.Error } {
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0] == "grads" {
+        return run_grads()?
+    }
+    run_train()?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}
