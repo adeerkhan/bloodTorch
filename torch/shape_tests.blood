@@ -225,3 +225,13 @@ test "shapes that do not fit are refused" {
         assert wrong == .Err(torch.Error.NotMatrix)
     }
 }
+
+test "a constant gets no gradient, whatever it goes through" {
+    let t = torch.Tape.new()
+    let x = t.constant(pattern(24, 0), [2, 3, 4])?
+    for layer in ["mean", "sum middle", "flatten", "permute", "narrow"] {
+        let y = build(layer, mut t, [x])?
+        t.backward(y)?
+        assert t.grad_of(x).len() == 0
+    }
+}

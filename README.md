@@ -44,7 +44,7 @@ different set of trade-offs from the Python + C++/CUDA stack:
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~4.1k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 83 tests include finite-difference
+  `blood test` run in about a second warm; 92 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -76,7 +76,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 83 tests (72 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 92 tests (81 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -136,7 +136,9 @@ To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?
 | Path | What it is |
 |---|---|
 | `torch/tensor.blood` | row-major `f32` `Tensor`, elementwise ops, packed/tiled `f32x8` matmul, softmax cross-entropy, parallel matmul |
-| `torch/autograd.blood` | reverse-mode tape: `Add`, `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`, `RowBias`, `Attention`; `Add` and `Mul` broadcast as PyTorch does; constant inputs, which take no gradient; sequential + parallel backward; `linear_par` |
+| `torch/autograd.blood` | reverse-mode tape: `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `RowBias`, `Attention`; `Matmul` also takes equal stacks of matrices; constant inputs, which take no gradient; sequential + parallel backward; `linear_par` |
+| `torch/elementwise.blood` | `add`, `sub`, `mul`, `div` with PyTorch's broadcasting, for tensors of any rank, 0 included |
+| `torch/axes.blood` | `sum`, `mean`, `sum_axis`, `mean_axis`, `reshape`, `flatten`, `permute`, `swap_axes`, `transpose`, `narrow`, `cat` |
 | `torch/activation.blood` | `Sigmoid`, tanh-form `GELU`, `LogSoftmax`, `NLL`, and `Dropout` with a mask that depends only on seed and step |
 | `torch/norm.blood` | `GroupNorm`, `InstanceNorm` (a group per channel) and `BatchNorm` with running statistics |
 | `torch/conv.blood` | `Conv1d`, `Conv2d`, transposed `Conv1d` with stride, padding, dilation and groups; `MaxPool2d` |
@@ -181,7 +183,7 @@ and checks them with BendTorch's tolerance
 | BendTorch tiny Llama (`demos/tiny_llama.blood`) | grads on batch 0; 20 AdamW steps vs f32/f64; greedy generation; save 30 + resume 20 vs train 50 | **PASS** — grads 22,753 numbers, 4,193 bit-identical, worst 0.013 of tolerance; train-20 worst 0.923 (f32) / 0.862 (f64); generation 64/64 same ids; checkpoint 273,032 bytes resumed equals 50 steps bit-for-bit (`results/bendtorch_tiny_twin.txt`) |
 | Bend-lab flow-2d (`demos/flow2d.blood`) | 6000 AdamW steps train+Euler sample vs PyTorch twin and Bend-lab record (`results/bend_lab_flow2d_run.json`) | **PASS** — first loss delta 1.0e-8 vs torch, final 0.835964 vs torch 0.835968 vs record 0.835969, all 7 gates vs both; 6000-step curve max delta 0.0008; Blood train+sample 1.98 s vs PyTorch train 4.67 s (`results/flow2d_compare.txt`) |
 | Bend-lab classical (`demos/{cancer_knn,wine_pca,iris_mlp}.blood`) | cancer 3-NN accuracy; wine PCA explained variance; iris 4→8→3 MLP | **PASS** — cancer `0.978102189781` = NumPy = Bend-lab; wine PCA `0.275442604414` = both; iris accuracy `0.986667` = NumPy, `0.973333` Bend-lab (within 0.06 gate), loss `1.0798371 → 0.0421533` (`results/classical_compare.txt`) |
-| Every other layer (`demos/layers_twin.blood`) | 2,350 cases over 10 seeds: activations, losses, dropout, broadcasting, norms, convolutions, pooling, attention, RoPE, adaLN, AdaIN; forward and every gradient, sequential and parallel | **PASS** — 488,113 numbers, worst 0.939 of tolerance (`results/layers_compare.txt`) |
+| Every other layer (`demos/layers_twin.blood`) | 4,188 cases over 10 seeds: arithmetic with broadcasting, sums and moves along axes, stacked matmul, activations, losses, dropout, norms, convolutions, pooling, attention, RoPE, adaLN, AdaIN; forward and every gradient, sequential and parallel | **PASS** — 4,881,776 numbers, worst 0.939 of tolerance (`results/layers_compare.txt`) |
 | Generic char transformer (`demos/char_lm.blood`) | 2-layer transformer (65 vocab, d=32, 2 heads, T=16, B=4, FF=64) built from Tape ops; grads and 20 AdamW steps vs PyTorch twin with same init/batches | **PASS** — grads 25,602 numbers, 3,837 bit-identical, worst 0.031 of tolerance; 20 losses worst 0.012; loss `4.149003 → 3.677403` vs torch `4.149003 → 3.677403`; 30 steps, a checkpoint and 20 more in a new process equal 50 steps bit-for-bit (`results/char_lm_compare.txt`) |
 | BendTorch small models (`demos/mlp_twin.blood`) | 7-6-3 MLP and Linear(4→2): SGD, momentum, Adam, Adam with L2 decay and AdamW over 12 seeds; accumulation; clipping; learning-rate plans; resume | **PASS** — 27,651 numbers, worst 0.089 of tolerance; four batches of 5 rows match one of 20 within 1.2e-7; one batch gives a whole step's bits (`results/mlp_compare.txt`) |
 | Bend-lab diffusion-digits (`demos/diffusion_digits.blood`) | optdigits first 1024 rows, 72→64→64→64 SiLU, 3000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — `data_mean` exact; first loss 1.0038942 vs 1.0038943 (rel 1.3e-7, gate 1e-4); final 0.0130414 vs NumPy 0.0444931 / Bend 0.0416787 (not gated: one rounding step in the starting weights moves it between 0.01 and 0.07, see `docs/parity.md` F12); sample mean/std 0.3792/0.3520 vs NumPy 0.3807/0.3594 / Bend 0.3846/0.3549; Blood 8.7 s train vs NumPy 23.3 s (`results/diffusion_digits_compare.txt`) |
@@ -419,12 +421,13 @@ path, from 0.8 million multiply-adds up.
 Working: tensors, SIMD matmul, full transformer op set in the Tape (including
 RMSNorm, RoPE, LinearNB, GatherRows, Softmax/SoftmaxCausal, LayerNorm, GELU,
 Embedding, Transpose, RowBias, causal or full Attention with shared key/value heads,
-2D RoPE), convolutions, max pooling, group/instance/batch norm, dropout, Adam/AdamW/SGD+momentum,
+2D RoPE), arithmetic with broadcasting, sums and means along axes, permute, narrow,
+concatenate and stacked matmul, convolutions, max pooling, group/instance/batch norm, dropout, Adam/AdamW/SGD+momentum,
 a `Trainer` with accumulation, clipping, schedules and checkpoints,
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 83 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 92 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free

@@ -492,17 +492,29 @@ pub fn transpose_f32(a: [f32], mut out: [f32], m: u64, n: u64)
 
 /// `out[j * out_step + i] = a[i * a_step + j]` for `i < m` and `j < n`. Works in 8 x 8 blocks: a whole row
 /// at a time would write each number to another cache line, and for 1024 rows all of them to the same few
-/// places in the cache.
-@inline
+/// places in the cache. A whole block is turned in a small square first, which takes half the time.
 priv fn transpose_steps(a: [f32], a_step: u64, mut out: [f32], out_step: u64, m: u64, n: u64) {
+    let square: [f32; 64] = [0.0f32; 64]
     let top: u64 = 0
     while top < m {
         let bottom = std.num.min(top + 8, m)
         let left: u64 = 0
         while left < n {
             let right = std.num.min(left + 8, n)
-            for i in top..bottom {
-                for j in left..right { out[j * out_step + i] = a[i * a_step + j] }
+            if bottom - top == 8 && right - left == 8 {
+                for i in 0..8u64 {
+                    let from = (top + i) * a_step + left
+                    let row = a[from..from + 8]
+                    for j in 0..8u64 { square[j * 8 + i] = row[j] }
+                }
+                for j in 0..8u64 {
+                    let to = (left + j) * out_step + top
+                    std.slice.copy_from(mut out[to..to + 8], square[j * 8..j * 8 + 8])
+                }
+            } else {
+                for i in top..bottom {
+                    for j in left..right { out[j * out_step + i] = a[i * a_step + j] }
+                }
             }
             left = right
         }

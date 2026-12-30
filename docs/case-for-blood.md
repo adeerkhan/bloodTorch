@@ -28,7 +28,7 @@ Blood, and comparing it with PyTorch / NumPy on the same machine.
 | ML-adjacent packages | `pkg/kmeans` (SIMD + tasks), `pkg/gguf` (zero-copy GGUF header/tensor table), `pkg/arrow`, `pkg/parquet`, `pkg/csv`, `pkg/image`, `pkg/math`, `pkg/uint`, `pkg/rational`, `pkg/decimal` | No tensor, autograd, optimizer, tokenizer, or NN package |
 | GPU | `pkg/gpu` is a pure-Blood host primitive layer (layout, lease tracker, ring, cache, handles, service contract) with a simulator | No compute backend in-tree; rendering drivers live in `pkg/ui`; CUDA/cuBLAS reachable through `extern service` FFI (`libcuda.so.1` exists here) |
 | FFI / interop | `extern service`, `@export`/`@c_fn`, C headers via `abi.C`, staticlib/cdylib, WebAssembly targets | Can bind OpenBLAS, CUDA, tokenizers, or run in a browser |
-| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 83 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
+| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 92 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
 | Build / inner loop | `blood check` ~1 s warm, `blood test` ~1 s warm (cached), `blood bench`, `blood profile`, PGO/LTO flags | Fast iteration on kernels and tests |
 
 Summary: Blood has the **systems primitives** an ML runtime needs (numerics,
@@ -43,12 +43,13 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   16-column panels, `a` rows are sliced once per row tile, and the loop is
   `jt`-outer so each packed panel stays hot in L1/L2. A `PoolTasks` row-chunked
   parallel matmul packs `b` once before workers start.
-- `torch/autograd.blood`: tape of nodes with values/shapes/grads; ops `Add`,
-  `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`,
-  `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`,
+- `torch/autograd.blood`: tape of nodes with values/shapes/grads; ops `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`,
+  `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`,
   `RowBias`, `Attention`; persistent parameter leaves + `reset()` truncating
   per-batch graph nodes; sequential and parallel (`backward_par`) backward passes;
   `linear_par`.
+- `torch/elementwise.blood`, `torch/axes.blood`: add, subtract, multiply and divide with
+  PyTorch's broadcasting; sums and means, reshape, permute, narrow and concatenate.
 - `torch/activation.blood`, `torch/norm.blood`, `torch/conv.blood`: sigmoid, tanh-form
   GELU, log-softmax, NLL and reproducible dropout; group, instance and batch norm;
   1D and 2D convolutions, the transposed 1D one, and max pooling.
@@ -77,7 +78,7 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `scripts/make_charts.py` builds the README SVGs; `scripts/fetch_mnist.sh`.
 - `docs/case-for-blood.md`, `README.md`, `docs/assets/*.svg`, `results/*.md`.
 
-83 tests pass (72 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
+92 tests pass (81 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
 has no `unsafe` and no FFI; `cuda/` is the FFI boundary and uses `std.Unsafe` only
 for the host kernel-argument array. Parallel and sequential training produce
 bitwise-identical loss and accuracy (row chunks preserve every output element's
@@ -536,7 +537,7 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
    GFLOP/s; earlier run 815 vs 802) and is faster on Adam (0.049 vs 0.263 ms) and
    elementwise add (0.353 vs 0.408 ms).
 4. **Fast feedback and strong tooling built in.** Warm `blood check`/`blood
-   test` ~1 s, 83 tests with finite-difference gradient checks, `@budget`
+   test` ~1 s, 92 tests with finite-difference gradient checks, `@budget`
    allocation budgets, service mocking via `provide`, property/model checking
    (`pkg/verify`), incremental store, `blood bench`/`profile`, PGO/LTO flags.
 5. **A path to everything else.** `extern service` FFI reaches OpenBLAS/CUDA;

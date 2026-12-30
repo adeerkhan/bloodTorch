@@ -1,7 +1,8 @@
 act: 620 cases, 31110 numbers, 26685 with PyTorch's bits, worst 0.243 of the tolerance
-shape: 440 cases, 70970 numbers, 65339 with PyTorch's bits, worst 0.426 of the tolerance
+shape: 440 cases, 70970 numbers, 65182 with PyTorch's bits, worst 0.426 of the tolerance
 norm: 280 cases, 51940 numbers, 24777 with PyTorch's bits, worst 0.939 of the tolerance
 conv: 780 cases, 252193 numbers, 142641 with PyTorch's bits, worst 0.858 of the tolerance
 attn: 200 cases, 78240 numbers, 44465 with PyTorch's bits, worst 0.275 of the tolerance
-ada: 30 cases, 3660 numbers, 1555 with PyTorch's bits, worst 0.503 of the tolerance
+ada: 30 cases, 3660 numbers, 1405 with PyTorch's bits, worst 0.566 of the tolerance
+tensor: 1838 cases, 4393663 numbers, 4371777 with PyTorch's bits, worst 0.745 of the tolerance
 layers twin: PASS
