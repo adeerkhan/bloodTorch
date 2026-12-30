@@ -1,0 +1,143 @@
+/// The layers beyond the first Tape: PyTorch's numbers for small inputs, finite differences for every
+/// gradient, and refused arguments. `scripts/layers_compare.py` compares them with PyTorch at length.
+namespace torch.tests
+
+priv const INF: f32 = std.f32.INFINITY
+
+/// Fixed numbers between -1.5 and 1.5 that differ from their neighbours.
+priv fn pattern(n: u64, from: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in from..from + n { out.push(((i * 37 + i * i * 11) % 101).to_f32() / 33.0f32 - 1.5f32) }
+    out
+}
+
+/// The layer under test, by name: adds it to the tape and returns its output.
+priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Error } {
+    match layer {
+        "sigmoid" => t.sigmoid(x[0])?,
+        "gelu_tanh" => t.gelu_tanh(x[0])?,
+        "log_softmax" => t.log_softmax(x[0])?,
+        "nll" => t.nll(x[0], [2, 0, 1])?,
+        "dropout" => t.dropout(x[0], 0.4f32, 3, 5)?,
+        _ => fail torch.Error.BadConfig,
+    }
+}
+
+/// `sum(y * w)` for fixed weights `w`.
+priv fn weighted(layer: str, data: [Vec<f32>], shapes: [Vec<u64>]) -> f64 fails { torch.Error } {
+    let t = torch.Tape.new()
+    let x: Vec<u64> = []
+    for i in 0..data.len() { x.push(t.leaf(data[i].clone(), shapes[i].clone())?) }
+    let y = build(layer, mut t, x.view_of())?
+    let w = pattern(t.value_of(y).len(), 7)
+    let sum: f64 = 0.0
+    for i in 0..w.len() { sum += t.value_of(y)[i].to_f64() * w[i].to_f64() }
+    sum
+}
+
+/// Every input's gradient must match central differences, and `backward_par` must give the same bits.
+priv fn check_gradients(layer: str, data: [Vec<f32>], shapes: [Vec<u64>]) needs { std.tasks.Tasks } fails { torch.Error } {
+    let grads: Vec<Vec<f32>> = []
+    for par in [false, true] {
+        let t = torch.Tape.new()
+        let x: Vec<u64> = []
+        for i in 0..data.len() { x.push(t.leaf(data[i].clone(), shapes[i].clone())?) }
+        let y = build(layer, mut t, x.view_of())?
+        let w = t.leaf(pattern(t.value_of(y).len(), 7), t.shape_of(y).to_vec())?
+        let root = t.mul(y, w)?
+        if par { t.backward_par(root)? } else { t.backward(root)? }
+        for i in 0..x.len() {
+            if par { assert same_bits(grads[i].view_of(), t.grad_of(x[i])) } else { grads.push(t.grad_of(x[i]).to_vec()) }
+        }
+    }
+    let wrong: Vec<str> = []
+    let eps = 1.0f32 / 128.0f32
+    for i in 0..data.len() {
+        for j in 0..data[i].len() {
+            let (up, down) = (data.to_vec(), data.to_vec())
+            up[i][j] += eps
+            down[i][j] -= eps
+            let want = (weighted(layer, up.view_of(), shapes)? - weighted(layer, down.view_of(), shapes)?) / (2.0 * eps.to_f64())
+            let got = grads[i][j].to_f64()
+            if !(std.f64.abs(got - want) < 3e-3 * (1.0 + std.f64.abs(want))) {
+                wrong.push("$layer, input $i number $j: gradient $got, differences give $want")
+            }
+        }
+    }
+    assert wrong == []
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
+priv fn near(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if !(std.f32.abs(got[i] - want[i]) <= 1e-6f32 + 1e-5f32 * std.f32.abs(want[i])) { return false }
+    }
+    true
+}
+
+test "sigmoid, tanh GELU, log-softmax, NLL and dropout: gradients" {
+    // 33 numbers cover whole vectors and a remainder
+    for shape in [[3u64, 11u64], [3, 3]] {
+        let x = pattern(shape[0] * shape[1], 0)
+        for layer in ["sigmoid", "gelu_tanh", "log_softmax", "nll", "dropout"] {
+            provide { std.tasks.PoolTasks } { check_gradients(layer, [x.clone()], [shape.to_vec()])? }
+        }
+    }
+}
+
+test "sigmoid, tanh GELU, log-softmax and NLL: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let x = t.leaf([1.0f32, -2.0f32, 0.5f32, 3.0f32, 3.0f32, -1.0f32], [2, 3])?
+    let s = t.sigmoid(x)?
+    assert near(t.value_of(s), [0.731058598f32, 0.119202919f32, 0.622459352f32, 0.952574134f32, 0.952574134f32, 0.268941432f32])
+    let g = t.gelu_tanh(x)?
+    assert near(t.value_of(g), [0.841192007f32, -0.0454022884f32, 0.345714003f32, 2.99636269f32, 2.99636269f32, -0.158807993f32])
+    let l = t.log_softmax(x)?
+    assert near(t.value_of(l), [-0.504596889f32, -3.50459695f32, -1.00459695f32, -0.702263296f32, -0.702263296f32, -4.70226336f32])
+    let loss = t.nll(l, [2, 0])?
+    let direct = t.cross_entropy(x, [2, 0])?
+    assert near(t.value_of(loss), [0.85343015f32]) && near(t.value_of(direct), [0.85343015f32])
+    assert t.shape_of(loss).to_vec() == [1]
+}
+
+test "ReLU keeps NaN" {
+    let t = torch.Tape.new()
+    let x = t.leaf([NAN, -1.0f32, 2.0f32, -INF, INF], [5])?
+    let y = t.relu(x)?
+    let v = t.value_of(y)
+    assert v[0] != v[0] && v[1] == 0.0f32 && v[2] == 2.0f32 && v[3] == 0.0f32 && v[4] == INF
+    let plain = torch.Tensor.from_data([NAN, -1.0f32], [2])?.relu()
+    assert plain.data[0] != plain.data[0] && plain.data[1] == 0.0f32
+}
+
+test "dropout: BendTorch's mask, new for every step, and refused probabilities" {
+    let mask = torch.dropout_mask(12, 0.4f32, 3, 5)
+    let kept = [true, true, true, false, true, false, true, true, false, false, false, true]
+    for i in 0..12 { assert mask[i] == if kept[i] { 1.0f32 / (1.0f32 - 0.4f32) } else { 0.0f32 } }
+    assert torch.dropout_mask(12, 0.4f32, 3, 6) != mask && torch.dropout_mask(12, 0.4f32, 4, 5) != mask
+    let dropped: u64 = 0
+    for x in torch.dropout_mask(100000, 0.3f32, 1, 1) { if x == 0.0f32 { dropped += 1 } }
+    assert dropped > 29500 && dropped < 30500
+    let t = torch.Tape.new()
+    let x = t.leaf([1.0f32, 2.0f32], [2])?
+    for p in [-0.1f32, 1.1f32, NAN] { assert (try t.dropout(x, p, 1, 1)) == .Err(torch.Error.BadConfig) }
+}
+
+test "log-softmax and NLL refuse wrong shapes and labels" {
+    let t = torch.Tape.new()
+    let flat = t.leaf([1.0f32, 2.0f32], [2])?
+    let x = t.leaf([1.0f32, 2.0f32], [1, 2])?
+    assert (try t.log_softmax(flat)) == .Err(torch.Error.NotMatrix)
+    assert (try t.log_softmax(99)) == .Err(torch.Error.BadShape)
+    assert (try t.nll(flat, [0])) == .Err(torch.Error.NotMatrix)
+    assert (try t.nll(x, [2])) == .Err(torch.Error.BadTarget)
+    assert (try t.nll(x, [0, 0])) == .Err(torch.Error.ShapeMismatch)
+}

@@ -1,0 +1,134 @@
+/// Sigmoid, the tanh form of GELU, log-softmax with its loss, and dropout.
+namespace torch
+
+/// `sqrt(8 / pi)` and the cubic weight in GELU's tanh form.
+priv const GELU_SLOPE: f32 = 1.5957691216057308f32
+priv const GELU_CUBIC: f32 = 0.044715f32
+
+/// `1 / (1 + e^-x)`.
+pub fn Tape.sigmoid(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let out = Vec.filled(t.nodes[a].value.len(), 0.0f32)
+    sigmoid_into(t.nodes[a].value.view_of(), mut out.view_of_mut())
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Sigmoid, a, value: out, shape })
+    id
+}
+
+priv fn sigmoid_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let g = t.nodes[idx].grad.view_of()
+    let y = t.nodes[idx].value.view_of()
+    let dx = Vec.filled(g.len(), 0.0f32)
+    for i in 0..g.len() { dx[i] = g[i] * (1.0f32 - y[i]) * y[i] }
+    accum_grad(mut t, a, dx)
+}
+
+/// PyTorch's `gelu(x, approximate="tanh")`: `x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 x^3)))`.
+/// As `(1 + tanh(u)) / 2` is `sigmoid(2u)`, this is `x * sigmoid(..)`. Saves the sigmoid.
+pub fn Tape.gelu_tanh(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let x = t.nodes[a].value.view_of()
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() { out[i] = GELU_SLOPE * (x[i] + GELU_CUBIC * x[i] * x[i] * x[i]) }
+    let gate = Vec.filled(x.len(), 0.0f32)
+    sigmoid_into(out.view_of(), mut gate.view_of_mut())
+    mul_into(x, gate.view_of(), mut out.view_of_mut())
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .GELUTanh, a, value: out, shape, saved: gate })
+    id
+}
+
+priv fn gelu_tanh_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let g = t.nodes[idx].grad.view_of()
+    let x = t.nodes[a].value.view_of()
+    let gate = t.nodes[idx].saved.view_of()
+    let dx = Vec.filled(g.len(), 0.0f32)
+    for i in 0..g.len() {
+        let slope = GELU_SLOPE * (1.0f32 + 3.0f32 * GELU_CUBIC * x[i] * x[i])
+        dx[i] = g[i] * (gate[i] + x[i] * (gate[i] * (1.0f32 - gate[i]) * slope))
+    }
+    accum_grad(mut t, a, dx)
+}
+
+/// Row-wise `ln(softmax(x))` over `[rows, cols]`. Saves the probabilities.
+pub fn Tape.log_softmax(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    if rows == 0 || cols == 0 { fail Error.ZeroDim }
+    let probs = Vec.filled(rows * cols, 0.0f32)
+    let out = Vec.filled(rows * cols, 0.0f32)
+    for r in 0..rows {
+        let x = t.nodes[a].value[r * cols..(r + 1) * cols]
+        let (high, sum) = softmax_row(x, mut probs[r * cols..(r + 1) * cols])
+        let log_sum = std.f32.ln(sum)
+        for c in 0..cols { out[r * cols + c] = x[c] - high - log_sum }
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .LogSoftmax, a, value: out, shape: [rows, cols], saved: probs })
+    id
+}
+
+priv fn log_softmax_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let cols = t.nodes[idx].shape[1]
+    let g = t.nodes[idx].grad.view_of()
+    let p = t.nodes[idx].saved.view_of()
+    let dx = Vec.filled(g.len(), 0.0f32)
+    for r in 0..t.nodes[idx].shape[0] {
+        let total: f32 = 0.0f32
+        for i in r * cols..(r + 1) * cols { total += g[i] }
+        for i in r * cols..(r + 1) * cols { dx[i] = g[i] - p[i] * total }
+    }
+    accum_grad(mut t, a, dx)
+}
+
+/// Mean negative log-likelihood of `targets[rows]` under log-probabilities `logp[rows, cols]`, as a
+/// `[1]` node. After [[Tape.log_softmax]] this is [[Tape.cross_entropy]] in two steps.
+pub fn Tape.nll(mut t: Tape, logp: u64, targets: [u64]) -> u64 fails { Error } {
+    if logp >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[logp].shape.len() != 2 { fail Error.NotMatrix }
+    let rows = t.nodes[logp].shape[0]
+    let cols = t.nodes[logp].shape[1]
+    if targets.len() != rows { fail Error.ShapeMismatch }
+    if rows == 0 || cols == 0 { fail Error.ZeroDim }
+    let total: f64 = 0.0
+    for r in 0..rows {
+        if targets[r] >= cols { fail Error.BadTarget }
+        total -= t.nodes[logp].value[r * cols + targets[r]].to_f64()
+    }
+    let loss = (total / rows.to_f64()).to_f32()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .NLL, a: logp, value: [loss], shape: [1], targets: targets.to_vec() })
+    id
+}
+
+priv fn nll_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let rows = t.nodes[a].shape[0]
+    let cols = t.nodes[a].shape[1]
+    let each = -t.nodes[idx].grad[0] / rows.to_f32()
+    let dx = Vec.filled(rows * cols, 0.0f32)
+    for r in 0..rows { dx[r * cols + t.nodes[idx].targets[r]] = each }
+    accum_grad(mut t, a, dx)
+}
+
+/// Zeroes each number with probability `p` and multiplies the rest by `1 / (1 - p)`. The choice depends
+/// only on `seed` and `step`: use one seed per layer and count the steps. Leave the layer out when
+/// evaluating a model. Fails with `BadConfig` when `p` is outside `[0, 1]`.
+pub fn Tape.dropout(mut t: Tape, a: u64, p: f32, seed: u32, step: u32) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if !(p >= 0.0f32 && p <= 1.0f32) { fail Error.BadConfig }
+    let mask = dropout_mask(t.nodes[a].value.len(), p, seed, step)
+    let out = Vec.filled(mask.len(), 0.0f32)
+    mul_into(t.nodes[a].value.view_of(), mask.view_of(), mut out.view_of_mut())
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Dropout, a, value: out, shape, saved: mask })
+    id
+}

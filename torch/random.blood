@@ -12,6 +12,28 @@ pub fn mix32(z: u32) -> u32 {
     (e ^ (e >> 16u64)).to_u32()
 }
 
+/// Chris Wellons's `lowbias32` finalizer, which BendTorch's dropout uses.
+priv fn lowbias32(z: u32) -> u32 {
+    let a = (z ^ (z >> 16u32)).wrapping_mul(2146121005u32)
+    let b = (a ^ (a >> 15u32)).wrapping_mul(2221713035u32)
+    b ^ (b >> 16u32)
+}
+
+/// `n` dropout factors: 0 with probability `p`, and `1 / (1 - p)` otherwise. The same `seed` and `step`
+/// always give the same factors, and they are BendTorch's, bit for bit.
+pub fn dropout_mask(n: u64, p: f32, seed: u32, step: u32) -> Vec<f32> {
+    let key = lowbias32(seed ^ lowbias32(step))
+    let keep = 1.0f32 / (1.0f32 - p)
+    let out = Vec.filled(n, 0.0f32)
+    let i: u32 = 0
+    for x in mut out {
+        let u = (lowbias32(key.wrapping_add(i)) >> 8u32).to_f32() / 16777216.0f32
+        x = if u < p { 0.0f32 } else { keep }
+        i = i.wrapping_add(1u32)
+    }
+    out
+}
+
 /// Uniform in `(0, 1]` at counter index `i` for stream `s`.
 pub fn uniform_at(s: u64, i: u64) -> f32 {
     let k = (s * 2654435769u64) & 0xffffffffu64

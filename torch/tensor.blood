@@ -174,13 +174,14 @@ pub fn Tensor.scale(t: Tensor, alpha: f32) -> Tensor {
     out
 }
 
+/// `max(x, 0)`. NaN stays NaN.
 pub fn Tensor.relu(t: Tensor) -> Tensor {
     let out = Tensor.zeros(t.shape.clone())
     let iv = t.data.view_of()
     let ov = out.data.view_of_mut()
     let i: u64 = 0
     while i < iv.len() {
-        ov[i] = if iv[i] > 0.0f32 { iv[i] } else { 0.0f32 }
+        ov[i] = if iv[i] < 0.0f32 { 0.0f32 } else { iv[i] }
         i += 1
     }
     out

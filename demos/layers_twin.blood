@@ -1,0 +1,139 @@
+/// Runs every Tape layer on inputs from `scripts/layers_compare.py`, which does the same in PyTorch.
+///
+///   layers_twin CASES OUT
+///
+/// CASES is a count and then that many cases: the layer's name, integer settings, float settings, row
+/// numbers, and tensors (rank, dimensions, numbers). The last tensor is the gradient of the output,
+/// unless the layer is a loss. OUT gets, for each case, a count and then the output, the gradient of each
+/// input and any extra results, each as a length and its numbers. Everything is little-endian, 4 bytes.
+///
+/// Each case runs through `backward` and again through `backward_par`, which must give the same bits.
+namespace demos.layers_twin
+
+priv struct Case {
+    op: str
+    ints: Vec<u64>
+    nums: Vec<f32>
+    ids: Vec<u64>
+    shapes: Vec<Vec<u64>>
+    data: Vec<Vec<f32>>
+}
+
+priv fn word(bytes: [u8], mut at: u64) -> u32 fails { std.Malformed } {
+    if at + 4 > bytes.len() { fail std.Malformed { at } }
+    at += 4
+    std.bytes.load_u32_le(bytes, at - 4)
+}
+
+priv fn counts(bytes: [u8], mut at: u64, n: u64) -> Vec<u64> fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(word(bytes, mut at)?.to_u64()) }
+    out
+}
+
+priv fn floats(bytes: [u8], mut at: u64, n: u64) -> Vec<f32> fails { std.Malformed } {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(std.f32.from_bits(word(bytes, mut at)?)) }
+    out
+}
+
+priv fn read_case(bytes: [u8], mut at: u64) -> Case fails { std.Malformed } {
+    let name_len = word(bytes, mut at)?.to_u64()
+    if at + name_len > bytes.len() { fail std.Malformed { at } }
+    let op = std.text.from_utf8_slice(bytes[at..at + name_len])?
+    at += name_len
+    let n_ints = word(bytes, mut at)?.to_u64()
+    let ints = counts(bytes, mut at, n_ints)?
+    let n_nums = word(bytes, mut at)?.to_u64()
+    let nums = floats(bytes, mut at, n_nums)?
+    let n_ids = word(bytes, mut at)?.to_u64()
+    let ids = counts(bytes, mut at, n_ids)?
+    let case = Case { op, ints, nums, ids, shapes: [], data: [] }
+    for _ in 0..word(bytes, mut at)?.to_u64() {
+        let rank = word(bytes, mut at)?.to_u64()
+        let shape = counts(bytes, mut at, rank)?
+        case.data.push(floats(bytes, mut at, torch.numel(shape.view_of()))?)
+        case.shapes.push(shape)
+    }
+    case
+}
+
+/// The layer's output from the inputs `x`.
+priv fn forward(mut t: torch.Tape, c: Case, x: [u64]) -> u64 fails { torch.Error } {
+    match c.op {
+        "relu" => t.relu(x[0])?,
+        "tanh" => t.tanh(x[0])?,
+        "silu" => t.silu(x[0])?,
+        "gelu" => t.gelu(x[0])?,
+        "sigmoid" => t.sigmoid(x[0])?,
+        "gelu_tanh" => t.gelu_tanh(x[0])?,
+        "softmax" => t.softmax(x[0])?,
+        "log_softmax" => t.log_softmax(x[0])?,
+        "nll" => t.nll(x[0], c.ids.view_of())?,
+        "dropout" => t.dropout(x[0], c.nums[0], c.ints[0].to_u32(), c.ints[1].to_u32())?,
+        "cross_entropy" => t.cross_entropy(x[0], c.ids.view_of())?,
+        "mse" => t.mse(x[0], c.nums.view_of())?,
+        "embedding" => t.embedding(x[0], c.ids.view_of())?,
+        "layer_norm" => t.layer_norm(x[0], x[1], x[2], c.nums[0])?,
+        "rms_norm" => t.rms_norm(x[0], x[1], c.nums[0])?,
+        "rope" => t.rope(x[0], c.ints[0], c.ints[1], c.ints[2], c.nums[0])?,
+        _ => fail torch.Error.BadConfig,
+    }
+}
+
+priv fn is_loss(op: str) -> bool { op == "nll" || op == "cross_entropy" || op == "mse" }
+
+/// The output, the gradient of every input, and any extra results.
+priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } fails { torch.Error } {
+    let t = torch.Tape.new()
+    let inputs = c.data.len() - if is_loss(c.op) { 0u64 } else { 1u64 }
+    let x: Vec<u64> = []
+    for i in 0..inputs { x.push(t.leaf(c.data[i].clone(), c.shapes[i].clone())?) }
+    let y = forward(mut t, c, x.view_of())?
+    // The gradient of sum(y * dy) with respect to y is dy.
+    let root = if is_loss(c.op) { y } else {
+        let dy = t.leaf(c.data[inputs].clone(), c.shapes[inputs].clone())?
+        t.mul(y, dy)?
+    }
+    if par { t.backward_par(root)? } else { t.backward(root)? }
+    let out: Vec<Vec<f32>> = [t.value_of(y).to_vec()]
+    for id in x { out.push(t.grad_of(id).to_vec()) }
+    out
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    if args.len() != 2 { fail std.Malformed { at: 0 } }
+    let file = std.sys.Fs.read(args[0])?
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for i in 0..word(file.view_of(), mut at)?.to_u64() {
+        let c = read_case(file.view_of(), mut at)?
+        let got = match try results(c, false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("case $i, ${c.op}: $e")
+                fail e
+            }
+        }
+        let par = results(c, true)?
+        out.push_u32_le(got.len().to_u32())
+        for k in 0..got.len() {
+            out.push_u32_le(got[k].len().to_u32())
+            for j in 0..got[k].len() {
+                if got[k][j].to_bits() != par[k][j].to_bits() {
+                    std.sys.Stdio.eprintln("case $i, ${c.op}: backward_par gives other bits")
+                    fail torch.Error.BadShape
+                }
+                out.push_u32_le(got[k][j].to_bits())
+            }
+        }
+    }
+    std.sys.Fs.write(args[1], out.into_vec())?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run(std.os.args().view_of())?
+    }
+    0
+}

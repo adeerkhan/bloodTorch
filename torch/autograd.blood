@@ -27,6 +27,11 @@ pub enum Op {
     RoPE
     LinearNB
     GatherRows
+    Sigmoid
+    GELUTanh
+    LogSoftmax
+    NLL
+    Dropout
 }
 
 pub struct Node {
@@ -206,6 +211,7 @@ pub fn Tape.linear(mut t: Tape, x: u64, w: u64, b: u64) -> u64 fails { Error } {
     id
 }
 
+/// `max(x, 0)`. NaN stays NaN.
 pub fn Tape.relu(mut t: Tape, a: u64) -> u64 fails { Error } {
     if a >= t.nodes.len() { fail Error.BadShape }
     let av = t.nodes[a].value.view_of()
@@ -213,7 +219,7 @@ pub fn Tape.relu(mut t: Tape, a: u64) -> u64 fails { Error } {
     let ov = out.view_of_mut()
     let i: u64 = 0
     while i < av.len() {
-        ov[i] = if av[i] > 0.0f32 { av[i] } else { 0.0f32 }
+        ov[i] = if av[i] < 0.0f32 { 0.0f32 } else { av[i] }
         i += 1
     }
     let shape = t.nodes[a].shape.clone()
@@ -549,7 +555,7 @@ pub fn Tape.silu(mut t: Tape, a: u64) -> u64 fails { Error } {
     id
 }
 
-/// Mean squared error between `pred` and a target slice of the same length.
+/// Mean squared error between `pred` and a target slice of the same length, as a `[1]` node.
 pub fn Tape.mse(mut t: Tape, pred: u64, targets: [f32]) -> u64 fails { Error } {
     if pred >= t.nodes.len() { fail Error.BadShape }
     let pv = t.nodes[pred].value.view_of()
@@ -561,15 +567,13 @@ pub fn Tape.mse(mut t: Tape, pred: u64, targets: [f32]) -> u64 fails { Error } {
         acc += (d * d).to_f64()
     }
     let loss = (acc / pv.len().to_f64()).to_f32()
-    let value: Vec<f32> = [loss]
-    let shape = t.nodes[pred].shape.clone()
     let id = t.nodes.len()
-    t.nodes.push(Node { op: .MSE, a: pred, value, shape, saved: targets.to_vec() })
+    t.nodes.push(Node { op: .MSE, a: pred, value: [loss], shape: [1], saved: targets.to_vec() })
     id
 }
 
 /// Mean softmax cross-entropy over `logits[rows, cols]` against `targets[rows]`.
-/// The returned node's value is `[loss]`; its shape is the logits shape.
+/// The returned node has shape `[1]`.
 pub fn Tape.cross_entropy(mut t: Tape, logits: u64, targets: [u64]) -> u64 fails { Error } {
     if logits >= t.nodes.len() { fail Error.BadShape }
     if t.nodes[logits].shape.len() != 2 { fail Error.NotMatrix }
@@ -585,14 +589,12 @@ pub fn Tape.cross_entropy(mut t: Tape, logits: u64, targets: [u64]) -> u64 fails
         rows,
         cols,
     )?
-    let value: Vec<f32> = [loss]
-    let shape: Vec<u64> = [rows, cols]
     let id = t.nodes.len()
     t.nodes.push(Node {
         op: .CrossEntropy,
         a: logits,
-        value,
-        shape,
+        value: [loss],
+        shape: [1],
         targets: targets.to_vec(),
         saved: probs,
     })
@@ -798,7 +800,7 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
             let ov = out.view_of_mut()
             let i: u64 = 0
             while i < g.len() {
-                ov[i] = if xv[i] > 0.0f32 { g[i] } else { 0.0f32 }
+                ov[i] = if xv[i] <= 0.0f32 { 0.0f32 } else { g[i] }
                 i += 1
             }
             accum_grad(mut t, a, out)
@@ -820,8 +822,8 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
         }
         .CrossEntropy => {
             let a = t.nodes[idx].a
-            let rows = t.nodes[idx].shape[0]
-            let cols = t.nodes[idx].shape[1]
+            let rows = t.nodes[a].shape[0]
+            let cols = t.nodes[a].shape[1]
             let gs = t.nodes[idx].grad[0]
             let probs = t.nodes[idx].saved.clone()
             let targets = t.nodes[idx].targets.clone()
@@ -967,6 +969,29 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
                 let r = ids[q]
                 for c in 0..cols { dxv[r * cols + c] += g[q * cols + c] }
             }
+            accum_grad(mut t, a, dx)
+            true
+        }
+        .Sigmoid => {
+            sigmoid_backward(mut t, idx)
+            true
+        }
+        .GELUTanh => {
+            gelu_tanh_backward(mut t, idx)
+            true
+        }
+        .LogSoftmax => {
+            log_softmax_backward(mut t, idx)
+            true
+        }
+        .NLL => {
+            nll_backward(mut t, idx)
+            true
+        }
+        .Dropout => {
+            let a = t.nodes[idx].a
+            let dx = Vec.filled(t.nodes[idx].grad.len(), 0.0f32)
+            mul_into(t.nodes[idx].grad.view_of(), t.nodes[idx].saved.view_of(), mut dx.view_of_mut())
             accum_grad(mut t, a, dx)
             true
         }

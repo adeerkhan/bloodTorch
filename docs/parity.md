@@ -55,8 +55,8 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | L1 | Linear, LinearNB, Embedding, ReLU, Tanh, SiLU, exact GELU | `done` | finite differences in `torch/autograd_tests.blood`; twins |
 | L2 | Softmax, LayerNorm, RMSNorm, RoPE, causal attention | `done` | same |
 | L3 | CrossEntropy, MSE | `done` | same |
-| L4 | Sigmoid, tanh-form GELU, LogSoftmax, NLL | `todo` | |
-| L5 | Dropout with a reproducible mask | `todo` | |
+| L4 | Sigmoid, tanh-form GELU, LogSoftmax, NLL | `done` | `scripts/layers_compare.py act`: 10 seeds, NaN, infinities, signed zeros, subnormals; finite differences in `torch/layer_tests.blood` |
+| L5 | Dropout with a reproducible mask | `done` | `scripts/layers_compare.py act`: the mask BendTorch defines, output and gradient bit for bit |
 | L6 | GroupNorm, InstanceNorm | `todo` | |
 | L7 | BatchNorm | `todo` | |
 | L8 | Conv2d with and without bias, im2col, col2im, MaxPool2d | `todo` | |
