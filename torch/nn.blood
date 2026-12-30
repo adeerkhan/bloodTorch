@@ -64,6 +64,7 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
 
 /// The constants of one AdamW step. They are worked out in `f64`, as PyTorch does: in `f32`,
 /// `1 - 0.999` is off by 1.3e-5 relative, and so is every second moment built with it.
+@derive(Copy)
 priv struct AdamStep {
     b1: f32
     b2: f32
