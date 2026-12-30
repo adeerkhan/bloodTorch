@@ -45,7 +45,7 @@ different set of trade-offs from the Python + C++/CUDA stack:
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 38 tests include finite-difference
+  `blood test` run in about a second warm; 40 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,7 +77,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 38 tests (27 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 40 tests (29 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -378,7 +378,7 @@ Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+moment
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 38 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 40 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free

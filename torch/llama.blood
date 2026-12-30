@@ -153,32 +153,23 @@ priv fn add_param_grad(mut model: Llama, idx: u64, contrib: [f32]) {
 
 /// AdamW with explicit bias-correction denominators `bc1 = 1 - beta1^t`, `bc2 = 1 - beta2^t`
 /// (the layout BendTorch checkpoints store).
-pub fn Llama.adamw_step_bc(mut model: Llama, bc1: f32, bc2: f32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
+pub fn Llama.adamw_step_bc(mut model: Llama, bc1: f32, bc2: f32, lr: f32, beta1: f64, beta2: f64, eps: f32, wd: f32) {
+    let c = adam_constants(beta1, beta2, bc1.to_f64(), bc2.to_f64(), lr, eps, wd)
     for pi in 0..LLAMA_PARAMS {
-        let n = model.p[pi].data.len()
-        let i: u64 = 0
-        while i < n {
-            let g = model.p[pi].grad[i]
-            let mprev = model.p[pi].m[i]
-            let vprev = model.p[pi].v[i]
-            let mi = zero_below(beta1 * mprev + (1.0f32 - beta1) * g, ADAM_M_MIN)
-            let vi = zero_below(beta2 * vprev + (1.0f32 - beta2) * g * g, ADAM_V_MIN)
-            model.p[pi].m[i] = mi
-            model.p[pi].v[i] = vi
-            let mhat = mi / bc1
-            let vhat = vi / bc2
-            let cur = model.p[pi].data[i]
-            let update = lr * (mhat / (std.f32.sqrt(vhat) + eps) + wd * cur)
-            model.p[pi].data[i] = cur - update
-            i += 1
-        }
+        adam_update(
+            mut model.p[pi].data.view_of_mut(),
+            model.p[pi].grad.view_of(),
+            mut model.p[pi].m.view_of_mut(),
+            mut model.p[pi].v.view_of_mut(),
+            c,
+        )
     }
 }
 
-pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
-    let sf = step.to_f32()
-    let bc1 = 1.0f32 - std.f32.pow(beta1, sf)
-    let bc2 = 1.0f32 - std.f32.pow(beta2, sf)
+pub fn Llama.adamw_step(mut model: Llama, step: u64, lr: f32, beta1: f64, beta2: f64, eps: f32, wd: f32) {
+    let t = step.to_f64()
+    let bc1 = (1.0f64 - std.f64.pow(beta1, t)).to_f32()
+    let bc2 = (1.0f64 - std.f64.pow(beta2, t)).to_f32()
     model.adamw_step_bc(bc1, bc2, lr, beta1, beta2, eps, wd)
 }
 

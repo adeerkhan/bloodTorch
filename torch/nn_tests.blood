@@ -92,7 +92,7 @@ test "both Adam updates drop only moments below the limits and keep NaN" {
         }
         llama.p[0].m[0] = m
         llama.p[0].v[0] = v
-        llama.adamw_step_bc(0.1f32, 0.001f32, 0.001f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32)
+        llama.adamw_step_bc(0.1f32, 0.001f32, 0.001f32, 0.9, 0.999, 1e-8f32, 0.0f32)
         assert (llama.p[0].m[0] != 0.0f32) == keep_m
         assert (llama.p[0].v[0] != 0.0f32) == keep_v
     }
@@ -103,6 +103,78 @@ test "both Adam updates drop only moments below the limits and keep NaN" {
     tape.nodes[w].grad = Vec.filled(n, nan)
     opt.step(mut tape, params.view_of())
     for x in tape.value_of(w) { assert x != x }
+}
+
+test "both Adam updates follow a float64 run, moments included" {
+    let n: u64 = 11
+    let rng = std.rand.seeded(5)
+    let start = torch.init_normal_vec(mut rng, n, 1.0f32)
+    let tape = torch.Tape.new()
+    let w = tape.param(start.clone(), [n])?
+    let params: Vec<u64> = [w]
+    let opt = torch.Adam.new(0.003f32)
+    opt.wd = 0.01f32
+    opt.prepare(tape, params.view_of())
+    let raw: Vec<u8> = Vec.filled((3 * torch.LLAMA_FLOATS + 2) * 4, 0u8)
+    let (llama, _, _) = torch.llama_from_checkpoint_bytes(raw.view_of())
+    for j in 0..n { llama.p[0].data[j] = start[j] }
+
+    let x: Vec<f64> = Vec.with_capacity(n)
+    for s in start { x.push(s.to_f64()) }
+    let m = Vec.filled(n, 0.0f64)
+    let v = Vec.filled(n, 0.0f64)
+    let b1t: f64 = 1.0
+    let b2t: f64 = 1.0
+    for _ in 0..50 {
+        let grad = torch.init_normal_vec(mut rng, n, 0.3f32)
+        tape.nodes[w].grad = grad.clone()
+        opt.step(mut tape, params.view_of())
+        b1t *= 0.9f64
+        b2t *= 0.999f64
+        for j in 0..n { llama.p[0].grad[j] = grad[j] }
+        llama.adamw_step_bc((1.0f64 - b1t).to_f32(), (1.0f64 - b2t).to_f32(), 0.003f32, 0.9, 0.999, 1e-8f32, 0.01f32)
+        for j in 0..n {
+            let g = grad[j].to_f64()
+            m[j] = 0.9f64 * m[j] + 0.1f64 * g
+            v[j] = 0.999f64 * v[j] + 0.001f64 * g * g
+            let step = (m[j] / (1.0f64 - b1t)) / (std.f64.sqrt(v[j] / (1.0f64 - b2t)) + 1e-8f64)
+            x[j] = x[j] - 0.003f64 * (step + 0.01f64 * x[j])
+        }
+    }
+    for j in 0..n {
+        for got in [opt.v[0][j], llama.p[0].v[j]] { assert (got.to_f64() - v[j]).abs() <= 1e-6f64 * v[j] }
+        for got in [opt.m[0][j], llama.p[0].m[j]] { assert (got.to_f64() - m[j]).abs() <= 1e-7f64 }
+        for got in [tape.value_of(w)[j], llama.p[0].data[j]] {
+            assert (got.to_f64() - x[j]).abs() <= 1e-6f64 + 1e-5f64 * x[j].abs()
+        }
+    }
+}
+
+/// `xs` over and over, `n` values in all.
+priv fn repeat_to(xs: [f32], n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(n)
+    for j in 0..n { out.push(xs[j % xs.len()]) }
+    out
+}
+
+test "Adam gives equal weights equal bits wherever they sit" {
+    let n: u64 = 11
+    let tape = torch.Tape.new()
+    let rng = std.rand.seeded(9)
+    // Three different weights, repeated: the last three slots are in the scalar tail.
+    let three = torch.init_normal_vec(mut rng, 3, 1.0f32)
+    let w = tape.param(repeat_to(three.view_of(), n), [n])?
+    let params: Vec<u64> = [w]
+    let opt = torch.Adam.new(0.003f32)
+    opt.prepare(tape, params.view_of())
+    for _ in 0..200 {
+        tape.nodes[w].grad = repeat_to(torch.init_normal_vec(mut rng, 3, 0.3f32).view_of(), n)
+        opt.step(mut tape, params.view_of())
+        for j in 3..n {
+            assert tape.value_of(w)[j].to_bits() == tape.value_of(w)[j % 3].to_bits()
+            assert opt.v[0][j].to_bits() == opt.v[0][j % 3].to_bits()
+        }
+    }
 }
 
 test "SGD gives the bits of the plain formula and its velocity settles at zero" {

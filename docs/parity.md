@@ -26,8 +26,8 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | F6 | Few rows times a very large matrix | `todo` | 4x1024x1024: 678 us; PyTorch 146 (one thread) |
 | F7 | Small matmuls gain little from threads | `todo` | 64x784x128: about 163 GFLOP/s; PyTorch 443 (separate runs) |
 | F8 | The looped transformer trains slower than PyTorch | `todo` | plain arm, 2,000 steps: 32.5 s; PyTorch 17.9 s (one thread) |
-| F9 | Adam's update is written twice, one of them scalar | `todo` | - |
-| F10 | `1 - beta` is computed in `f32` | `todo` | `1 - 0.999` is off by 1.3e-5 relative; effect on training not measured |
+| F9 | Adam's update was written twice, one of them scalar | `done` | one shared 8-lane kernel; Llama step 84 to 10 us (22,752 weights, one thread) |
+| F10 | `1 - beta` was computed in `f32` | `done` | betas are `f64` now. Second moments were off by 1.3e-5 relative, now within 1e-6. Training did not drift because of it: after 100 steps the tiny Llama was 0.5x as far from a float64 run as PyTorch before, 0.6x after |
 | F11 | `backward_par` is only tested to 1e-5, not for identical bits | `todo` | - |
 | F12 | diffusion-digits' final loss differs from both references | `todo` | Blood 0.0278, NumPy 0.0445, Bend 0.0417; cause unknown |
 | F13 | The looped arm differs from one Bend-lab record | `todo` | 2.1453705 here and in PyTorch, 2.2999907 recorded; cause unknown |
