@@ -17,6 +17,8 @@ pub enum Error {
     BadTarget
     /// A required dimension is zero.
     ZeroDim
+    /// A weight is infinite or NaN, so it cannot be scaled to 8 bits.
+    NotFinite
     /// An optimizer setting is out of range, or its state was made for other parameters.
     BadConfig
     /// `Trainer.flush` was called with no gradient waiting.
@@ -200,7 +202,7 @@ pub fn Tensor.tanh(t: Tensor) -> Tensor {
 }
 
 /// Sum of `xs`, added up in `f64`: a running `f32` total is 1% off after a million 0.1s.
-priv fn sum_f64(xs: [f32]) -> f64 {
+pub fn sum_f64(xs: [f32]) -> f64 {
     // 32 totals side by side, so that LLVM can add many numbers at once
     let totals: [f64; 32] = [0.0f64; 32]
     let w = xs.len() / 32 * 32
@@ -213,6 +215,24 @@ priv fn sum_f64(xs: [f32]) -> f64 {
     let s: f64 = 0.0
     for t in totals { s += t }
     for x in xs[w..xs.len()] { s += x.to_f64() }
+    s
+}
+
+/// `x . y`, multiplied and added up in `f64`, where the product of two `f32`s is exact. For products with
+/// thousands of terms, whose rounding errors a running `f32` total collects.
+pub fn dot_f64(x: [f32], y: [f32]) -> f64
+    requires x.len() == y.len() {
+    let totals: [f64; 32] = [0.0f64; 32]
+    let w = x.len() / 32 * 32
+    let at: u64 = 0
+    while at < w {
+        let (a, b) = (x[at..at + 32], y[at..at + 32])
+        for i in 0..32u64 { totals[i] += a[i].to_f64() * b[i].to_f64() }
+        at += 32
+    }
+    let s: f64 = 0.0
+    for t in totals { s += t }
+    for i in w..x.len() { s += x[i].to_f64() * y[i].to_f64() }
     s
 }
 

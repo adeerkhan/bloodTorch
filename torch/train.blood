@@ -203,6 +203,13 @@ priv fn read_floats(bytes: [u8], mut at: u64, mut out: [f32]) {
     }
 }
 
+priv fn read_halves(bytes: [u8], mut at: u64, mut out: [u16]) {
+    for x in mut out {
+        x = std.bytes.load_u16_le(bytes, at)
+        at += 2
+    }
+}
+
 priv fn write_floats(mut out: std.bytes.Bytes, xs: [f32]) {
     out.reserve(xs.len() * 4)
     for x in xs { out.push_u32_le(x.to_bits()) }

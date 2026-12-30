@@ -41,6 +41,7 @@ pub enum Op {
     Permute
     Narrow
     Cat
+    Bf16
 }
 
 pub struct Node {
@@ -766,6 +767,10 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
         }
         .Cat => {
             cat_backward(mut t, idx)
+            true
+        }
+        .Bf16 => {
+            bf16_backward(mut t, idx)
             true
         }
         .Reshape => {

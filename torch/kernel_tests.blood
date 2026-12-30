@@ -223,3 +223,17 @@ test "gradients from several uses of one node add up" {
         }
     }
 }
+
+test "eight lanes round to BF16 as one number does" {
+    // ties up and down, NaN of both signs, infinity, overflow and subnormal numbers
+    let bits: [u32; 16] = [
+        0x3f80_8000, 0x3f81_8000, 0xbf80_8000, 0xbf81_8000, 0x3f80_7fff, 0x3f80_8001, 0x7fc0_0000, 0xffff_ffff,
+        0x7f80_0000, 0xff80_0000, 0x7f7f_8000, 0x7f7f_7fff, 0x0000_8000, 0x0001_8000, 0x8000_0000, 0x0000_0001,
+    ]
+    let x = [0.0f32; 16]
+    for i in 0..16u64 { x[i] = std.f32.from_bits(bits[i]) }
+    for at in [0u64, 8] {
+        let got: [f32; 8] = std.simd.f32x8.to_array(round_lanes(std.simd.f32x8.load_slice(x, at)))
+        for i in 0..8u64 { assert got[i].to_bits() == bf16_round(x[at + i]).to_bits() }
+    }
+}

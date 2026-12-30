@@ -1,6 +1,17 @@
 /// Optimizers and initialization helpers over `Tape`.
 namespace torch
 
+/// How `Adam` keeps its two moments between steps. BF16 takes half the memory: each moment is rounded
+/// right after its update, and the weight moves by the rounded value.
+@derive(Copy, Eq)
+pub enum Moments {
+    F32
+    /// The first moment in BF16, the second in `f32`.
+    Bf16First
+    /// Both in BF16.
+    Bf16
+}
+
 pub struct Adam {
     pub lr: f32 = 0.001f32
     pub beta1: f64 = 0.9
@@ -14,8 +25,12 @@ pub struct Adam {
     /// `beta1^t` and `beta2^t` after `t` steps.
     pub b1t: f64 = 1.0
     pub b2t: f64 = 1.0
+    pub moments: Moments = .F32
     pub m: Vec<Vec<f32>> = []
     pub v: Vec<Vec<f32>> = []
+    /// The moments kept in BF16; `m` or `v` is empty when its half is used.
+    pub m16: Vec<Vec<u16>> = []
+    pub v16: Vec<Vec<u16>> = []
 }
 
 /// Adam moments smaller than these are stored as zero. A weight that stops getting gradient has
@@ -44,12 +59,20 @@ impl Optimizer for Adam {
         let numbers = zero_or_more(opt.lr) && zero_or_more(opt.eps) && zero_or_more(opt.wd)
         // A beta of 1 makes the bias correction `1 - beta^t` zero, and the step divides by it.
         let betas = opt.beta1 >= 0.0 && opt.beta1 < 1.0 && opt.beta2 >= 0.0 && opt.beta2 < 1.0
-        if !numbers || !betas || opt.m.len() != count || opt.v.len() != count { fail Error.BadConfig }
+        let (first, second) = match opt.moments {
+            .F32 => (opt.m.len(), opt.v.len()),
+            .Bf16First => (opt.m16.len(), opt.v.len()),
+            .Bf16 => (opt.m16.len(), opt.v16.len()),
+        }
+        if !numbers || !betas || first != count || second != count { fail Error.BadConfig }
     }
 
     fn prepare(mut opt: Adam, t: Tape, params: [u64]) {
-        opt.m = zeros_like(t, params)
-        opt.v = zeros_like(t, params)
+        let (none, none16): (Vec<Vec<f32>>, Vec<Vec<u16>>) = ([], [])
+        opt.m = if opt.moments == .F32 { zeros_like(t, params, 0.0f32) } else { none.clone() }
+        opt.m16 = if opt.moments == .F32 { none16.clone() } else { zeros_like(t, params, 0u16) }
+        opt.v = if opt.moments == .Bf16 { none } else { zeros_like(t, params, 0.0f32) }
+        opt.v16 = if opt.moments == .Bf16 { zeros_like(t, params, 0u16) } else { none16 }
         opt.b1t = 1.0
         opt.b2t = 1.0
     }
@@ -62,37 +85,44 @@ impl Optimizer for Adam {
         let wd = if opt.decoupled { opt.wd } else { 0.0f32 }
         let c = adam_constants(opt.beta1, opt.beta2, 1.0f64 - opt.b1t, 1.0f64 - opt.b2t, opt.lr, opt.eps, wd)
         if !opt.decoupled { c.l2 = opt.wd }
+        c.round_m = opt.moments != .F32
+        c.round_v = opt.moments == .Bf16
         for k in 0..params.len() {
             let pid = params[k]
-            adam_update(
-                mut t.nodes[pid].value.view_of_mut(),
-                t.nodes[pid].grad.view_of(),
-                mut opt.m[k].view_of_mut(),
-                mut opt.v[k].view_of_mut(),
-                c,
-            )
+            let g = t.nodes[pid].grad.view_of()
+            let x = t.nodes[pid].value.view_of_mut()
+            let (no_v, no_v16): (Vec<f32>, Vec<u16>) = ([], [])
+            match opt.moments {
+                .F32 => adam_update(mut x, g, mut opt.m[k].view_of_mut(), mut opt.v[k].view_of_mut(), c),
+                .Bf16First => adam_update_bf16(mut x, g, mut opt.m16[k].view_of_mut(), mut opt.v[k].view_of_mut(), mut no_v16.view_of_mut(), c),
+                .Bf16 => adam_update_bf16(mut x, g, mut opt.m16[k].view_of_mut(), mut no_v.view_of_mut(), mut opt.v16[k].view_of_mut(), c),
+            }
         }
     }
 
     fn write_state(opt: Adam, mut out: std.bytes.Bytes) {
         for m in opt.m { write_floats(mut out, m.view_of()) }
+        for m in opt.m16 { for h in m { out.push_u16_le(h) } }
         for v in opt.v { write_floats(mut out, v.view_of()) }
+        for v in opt.v16 { for h in v { out.push_u16_le(h) } }
         out.push_u64_le(opt.b1t.to_bits())
         out.push_u64_le(opt.b2t.to_bits())
     }
 
     fn read_state(mut opt: Adam, bytes: [u8], mut at: u64) {
         for m in mut opt.m { read_floats(bytes, mut at, mut m.view_of_mut()) }
+        for m in mut opt.m16 { read_halves(bytes, mut at, mut m.view_of_mut()) }
         for v in mut opt.v { read_floats(bytes, mut at, mut v.view_of_mut()) }
+        for v in mut opt.v16 { read_halves(bytes, mut at, mut v.view_of_mut()) }
         opt.b1t = std.f64.from_bits(read_u64(bytes, mut at))
         opt.b2t = std.f64.from_bits(read_u64(bytes, mut at))
     }
 }
 
-/// One zeroed buffer per parameter.
-priv fn zeros_like(t: Tape, params: [u64]) -> Vec<Vec<f32>> {
+/// One buffer of zeros per parameter.
+priv fn zeros_like<T: Clone>(t: Tape, params: [u64], zero: T) -> Vec<Vec<T>> {
     let out = Vec.with_capacity(params.len())
-    for id in params { out.push(Vec.filled(t.nodes[id].value.len(), 0.0f32)) }
+    for id in params { out.push(Vec.filled(t.nodes[id].value.len(), zero.clone())) }
     out
 }
 
@@ -112,6 +142,9 @@ priv struct AdamStep {
     keep: f32
     /// The part of a weight added to its gradient (L2 decay).
     l2: f32 = 0.0f32
+    /// Round the first or the second moment to BF16 before the weight moves by it.
+    round_m: bool = false
+    round_v: bool = false
 }
 
 /// `bc1` and `bc2` are the bias corrections `1 - beta1^t` and `1 - beta2^t`.
@@ -156,6 +189,8 @@ priv fn adam_update(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], c: AdamS
         let vi = std.simd.f32x8.fma(om2, gx * gx, std.simd.f32x8.load_slice(v, j) * b2)
         mi = std.simd.f32x8.select(std.simd.f32x8.abs(mi) < m_min, zero, mi)
         vi = std.simd.f32x8.select(vi < v_min, zero, vi)
+        if c.round_m { mi = round_lanes(mi) }
+        if c.round_v { vi = round_lanes(vi) }
         let denom = std.simd.f32x8.sqrt(vi * inv2) + eps
         let next = xi * keep - mi * inv1 * lr / denom
         mi.store_slice(mut m, j)
@@ -167,10 +202,34 @@ priv fn adam_update(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], c: AdamS
         let gj = std.f32.fma(c.l2, x[j], g[j])
         let mi = zero_below(std.f32.fma(c.om1, gj, m[j] * c.b1), ADAM_M_MIN)
         let vi = zero_below(std.f32.fma(c.om2, gj * gj, v[j] * c.b2), ADAM_V_MIN)
+        if c.round_m { mi = bf16_round(mi) }
+        if c.round_v { vi = bf16_round(vi) }
         m[j] = mi
         v[j] = vi
         x[j] = x[j] * c.keep - mi * c.inv1 * c.lr / (std.f32.sqrt(vi * c.inv2) + c.eps)
         j += 1
+    }
+}
+
+/// [[adam_update]] with the first moment in BF16, and the second in `v` or, if that is empty, in `v16`.
+priv fn adam_update_bf16(mut x: [f32], g: [f32], mut m16: [u16], mut v: [f32], mut v16: [u16], c: AdamStep)
+    requires g.len() == x.len() && m16.len() == x.len() && v.len() + v16.len() == x.len() {
+    // 512 at a time, which stay in the fastest cache; a rounded moment loses nothing when it is packed again
+    let (m, wide) = ([0.0f32; 512], [0.0f32; 512])
+    let at: u64 = 0
+    while at < x.len() {
+        let to = std.num.min(at + 512, x.len())
+        let n = to - at
+        unpack_bf16(m16[at..to], mut m[0..n])
+        if v.len() > 0 {
+            adam_update(mut x[at..to], g[at..to], mut m[0..n], mut v[at..to], c)
+        } else {
+            unpack_bf16(v16[at..to], mut wide[0..n])
+            adam_update(mut x[at..to], g[at..to], mut m[0..n], mut wide[0..n], c)
+            pack_bf16(wide[0..n], mut v16[at..to])
+        }
+        pack_bf16(m[0..n], mut m16[at..to])
+        at = to
     }
 }
 
@@ -204,7 +263,7 @@ impl Optimizer for SGD {
 
     /// Without momentum there is no state to allocate.
     fn prepare(mut opt: SGD, t: Tape, params: [u64]) {
-        opt.velocity = if opt.momentum == 0.0f32 { [] } else { zeros_like(t, params) }
+        opt.velocity = if opt.momentum == 0.0f32 { [] } else { zeros_like(t, params, 0.0f32) }
     }
 
     /// A velocity smaller than `ADAM_M_MIN` is stored as zero, for the reason given there.

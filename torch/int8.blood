@@ -1,0 +1,92 @@
+/// Weights in 8 bits a number, for inference.
+namespace torch
+
+/// A `[rows, cols]` weight matrix. Row `i` holds whole numbers from -127 to 127 and one `f32` scale, the
+/// row's largest weight over 127, so a weight is `q[i, j] * scale[i]`. A row makes one output, as in
+/// PyTorch's `Linear`.
+pub struct Int8Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub q: Vec<i8>
+    pub scale: Vec<f32>
+}
+
+/// Rows multiplied at the same time.
+priv const ROWS: u64 = 4
+
+/// Round every weight to the nearest step of its row, ties to even. A row of zeros gets the scale 0.
+pub fn Int8Matrix.from_f32(w: [f32], rows: u64, cols: u64) -> Int8Matrix fails { Error } {
+    if w.len() != rows * cols { fail Error.NumelMismatch }
+    let q = Vec.filled(w.len(), 0i8)
+    let scale = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let row = w[i * cols..(i + 1) * cols]
+        let top: f32 = 0.0
+        for v in row {
+            if !(v.abs() < std.f32.INFINITY) { fail Error.NotFinite }
+            top = std.f32.max(top, v.abs())
+        }
+        let s = top / 127.0f32
+        scale.push(s)
+        if s == 0.0f32 { continue }
+        for j in 0..cols {
+            // among subnormal numbers the scale is so coarse that a weight can pass 127
+            q[i * cols + j] = std.f32.round_ties_even(row[j] / s).clamp(-127.0f32, 127.0f32).to_i8()
+        }
+    }
+    Int8Matrix { rows, cols, q, scale }
+}
+
+pub fn Int8Matrix.to_f32(w: Int8Matrix) -> Vec<f32> {
+    let out = Vec.filled(w.q.len(), 0.0f32)
+    for i in 0..w.rows {
+        for at in i * w.cols..(i + 1) * w.cols { out[at] = w.q[at].to_f32() * w.scale[i] }
+    }
+    out
+}
+
+/// `out = x @ w^T` for `x[n, cols]`, giving `[n, rows]`: what PyTorch's `Linear` computes without a bias.
+pub fn Int8Matrix.apply(w: Int8Matrix, x: [f32], mut out: [f32]) fails { Error } {
+    let (rows, cols) = (w.rows, w.cols)
+    if cols == 0 || rows == 0 { fail Error.ZeroDim }
+    let n = x.len() / cols
+    if x.len() != n * cols { fail Error.MatmulInner }
+    if out.len() != n * rows { fail Error.ShapeMismatch }
+    // four rows at a time are widened to `f32` and then meet every row of x, all in the fastest cache
+    let wide = Vec.filled(ROWS * cols, 0.0f32)
+    let top: u64 = 0
+    while top < rows {
+        let count = std.num.min(ROWS, rows - top)
+        let part = w.q[top * cols..(top + count) * cols]
+        for j in 0..part.len() { wide[j] = part[j].to_f32() }
+        for r in 0..n {
+            let sums = dot_rows(x[r * cols..(r + 1) * cols], wide.view_of())
+            for i in 0..count { out[r * rows + top + i] = sums[i] * w.scale[top + i] }
+        }
+        top += count
+    }
+}
+
+/// `x` times each of the four rows of `w`: side by side, so that no addition waits for the one before it.
+priv fn dot_rows(x: [f32], w: [f32]) -> [f32; 4]
+    requires w.len() == ROWS * x.len() {
+    let k = x.len()
+    let end = k / 8 * 8
+    let (r0, r1, r2, r3) = (w[0..k], w[k..2 * k], w[2 * k..3 * k], w[3 * k..4 * k])
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    let at: u64 = 0
+    while at < end {
+        let v = std.simd.f32x8.load_slice(x, at)
+        a = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r0, at), a)
+        b = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r1, at), b)
+        c = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r2, at), c)
+        d = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r3, at), d)
+        at += 8
+    }
+    let out = [a.reduce_add(), b.reduce_add(), c.reduce_add(), d.reduce_add()]
+    for j in end..k {
+        for i in 0..ROWS { out[i] = std.f32.fma(x[j], w[i * k + j], out[i]) }
+    }
+    out
+}

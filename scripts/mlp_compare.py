@@ -5,8 +5,8 @@ weights and batches written here; PyTorch does the same from the same numbers. T
 BendTorch's `reference/test_mlp.py`, `test_accum.py` and `test_cfg.py` (MIT, Copyright (c) 2026 Renan
 Vinicius, commit afbe09d); clipping and the cosine schedule are extra.
 
-  mlp      12 seeds: logits, loss, gradients (once and over two passes), then 3 steps of five optimizers
-  accum    8 seeds: 4 batches of 5 rows per step, 3 steps, five optimizers; one batch must give the
+  mlp      12 seeds: logits, loss, gradients (once and over two passes), then 3 steps of seven optimizers
+  accum    8 seeds: 4 batches of 5 rows per step, 3 steps, seven optimizers; one batch must give the
            bits of a whole step, and four must match one step on all 20 rows
   clip     8 seeds: `clip_grad_norm_` with a limit that bites and one that does not
   config   learning-rate sweep, warm-up and a change in mid-run
@@ -30,18 +30,55 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent
 NAMES = ["w1", "b1", "w2", "b2"]
 WD = 0.1
+# A moment within this many `f32` steps of the middle between two BF16 numbers is a tie: a gradient summed in
+# another order can round it the other way, and that weight then goes its own way. BendTorch leaves the weights
+# that ever met one out of the comparison, and so does this.
+NEAR_TIE = 64
+
+
+class AdamW16(torch.optim.Optimizer):
+    """BendTorch's reference (`reference/test_mlp.py`): `AdamW`'s single-tensor step with each moment rounded to
+    BF16 right after its update and read back rounded; the second one only with `both`."""
+
+    def __init__(self, params, lr, both):
+        super().__init__(params, dict(lr=lr))
+        self.both = both
+
+    def bf16(self, st, t):
+        st["tie"] |= ((t.view(torch.int32) & 0xFFFF) - 0x8000).abs() < NEAR_TIE
+        return t.to(torch.bfloat16).to(t.dtype)
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            for p in group["params"]:
+                st, lr, g = self.state[p], group["lr"], p.grad
+                if not st:
+                    st.update(t=0, exp_avg=torch.zeros_like(p), exp_avg_sq=torch.zeros_like(p),
+                              tie=torch.zeros_like(p, dtype=torch.bool))
+                st["t"] += 1
+                p.mul_(1 - lr * WD)
+                st["exp_avg"] = self.bf16(st, st["exp_avg"].lerp(g, 1 - 0.9))
+                v = st["exp_avg_sq"].mul(0.999).addcmul(g, g, value=1 - 0.999)
+                st["exp_avg_sq"] = self.bf16(st, v) if self.both else v
+                denom = st["exp_avg_sq"].sqrt().div((1 - 0.999 ** st["t"]) ** 0.5).add(1e-8)
+                p.addcdiv_(st["exp_avg"], denom, value=-lr / (1 - 0.9 ** st["t"]))
+
+
 OPTS = {
     "sgd": (0.1, lambda ps, lr: torch.optim.SGD(ps, lr=lr)),
     "momentum": (0.1, lambda ps, lr: torch.optim.SGD(ps, lr=lr, momentum=0.9)),
     "adam": (0.01, lambda ps, lr: torch.optim.Adam(ps, lr=lr)),
     "adam_l2": (0.01, lambda ps, lr: torch.optim.Adam(ps, lr=lr, weight_decay=WD)),
     "adamw": (0.01, lambda ps, lr: torch.optim.AdamW(ps, lr=lr, weight_decay=WD)),
+    "adamw16m": (0.01, lambda ps, lr: AdamW16(ps, lr, False)),
+    "adamw16mv": (0.01, lambda ps, lr: AdamW16(ps, lr, True)),
 }
 
 
 class Checker:
     def __init__(self):
-        self.failures, self.worst, self.same, self.total = [], 0.0, 0, 0
+        self.failures, self.worst, self.same, self.total, self.ties = [], 0.0, 0, 0, 0
 
     def close(self, name, got, want):
         g = np.asarray(got, dtype=np.float32).reshape(-1)
@@ -66,7 +103,9 @@ class Checker:
     def report(self, name, what):
         print(f"{name}: {what}: {self.total} numbers, {self.same} with PyTorch's bits, "
               f"worst {self.worst:.3f} of the tolerance")
-        self.worst, self.same, self.total = 0.0, 0, 0
+        if self.ties:
+            print(f"       {self.ties} weights left out: a moment of theirs was a tie between two BF16 numbers")
+        self.worst, self.same, self.total, self.ties = 0.0, 0, 0, 0
 
 
 def run(binary, *args):
@@ -92,7 +131,7 @@ def write(d, **arrays):
 class Checkpoint:
     """Reads the layout described at `Trainer.to_bytes`, apart from Blood's own reader."""
 
-    def __init__(self, path):
+    def __init__(self, path, opt_name=""):
         self.raw = raw = Path(path).read_bytes()
         assert raw[:4] == b"BTCK" and struct.unpack_from("<I", raw, 4)[0] == 1
         at, shapes = 16, []
@@ -103,14 +142,18 @@ class Checkpoint:
         self.steps = struct.unpack_from("<Q", raw, at)[0]
         at += 8
         n = sum(int(np.prod(s)) for s in shapes)
-        copies = (len(raw) - 4 - at) // (4 * n)  # the weights, then each kind of moment
+        # the weights, then each kind of moment
+        kinds = {"adamw16m": ["<f4", "<u2", "<f4"], "adamw16mv": ["<f4", "<u2", "<u2"]}.get(
+            opt_name, ["<f4"] * ((len(raw) - 4 - at) // (4 * n)))
         groups = []
-        for _ in range(copies):
+        for kind in kinds:
             group = []
             for s in shapes:
-                a = np.frombuffer(raw, "<f4", int(np.prod(s)), at).reshape(s)
+                a = np.frombuffer(raw, kind, int(np.prod(s)), at).reshape(s)
+                at += a.nbytes
+                if kind == "<u2":  # BF16 is the top half of an f32
+                    a = (a.astype(np.uint32) << 16).view(np.float32)
                 group.append(a.T if a.ndim == 2 else a)
-                at += 4 * a.size
             groups.append(group)
         self.params, self.moments = groups[0], groups[1:]
         self.powers = struct.unpack_from("<2d", raw, at) if len(raw) - 4 - at == 16 else ()
@@ -161,10 +204,17 @@ def torch_steps(init, opt_name, batches, steps, clip=None):
 
 def check_state(c, name, ck, m, opt):
     ps = list(m.parameters())
-    c.close(f"{name} weights", np.concatenate([p.reshape(-1) for p in ck.params]), flat(ps))
+    keep = np.ones(sum(p.numel() for p in ps), dtype=bool)
+    if isinstance(opt, AdamW16):
+        keep = ~flat([opt.state[p]["tie"] for p in ps])
+        c.ties += int((~keep).sum())
+    c.close(f"{name} weights", np.concatenate([p.reshape(-1) for p in ck.params])[keep], flat(ps)[keep])
     keys = {0: [], 1: ["momentum_buffer"], 2: ["exp_avg", "exp_avg_sq"]}[len(ck.moments)]
     for key, got in zip(keys, ck.moments):
-        c.close(f"{name} {key}", np.concatenate([g.reshape(-1) for g in got]), flat([opt.state[p][key] for p in ps]))
+        a, b = np.concatenate([g.reshape(-1) for g in got])[keep], flat([opt.state[p][key] for p in ps])[keep]
+        c.close(f"{name} {key}", a, b)
+        if isinstance(opt, AdamW16) and (key == "exp_avg" or opt.both):
+            c.bits(f"{name} {key} in BF16", a.tobytes(), b.tobytes())
     if ck.powers:
         for beta, got in zip((0.9, 0.999), ck.powers):
             if abs(got / beta ** ck.steps - 1) > 1e-14:
@@ -198,8 +248,8 @@ def mlp_cases(c, binary, d):
             got = run(binary, "train", d, *train_args(opt_name, 3), f"save={path}")
             m, opt, losses, _ = torch_steps(init, opt_name, [(x, y)], 3)
             c.close(f"mlp {seed} {opt_name} losses", got["loss"], losses)
-            check_state(c, f"mlp {seed} {opt_name}", Checkpoint(path), m, opt)
-    c.report("mlp", "12 seeds, 5 optimizers")
+            check_state(c, f"mlp {seed} {opt_name}", Checkpoint(path, opt_name), m, opt)
+    c.report("mlp", "12 seeds, 7 optimizers")
 
 
 def accum_cases(c, binary, d):
@@ -214,7 +264,7 @@ def accum_cases(c, binary, d):
             one = run(binary, *args, "parts=1", f"save={d}/one.ck")
             four = run(binary, *args, f"parts={k}", f"save={d}/four.ck")
             c.bits(f"{name}: one batch, losses", one["loss"].tobytes(), whole["loss"].tobytes())
-            big, small = Checkpoint(f"{d}/whole.ck"), Checkpoint(f"{d}/four.ck")
+            big, small = Checkpoint(f"{d}/whole.ck", opt_name), Checkpoint(f"{d}/four.ck", opt_name)
             c.bits(f"{name}: one batch, state", Path(f"{d}/one.ck").read_bytes(), big.raw)
             m, opt, losses, _ = torch_steps(init, opt_name, batches, 3)
             c.close(f"{name} losses", four["loss"], losses)
@@ -225,7 +275,7 @@ def accum_cases(c, binary, d):
             c.close(f"{name}: four batches against all rows at once", a, w)
             c.close(f"{name}: mean of four losses", [four["loss"][:k].astype(np.float64).mean()], whole["loss"][:1])
             largest = max(largest, float(np.abs(a - w).max()))
-    c.report("accum", "8 seeds, 4 batches of 5 rows, 5 optimizers")
+    c.report("accum", "8 seeds, 4 batches of 5 rows, 7 optimizers")
     print(f"       four batches against one of 20 rows: largest weight difference {largest:.1e}")
 
 
@@ -319,7 +369,7 @@ def resume_cases(c, binary, d):
         rest = go(8, f"load={d}/twelve.ck", f"save={d}/resumed.ck")
         c.bits(f"resume {opt_name} losses", np.concatenate([first, rest]).tobytes(), straight.tobytes())
         c.bits(f"resume {opt_name} state", Path(f"{d}/resumed.ck").read_bytes(), Path(f"{d}/straight.ck").read_bytes())
-    print("resume: 12 steps, a new process and 8 more give the bits of 20 straight, 5 optimizers")
+    print("resume: 12 steps, a new process and 8 more give the bits of 20 straight, 7 optimizers")
 
 
 def main():

@@ -4,8 +4,9 @@
 ///
 ///   grads DIR                      logits, loss and every gradient, once and summed over two passes
 ///   train DIR KEY=VALUE..          train on the rows in DIR, and print losses and gradient norms
-///       opt=sgd|momentum|adam|adam_l2|adamw    lr=0.1,0.1,0.05    one learning rate per step
-///       wd=X        weight decay for adam_l2 and adamw                 clip=X   largest gradient norm
+///       opt=sgd|momentum|adam|adam_l2|adamw|adamw16m|adamw16mv    the last two keep the first moment, or
+///                   both, in BF16                                  lr=0.1,0.1,0.05   one rate per step
+///       wd=X        weight decay for adam_l2 and adamw..                 clip=X   largest gradient norm
 ///       parts=K     split the rows into K batches and accumulate
 ///       save=FILE   write a checkpoint after the last step             load=FILE   start from one
 ///   rates STEPS WARMUP TOTAL PEAK FLOOR      the learning rate of each step
@@ -173,6 +174,8 @@ pub fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
                 "adam" => train(args[1], plan, torch.Adam.new(0.0f32), set_adam_rate)?,
                 "adam_l2" => train(args[1], plan, torch.Adam { wd: plan.wd, decoupled: false }, set_adam_rate)?,
                 "adamw" => train(args[1], plan, torch.Adam { wd: plan.wd }, set_adam_rate)?,
+                "adamw16m" => train(args[1], plan, torch.Adam { wd: plan.wd, moments: .Bf16First }, set_adam_rate)?,
+                "adamw16mv" => train(args[1], plan, torch.Adam { wd: plan.wd, moments: .Bf16 }, set_adam_rate)?,
                 _ => fail std.Malformed { at: 0 },
             }
         },

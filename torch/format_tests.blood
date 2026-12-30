@@ -1,0 +1,156 @@
+/// Number formats, long sums, 8-bit weights and BF16 moments. `scripts/formats_compare.py` checks every bit
+/// pattern against PyTorch; these are the cases that decide the rounding.
+namespace torch.tests
+
+test "BF16 rounds to nearest, ties to even" {
+    let cases: Vec<(u32, u16)> = [
+        (0x3f80_0000, 0x3f80), (0x3f80_7fff, 0x3f80), (0x3f80_8000, 0x3f80), (0x3f80_8001, 0x3f81), (0x3f81_8000, 0x3f82),
+        (0x8000_0000, 0x8000), (0x0000_0001, 0x0000), (0x0000_8001, 0x0001), (0x007f_ffff, 0x0080), (0x7f7f_7fff, 0x7f7f),
+        (0x7f7f_8000, 0x7f80), (0xff7f_ffff, 0xff80), (0x7f80_0000, 0x7f80), (0xff80_0000, 0xff80),
+        (0x7f80_0001, 0xffff), (0x7fc0_0000, 0xffff), (0xffff_ffff, 0xffff),
+    ]
+    for (from, want) in cases { assert torch.bf16_bits(std.f32.from_bits(from)) == want }
+    for i in 0..65536u32 {
+        let b = i.to_u16()
+        let v = torch.bf16_value(b)
+        assert v.to_bits() == i << 16
+        assert torch.bf16_bits(v) == if v == v { b } else { 0xffffu16 }
+    }
+}
+
+test "F16 rounds, overflows and keeps the top of a NaN" {
+    // around 1, the largest number, half the smallest one, and three NaNs
+    let from: Vec<u32> = [
+        0x3f80_0000, 0x3f80_1000, 0x3f80_1001, 0x3f80_3000, 0x477f_efff, 0x477f_f000, 0x3300_0000, 0x3300_0001, 0xb380_0000,
+        0x8000_0000, 0xff80_0000, 0x7f80_0001, 0xffc0_0000, 0x7fa1_2345,
+    ]
+    let want: Vec<u16> = [0x3c00, 0x3c00, 0x3c01, 0x3c02, 0x7bff, 0x7c00, 0x0000, 0x0001, 0x8001, 0x8000, 0xfc00, 0x7e00, 0xfe00, 0x7f09]
+    let x: Vec<f32> = []
+    for b in from { x.push(std.f32.from_bits(b)) }
+    let h = Vec.filled(x.len(), 0u16)
+    torch.pack_f16(x.view_of(), mut h.view_of_mut())
+    assert h == want
+    torch.unpack_f16([0x3c00u16, 0x0001u16, 0x83ffu16, 0x7c00u16], mut x[0..4])
+    assert same_bits(x[0..4], [1.0f32, 5.960_464_5e-8f32, -6.097_555e-5f32, std.f32.INFINITY])
+}
+
+test "rounding to BF16 rounds the gradient on its way back too" {
+    let t = torch.Tape.new()
+    let x = t.leaf([1.001f32, -2.51f32, 0.0f32, 1.0e-3f32], [2, 2])?
+    let y = t.bf16(x)?
+    assert t.shape_of(y).to_vec() == [2, 2]
+    let slope = t.constant([0.333_333_34f32, 1.0f32, 3.001f32, -0.1f32], [2, 2])?
+    t.backward(t.mul(y, slope)?)?
+    for i in 0..4u64 {
+        assert t.value_of(y)[i].to_bits() == torch.bf16_bits(t.value_of(x)[i]).to_u32() << 16
+        assert t.grad_of(x)[i].to_bits() == torch.bf16_bits(t.value_of(slope)[i]).to_u32() << 16
+    }
+    assert t.value_of(y)[0] == 1.0f32 && t.grad_of(x)[3] != -0.1f32
+}
+
+test "long sums and dot products lose nothing that f32 can show" {
+    let n: u64 = 100_003
+    let (x, y) = (Vec.filled(n, 0.1f32), Vec.filled(n, 3.0f32))
+    // the numbers behind 0.1f32 and 3 times it are exact in f64
+    let one = 0.1f32.to_f64()
+    assert (torch.sum_f64(x.view_of()) - one * n.to_f64()).abs() < 1.0e-8
+    assert (torch.dot_f64(x.view_of(), y.view_of()) - 3.0 * one * n.to_f64()).abs() < 1.0e-8
+    assert (torch.dot_f32(x.view_of(), y.view_of()) - 30_000.9f32).abs() > 1.0f32
+    // every place counts once, in the blocks of 32 and after them
+    for at in [0u64, 31, 32, 63, 64, 69] {
+        let z = Vec.filled(70, 0.0f32)
+        z[at] = 2.0f32
+        assert torch.sum_f64(z.view_of()) == 2.0 && torch.dot_f64(z.view_of(), Vec.filled(70, 1.5f32).view_of()) == 3.0
+    }
+    assert torch.dot_f64([], []) == 0.0
+}
+
+test "8-bit weights: scales, ties, a row of zeros and the product" {
+    let w = [127.0f32, 0.5f32, 1.5f32, -2.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.02f32, -0.011f32, 0.005f32, -0.02f32]
+    let m = torch.Int8Matrix.from_f32(w, 3, 4)?
+    assert m.scale[0] == 1.0f32 && m.scale[1] == 0.0f32
+    assert m.q[0..8].to_vec() == [127i8, 0i8, 2i8, -2i8, 0i8, 0i8, 0i8, 0i8]
+    assert m.q[8] == 127i8 && m.q[11] == -127i8 && m.q[9] == -70i8
+    let back = m.to_f32()
+    for i in 8..12u64 { assert (back[i] - w[i]).abs() <= m.scale[2] * 0.5001f32 }
+    // sizes around the four rows and eight columns taken at a time
+    for (rows, cols, n) in [(1u64, 1u64, 1u64), (3, 7, 2), (4, 8, 1), (5, 9, 3), (9, 33, 2)] {
+        let (big, x) = (torch.Int8Matrix.from_f32(pattern(rows * cols, 0).view_of(), rows, cols)?, pattern(n * cols, 50))
+        let (full, y) = (big.to_f32(), Vec.filled(n * rows, 0.0f32))
+        big.apply(x.view_of(), mut y.view_of_mut())?
+        for r in 0..n {
+            for i in 0..rows {
+                let want: f64 = 0.0
+                for j in 0..cols { want += x[r * cols + j].to_f64() * full[i * cols + j].to_f64() }
+                assert near([y[r * rows + i]], [want.to_f32()])
+            }
+        }
+    }
+    // the scale of subnormal weights is so coarse that a weight passes 127 steps
+    let tiny = torch.Int8Matrix.from_f32([std.f32.from_bits(0x8000_00bau32), std.f32.from_bits(2u32)], 1, 2)?
+    assert tiny.q == [-127i8, 2i8]
+}
+
+test "8-bit weights refuse what they cannot hold" {
+    assert (try torch.Int8Matrix.from_f32([1.0f32, 2.0f32], 1, 3)) is .Err(torch.Error.NumelMismatch)
+    for bad in [std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN] {
+        assert (try torch.Int8Matrix.from_f32([1.0f32, bad], 1, 2)) is .Err(torch.Error.NotFinite)
+    }
+    let m = torch.Int8Matrix.from_f32([1.0f32, 2.0f32], 1, 2)?
+    let out = Vec.filled(1, 0.0f32)
+    assert (try m.apply([1.0f32, 2.0f32, 3.0f32], mut out.view_of_mut())) == .Err(torch.Error.MatmulInner)
+    assert (try m.apply([1.0f32, 2.0f32, 3.0f32, 4.0f32], mut out.view_of_mut())) == .Err(torch.Error.ShapeMismatch)
+}
+
+/// Adam on `x` by hand, one number at a time in `f64`, with its moments rounded to BF16 as `kind` asks.
+priv fn adam_ref(x: f32, grads: [f32], kind: torch.Moments) -> f64 {
+    let (w, m, v) = (x.to_f64(), 0.0f64, 0.0f64)
+    let (p1, p2) = (1.0f64, 1.0f64)
+    for g in grads {
+        p1 *= 0.9
+        p2 *= 0.999
+        m = 0.9 * m + 0.1 * g.to_f64()
+        v = 0.999 * v + 0.001 * g.to_f64() * g.to_f64()
+        if kind != torch.Moments.F32 { m = torch.bf16_value(torch.bf16_bits(m.to_f32())).to_f64() }
+        if kind == torch.Moments.Bf16 { v = torch.bf16_value(torch.bf16_bits(v.to_f32())).to_f64() }
+        w = w * (1.0 - 0.01 * 0.1) - 0.01 / (1.0 - p1) * m / ((v / (1.0 - p2)).sqrt() + 1.0e-8)
+    }
+    w
+}
+
+test "Adam with moments in BF16 moves the weights by the rounded moments" {
+    // past one block of 512, so that every block and the tail count
+    let n: u64 = 1037
+    let start = pattern(n, 0)
+    for kind in [torch.Moments.F32, torch.Moments.Bf16First, torch.Moments.Bf16] {
+        let t = torch.Tape.new()
+        let w = t.param(start.clone(), [n])?
+        let tr = torch.Trainer.new(torch.Adam { lr: 0.01f32, wd: 0.1f32, moments: kind }, t)?
+        assert tr.opt.m.len() + tr.opt.m16.len() == 1 && tr.opt.v.len() + tr.opt.v16.len() == 1
+        let slopes: Vec<Vec<f32>> = [pattern(n, 7), pattern(n, 90), pattern(n, 31)]
+        for g in slopes {
+            let slope = t.constant(g.clone(), [n])?
+            let loss = t.sum(t.mul(w, slope)?)?
+            let _ = tr.step(mut t, loss)?
+        }
+        for i in 0..n {
+            let want = adam_ref(start[i], [slopes[0][i], slopes[1][i], slopes[2][i]], kind)
+            assert (t.value_of(w)[i].to_f64() - want).abs() < 1.0e-6
+        }
+        // a checkpoint brings the 16-bit moments back, and another kind of Adam refuses it
+        let bytes = tr.to_bytes(t)?
+        let other = torch.Trainer.new(torch.Adam { lr: 0.01f32, moments: kind }, t)?
+        other.load_bytes(mut t, bytes.view_of())?
+        assert other.opt.m == tr.opt.m && other.opt.m16 == tr.opt.m16 && other.opt.v == tr.opt.v && other.opt.v16 == tr.opt.v16
+        for wrong in [torch.Moments.F32, torch.Moments.Bf16First, torch.Moments.Bf16] {
+            if wrong == kind { continue }
+            let mixed = torch.Trainer.new(torch.Adam { lr: 0.01f32, moments: wrong }, t)?
+            assert (try mixed.load_bytes(mut t, bytes.view_of())) == .Err(torch.Error.BadCheckpoint)
+            // switching after the state was made is refused as well
+            mixed.opt.moments = kind
+            let loss = t.sum(w)?
+            assert (try mixed.step(mut t, loss)) == .Err(torch.Error.BadConfig)
+            t.reset()
+        }
+    }
+}

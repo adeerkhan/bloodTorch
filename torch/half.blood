@@ -1,0 +1,79 @@
+/// The 16-bit number formats: BF16, which is the top half of an `f32`, and F16, IEEE half precision.
+/// Converting from `f32` rounds to the nearest value, ties to even, with PyTorch's bits.
+namespace torch
+
+/// `x` as the bits of a BF16. Every NaN becomes `0xffff`, as in PyTorch.
+@inline
+pub fn bf16_bits(x: f32) -> u16 {
+    (bf16_round(x).to_bits() >> 16u32).to_u16()
+}
+
+/// The value of a BF16, exactly.
+@inline
+pub fn bf16_value(b: u16) -> f32 { std.f32.from_bits(b.to_u32() << 16u32) }
+
+pub fn pack_bf16(x: [f32], mut out: [u16])
+    requires x.len() == out.len() {
+    for i in 0..out.len() { out[i] = bf16_bits(x[i]) }
+}
+
+pub fn unpack_bf16(x: [u16], mut out: [f32])
+    requires x.len() == out.len() {
+    for i in 0..out.len() { out[i] = bf16_value(x[i]) }
+}
+
+/// A NaN keeps its sign and the top of its payload, as in PyTorch.
+pub fn pack_f16(x: [f32], mut out: [u16])
+    requires x.len() == out.len() {
+    for i in 0..out.len() { out[i] = std.f16.to_bits(x[i].to_f16()) }
+}
+
+pub fn unpack_f16(x: [u16], mut out: [f32])
+    requires x.len() == out.len() {
+    for i in 0..out.len() { out[i] = std.f16.from_bits(x[i]).to_f32() }
+}
+
+/// `x` rounded to the nearest BF16 value.
+@inline(always)
+@overflow(wrap)
+priv fn bf16_round(x: f32) -> f32 {
+    let u = x.to_bits()
+    // half a step less one bit, plus the lowest bit kept: a tie carries only into an odd number
+    let near = (u + 32767u32 + ((u >> 16u32) & 1u32)) & 0xffff_0000u32
+    std.f32.from_bits(if x != x { 0xffff_0000u32 } else { near })
+}
+
+priv fn round_to_bf16(mut x: [f32]) {
+    for v in mut x { v = bf16_round(v) }
+}
+
+/// [[bf16_round]] for eight lanes. They change from `f32` to `u32` and back through a buffer, because
+/// `std.simd` has no such conversion; none of that is left in the machine code.
+@inline(always)
+priv fn round_lanes(v: simd<f32, 8>) -> simd<f32, 8> {
+    let room = [0u8; 32]
+    v.store(mut room, 0)
+    let u = std.simd.u32x8.load(room, 0)
+    let odd = (u >> std.simd.u32x8.splat(16u32)) & std.simd.u32x8.splat(1u32)
+    let near = u.wrapping_add(std.simd.u32x8.splat(32767u32)).wrapping_add(odd) & std.simd.u32x8.splat(0xffff_0000u32)
+    near.store(mut room, 0)
+    std.simd.f32x8.select(v == v, std.simd.f32x8.load(room, 0), std.simd.f32x8.splat(std.f32.from_bits(0xffff_0000u32)))
+}
+
+/// `a` rounded to BF16, for training that keeps its weights and activations in 16 bits. The gradient on its
+/// way back is rounded too, as it is through PyTorch's `x.to(torch.bfloat16).to(torch.float32)`.
+pub fn Tape.bf16(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let value = t.nodes[a].value.clone()
+    round_to_bf16(mut value.view_of_mut())
+    let id = t.nodes.len()
+    let shape = t.nodes[a].shape.clone()
+    t.nodes.push(Node { op: .Bf16, a, value, shape })
+    id
+}
+
+priv fn bf16_backward(mut t: Tape, idx: u64) {
+    let g = t.nodes[idx].grad.clone()
+    round_to_bf16(mut g.view_of_mut())
+    accum_grad(mut t, t.nodes[idx].a, g)
+}

@@ -74,10 +74,10 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 |---|---|---|---|
 | N1 | Rank 0 to 4 with broadcasting, and gradients | `done` | `scripts/layers_compare.py tensor`: add, subtract, multiply, divide on the random shapes of BendTorch's `reference/test_tensor.py`, sizes 1 and 0 included, and special values; `torch/elementwise.blood` |
 | N2 | Axis sum and mean, reshape, permute, narrow, concatenate, batched matmul | `done` | same; the shapes that must be refused are in `torch/shape_tests.blood`; `torch/axes.blood` |
-| N3 | BF16 and F16 conversion | `todo` | all 65,536 patterns against PyTorch |
-| N4 | BF16 weights, moments and layer rounding | `todo` | BendTorch `test_tiny_mixed.py`, `test_tiny_bf16opt.py` cases, and the `adamw16` cases of `test_mlp.py` and `test_accum.py` |
-| N5 | Int8 weights and matmul | `todo` | |
-| N6 | Precise long sums and dot products | `todo` | |
+| N3 | BF16 and F16 conversion | `done` | `scripts/formats_compare.py half`: all 65,536 patterns of each format up and back, and 1.3 million numbers down, with PyTorch's bits; `torch/half.blood` |
+| N4 | BF16 weights, moments and layer rounding | `partial`: `Tape.bf16` and BF16 moments in `Adam`; training a Llama with them is open | the `adamw16m` and `adamw16mv` cases of `scripts/mlp_compare.py` (from BendTorch `test_mlp.py` and `test_accum.py`); still to come: `test_tiny_mixed.py`, `test_tiny_bf16opt.py` |
+| N5 | Int8 weights and matmul | `done` | `scripts/formats_compare.py int8`: numbers and scales with PyTorch's bits, products within the tolerance; `torch/int8.blood` |
+| N6 | Precise long sums and dot products | `done` | `scripts/formats_compare.py sums`: `sum_f64` and `dot_f64` within the error bound of an `f64` sum, up to a million terms; `torch/tensor.blood` |
 | N7 | safetensors reader and writer | `todo` | round trip with PyTorch, bit for bit |
 | N8 | SmolLM2-135M: loss, 3 AdamW steps, cached generation, fine-tune | `todo` | |
 | N9 | SmolLM2-360M and 1.7B | `won't do`: too large for a 15 GB machine kept light | |
