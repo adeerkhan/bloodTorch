@@ -76,6 +76,23 @@ priv fn add_into(a: [f32], b: [f32], mut out: [f32])
     }
 }
 
+/// `x += d`.
+priv fn add_assign(mut x: [f32], d: [f32])
+    requires d.len() == x.len() {
+    let n = x.len()
+    let w = (n / 8) * 8
+    let i: u64 = 0
+    while i < w {
+        let next = std.simd.f32x8.load_slice(x, i) + std.simd.f32x8.load_slice(d, i)
+        next.store_slice(mut x, i)
+        i += 8
+    }
+    while i < n {
+        x[i] += d[i]
+        i += 1
+    }
+}
+
 @inline(always)
 priv fn sub_into(a: [f32], b: [f32], mut out: [f32])
     requires a.len() == b.len() && out.len() == a.len() {
@@ -481,6 +498,33 @@ priv fn exp_nonpos(x: simd<f32, 8>) -> simd<f32, 8> {
         pow2_lane(b[4]), pow2_lane(b[5]), pow2_lane(b[6]), pow2_lane(b[7]),
     ])
     std.simd.f32x8.select(x < std.simd.f32x8.splat(-87.336_545f32), std.simd.f32x8.splat(0.0f32), p * scale)
+}
+
+/// `1 / (1 + e^-x)` in each lane, taken from `e^-|x|` so that no lane overflows.
+@inline(always)
+priv fn sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let e = exp_nonpos(-std.simd.f32x8.abs(x))
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0f32), e, one) / (one + e)
+}
+
+/// `out = 1 / (1 + e^-x)`.
+priv fn sigmoid_into(x: [f32], mut out: [f32])
+    requires out.len() == x.len() {
+    let n = x.len()
+    let w = (n / 8) * 8
+    let i: u64 = 0
+    while i < w {
+        let s = sigmoid8(std.simd.f32x8.load_slice(x, i))
+        s.store_slice(mut out, i)
+        i += 8
+    }
+    if w < n {
+        let rest: [f32; 8] = [0.0f32; 8]
+        for j in w..n { rest[j - w] = x[j] }
+        let last: [f32; 8] = std.simd.f32x8.to_array(sigmoid8(std.simd.f32x8.from_array(rest)))
+        for j in w..n { out[j] = last[j - w] }
+    }
 }
 
 /// Softmax of `x` into `p`. Returns the largest logit and the sum of `e^(x - largest)`, so that

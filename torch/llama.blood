@@ -15,7 +15,6 @@ pub const LLAMA_T: u64 = 16u64
 pub const LLAMA_B: u64 = 2u64
 pub const LLAMA_R: u64 = 32u64
 pub const LLAMA_EPS: f32 = 1e-5f32
-pub const LLAMA_SCALE: f32 = 0.35355339059327373f32
 pub const LLAMA_PARAMS: u64 = 21u64
 pub const LLAMA_FLOATS: u64 = 22_752u64
 
@@ -260,9 +259,9 @@ pub fn Llama.logits(model: Llama, x: [u64], batch: u64) -> Vec<f32> requires x.l
         let q_lin = linear_fwd(n1.view_of(), model.p[wq_idx].data.view_of(), rows, LLAMA_D, LLAMA_D)
         let k_lin = linear_fwd(n1.view_of(), model.p[wk_idx].data.view_of(), rows, LLAMA_D, LLAMA_KVD)
         let v_lin = linear_fwd(n1.view_of(), model.p[wv_idx].data.view_of(), rows, LLAMA_D, LLAMA_KVD)
-        let q = rope_apply(q_lin.view_of(), LLAMA_H, false, rows)
-        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false, rows)
-        let (attn_core, _) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of(), batch)
+        let q = rope_apply(q_lin.view_of(), LLAMA_H, false)
+        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false)
+        let (attn_core, _) = attention_forward(q.view_of(), k.view_of(), v_lin.view_of(), llama_attn(batch))
         let attn_proj = linear_fwd(attn_core.view_of(), model.p[wo_idx].data.view_of(), rows, LLAMA_D, LLAMA_D)
         let h1 = Vec.filled(rows * LLAMA_D, 0.0f32)
         let h1v = h1.view_of_mut()
@@ -380,128 +379,13 @@ priv fn rmsnorm_bwd(dy: [f32], z: [f32], rstd: [f32], g: [f32], rows: u64, d: u6
     (dx, dg)
 }
 
-priv fn rope_apply(x: [f32], heads: u64, invert: bool, rows: u64) -> Vec<f32> {
-    let out = Vec.filled(rows * heads * LLAMA_HD, 0.0f32)
-    let ov = out.view_of_mut()
-    let inv: [f32; 4] = [0.0f32; 4]
-    let base: f32 = 10000.0f32
-    for j in 0..4u64 {
-        let exp = (2.0f32 * j.to_f32()) / LLAMA_HD.to_f32()
-        inv[j] = 1.0f32 / std.f32.pow(base, exp)
-    }
-    for r in 0..rows {
-        let pos = (r % LLAMA_T).to_f32()
-        for j in 0..4u64 {
-            let ang = inv[j] * pos
-            let c = std.f32.cos(ang)
-            let s = std.f32.sin(ang)
-            for h in 0..heads {
-                let off = (r * heads + h) * LLAMA_HD + j
-                let a = x[off]
-                let b = x[off + 4u64]
-                if invert {
-                    ov[off] = a * c + b * s
-                    ov[off + 4u64] = -a * s + b * c
-                } else {
-                    ov[off] = a * c - b * s
-                    ov[off + 4u64] = a * s + b * c
-                }
-            }
-        }
-    }
-    out
+priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
+    rope_rotate(x, LLAMA_T, heads, LLAMA_HD, 10000.0f32, invert)
 }
 
-/// Causal grouped-query attention forward: returns `(core [R, D], probs [B*H*T*T])`.
-priv fn attention_fwd(q: [f32], k: [f32], v: [f32], batch: u64) -> (Vec<f32>, Vec<f32>) {
-    let core = Vec.filled((batch * LLAMA_T) * LLAMA_D, 0.0f32)
-    let probs = Vec.filled(batch * LLAMA_H * LLAMA_T * LLAMA_T, 0.0f32)
-    let cv = core.view_of_mut()
-    let pv = probs.view_of_mut()
-    for b in 0..batch {
-        for h in 0..LLAMA_H {
-            let kvh = h / 2u64
-            for i in 0..LLAMA_T {
-                let qrow = b * LLAMA_T + i
-                let scores: [f32; 16] = [0.0f32; 16]
-                let j: u64 = 0
-                while j <= i {
-                    let krow = b * LLAMA_T + j
-                    let qbase = qrow * LLAMA_D + h * LLAMA_HD
-                    let kbase = krow * LLAMA_KVD + kvh * LLAMA_HD
-                    let dot: f32 = 0.0f32
-                    for d in 0..LLAMA_HD {
-                        dot += q[qbase + d] * k[kbase + d]
-                    }
-                    scores[j] = dot * LLAMA_SCALE
-                    j += 1
-                }
-                let pbase = ((b * LLAMA_H + h) * LLAMA_T + i) * LLAMA_T
-                let _ = softmax_row(scores[0..i + 1], mut pv[pbase..pbase + i + 1])
-                j = 0
-                while j <= i {
-                    let p = pv[pbase + j]
-                    let krow = b * LLAMA_T + j
-                    let vbase = krow * LLAMA_KVD + kvh * LLAMA_HD
-                    let obase = qrow * LLAMA_D + h * LLAMA_HD
-                    for d in 0..LLAMA_HD {
-                        cv[obase + d] += p * v[vbase + d]
-                    }
-                    j += 1
-                }
-            }
-        }
-    }
-    (core, probs)
-}
-
-/// Attention forward+backward helpers; returns `(dq_rope, dk_rope, dv)`.
-priv fn attention_bwd(da: [f32], q: [f32], k: [f32], v: [f32], probs: [f32], batch: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let rows = batch * LLAMA_T
-    let dq = Vec.filled(rows * LLAMA_D, 0.0f32)
-    let dk = Vec.filled(rows * LLAMA_KVD, 0.0f32)
-    let dv = Vec.filled(rows * LLAMA_KVD, 0.0f32)
-    let dqv = dq.view_of_mut()
-    let dkv = dk.view_of_mut()
-    let dvv = dv.view_of_mut()
-    for b in 0..batch {
-        for h in 0..LLAMA_H {
-            let kvh = h / 2u64
-            for i in 0..LLAMA_T {
-                let qrow = b * LLAMA_T + i
-                let qbase = qrow * LLAMA_D + h * LLAMA_HD
-                let pbase = ((b * LLAMA_H + h) * LLAMA_T + i) * LLAMA_T
-                let dp: [f32; 16] = [0.0f32; 16]
-                let dotp: f32 = 0.0f32
-                let j: u64 = 0
-                while j <= i {
-                    let krow = b * LLAMA_T + j
-                    let vbase = krow * LLAMA_KVD + kvh * LLAMA_HD
-                    let s: f32 = 0.0f32
-                    for d in 0..LLAMA_HD {
-                        s += da[qbase + d] * v[vbase + d]
-                    }
-                    dp[j] = s
-                    dotp += probs[pbase + j] * s
-                    j += 1
-                }
-                j = 0
-                while j <= i {
-                    let p = probs[pbase + j]
-                    let ds = p * (dp[j] - dotp) * LLAMA_SCALE
-                    let krow = b * LLAMA_T + j
-                    let kbase = krow * LLAMA_KVD + kvh * LLAMA_HD
-                    for d in 0..LLAMA_HD {
-                        dqv[qbase + d] += ds * k[kbase + d]
-                        dkv[kbase + d] += ds * q[qbase + d]
-                        dvv[kbase + d] += p * da[qbase + d]
-                    }
-                    j += 1
-                }
-            }
-        }
-    }
-    (dq, dk, dv)
+/// The sizes of the Llama's grouped-query attention over `batch` sequences.
+priv fn llama_attn(batch: u64) -> AttnDims {
+    AttnDims { batch, seq: LLAMA_T, heads: LLAMA_H, kv_heads: LLAMA_KV, hd: LLAMA_HD }
 }
 
 // --- forward / backward -----------------------------------------------------------
@@ -535,9 +419,9 @@ pub fn Llama.forward(model: Llama, x: [u64], y: [u64]) -> Cache fails { Error }
         let q_lin = linear_fwd(n1.view_of(), model.p[wq_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         let k_lin = linear_fwd(n1.view_of(), model.p[wk_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
         let v_lin = linear_fwd(n1.view_of(), model.p[wv_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_KVD)
-        let q = rope_apply(q_lin.view_of(), LLAMA_H, false, LLAMA_R)
-        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false, LLAMA_R)
-        let (attn_core, probs) = attention_fwd(q.view_of(), k.view_of(), v_lin.view_of(), LLAMA_B)
+        let q = rope_apply(q_lin.view_of(), LLAMA_H, false)
+        let k = rope_apply(k_lin.view_of(), LLAMA_KV, false)
+        let (attn_core, probs) = attention_forward(q.view_of(), k.view_of(), v_lin.view_of(), llama_attn(LLAMA_B))
         let attn_proj = linear_fwd(attn_core.view_of(), model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         let h1 = Vec.filled(LLAMA_R * LLAMA_D, 0.0f32)
         let h1v = h1.view_of_mut()
@@ -671,9 +555,9 @@ pub fn Llama.backward(mut model: Llama, cache: Cache) {
         let (da_core, dwo) = linear_bwd(dh1.view_of(), core_v, model.p[wo_idx].data.view_of(), LLAMA_R, LLAMA_D, LLAMA_D)
         add_param_grad(mut model, wo_idx, dwo.view_of())
 
-        let (dq_rope, dk_rope, dv) = attention_bwd(da_core.view_of(), q_v, k_v, v_v, probs_v, LLAMA_B)
-        let dq = rope_apply(dq_rope.view_of(), LLAMA_H, true, LLAMA_R)
-        let dk = rope_apply(dk_rope.view_of(), LLAMA_KV, true, LLAMA_R)
+        let (dq_rope, dk_rope, dv) = attention_grads(da_core.view_of(), q_v, k_v, v_v, probs_v, llama_attn(LLAMA_B))
+        let dq = rope_apply(dq_rope.view_of(), LLAMA_H, true)
+        let dk = rope_apply(dk_rope.view_of(), LLAMA_KV, true)
         let wq_idx = llama_layer_index(li, 1u64)
         let wk_idx = llama_layer_index(li, 2u64)
         let wv_idx = llama_layer_index(li, 3u64)

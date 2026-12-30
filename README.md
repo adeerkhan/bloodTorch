@@ -45,7 +45,7 @@ different set of trade-offs from the Python + C++/CUDA stack:
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 46 tests include finite-difference
+  `blood test` run in about a second warm; 51 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,7 +77,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 46 tests (35 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 51 tests (40 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -110,6 +110,7 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 |---|---|
 | `torch/tensor.blood` | row-major `f32` `Tensor`, elementwise ops, packed/tiled `f32x8` matmul, softmax cross-entropy, parallel matmul |
 | `torch/autograd.blood` | reverse-mode tape: `Add`, `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`, `RowBias`, `Attention`; sequential + parallel backward; `linear_par` |
+| `torch/attention.blood` | causal attention with grouped key/value heads and RoPE, forward and backward, shared by the Tape and the Llama |
 | `torch/nn.blood` | vectorized Adam/AdamW with bias correction and SGD with momentum (vanishing moments and velocities are stored as zero, so they never turn into slow subnormals), He-normal init |
 | `torch/llama.blood` | BendTorch's two-layer Llama: forward/backward, AdamW, checkpoint bytes (BendTorch format), inference logits |
 | `torch/random.blood` | Bend-lab counter noise (Box-Muller), time embeddings, linear beta/alpha schedule, DDIM rungs |
@@ -367,8 +368,9 @@ one process leaves OpenMP pools spinning on this machine):
 
 What the kernels do: `f32x8` FMA matmul with a 4×16 register tile, `a` row slices,
 B packed into contiguous 16-column panels (the last one zero-padded, so narrow and ragged
-shapes stay on the SIMD path), and `jt`-outer loop order; fewer than 4 rows skip packing; matmul is
-split across `PoolTasks` row chunks for the parallel path.
+shapes stay on the SIMD path), and `jt`-outer loop order; fewer than 8 rows skip packing (fewer
+than 25 when `b` is over 2 MB); matmul is split across `PoolTasks` row chunks for the parallel
+path, from 0.8 million multiply-adds up.
 
 ## Status and next
 
@@ -378,7 +380,7 @@ Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+moment
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 46 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 51 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free

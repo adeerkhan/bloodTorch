@@ -72,7 +72,7 @@ test "Llama's grouped-query attention matches the same float64 reference" {
     let q = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_D, 1.0f32)
     let k = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_KVD, 1.0f32)
     let v = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_KVD, 1.0f32)
-    let (core, _) = attention_fwd(q.view_of(), k.view_of(), v.view_of(), batch)
+    let (core, _) = attention_forward(q.view_of(), k.view_of(), v.view_of(), llama_attn(batch))
     for b in 0..batch {
         for i in 0..LLAMA_T {
             for h in 0..LLAMA_H {
@@ -82,6 +82,141 @@ test "Llama's grouped-query attention matches the same float64 reference" {
                     assert (got - want[d]).abs() <= 1e-6f64 + 1e-6f64 * want[d].abs()
                 }
             }
+        }
+    }
+}
+
+/// Gradients of `q`, `k` and `v` in `f64`, written as plain loops over one position pair at a time.
+priv fn attention_grads_ref(g: [f32], q: [f32], k: [f32], v: [f32], s: AttnDims) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let dq = Vec.filled(q.len(), 0.0f64)
+    let dk = Vec.filled(k.len(), 0.0f64)
+    let dv = Vec.filled(v.len(), 0.0f64)
+    let scale = 1.0f64 / std.f64.sqrt(s.hd.to_f64())
+    for b in 0..s.batch {
+        for h in 0..s.heads {
+            for i in 0..s.seq {
+                let qi = (b * s.seq + i) * s.heads * s.hd + h * s.hd
+                let kv = b * s.seq * s.kv_heads * s.hd + h * s.kv_heads / s.heads * s.hd
+                let step = s.kv_heads * s.hd
+                let p: Vec<f64> = []
+                let total: f64 = 0.0
+                for j in 0..=i {
+                    let dot: f64 = 0.0
+                    for d in 0..s.hd { dot += q[qi + d].to_f64() * k[kv + j * step + d].to_f64() }
+                    p.push(std.f64.exp(dot * scale))
+                    total += p[j]
+                }
+                let gv: Vec<f64> = []
+                let mean: f64 = 0.0
+                for j in 0..=i {
+                    p[j] = p[j] / total
+                    let dot: f64 = 0.0
+                    for d in 0..s.hd { dot += g[qi + d].to_f64() * v[kv + j * step + d].to_f64() }
+                    gv.push(dot)
+                    mean += p[j] * dot
+                }
+                for j in 0..=i {
+                    let ds = p[j] * (gv[j] - mean) * scale
+                    for d in 0..s.hd {
+                        dq[qi + d] += ds * k[kv + j * step + d].to_f64()
+                        dk[kv + j * step + d] += ds * q[qi + d].to_f64()
+                        dv[kv + j * step + d] += p[j] * g[qi + d].to_f64()
+                    }
+                }
+            }
+        }
+    }
+    (dq, dk, dv)
+}
+
+priv fn assert_near(got: [f32], want: [f64]) {
+    assert got.len() == want.len()
+    for i in 0..got.len() { assert (got[i].to_f64() - want[i]).abs() <= 1e-6f64 + 1e-5f64 * want[i].abs() }
+}
+
+test "attention gradients match plain float64 loops" {
+    let rng = std.rand.seeded(33)
+    // Short and long sequences, a head width that is not a multiple of 8, and shared key/value heads.
+    for (seq, heads, kv_heads, hd) in [(1u64, 1u64, 1u64, 4u64), (3, 2, 2, 8), (9, 4, 2, 8), (21, 3, 3, 10), (18, 4, 1, 16)] {
+        let s = AttnDims { batch: 2, seq, heads, kv_heads, hd }
+        let q = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
+        let k = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
+        let v = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
+        let g = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
+        let (_, probs) = attention_forward(q.view_of(), k.view_of(), v.view_of(), s)
+        let (dq, dk, dv) = attention_grads(g.view_of(), q.view_of(), k.view_of(), v.view_of(), probs.view_of(), s)
+        let (wq, wk, wv) = attention_grads_ref(g.view_of(), q.view_of(), k.view_of(), v.view_of(), s)
+        assert_near(dq.view_of(), wq.view_of())
+        assert_near(dk.view_of(), wk.view_of())
+        assert_near(dv.view_of(), wv.view_of())
+    }
+}
+
+test "attention never reads a later position" {
+    let rng = std.rand.seeded(34)
+    let s = AttnDims { batch: 1, seq: 13, heads: 2, kv_heads: 2, hd: 8 }
+    let q = init_normal_vec(mut rng, 13 * 16, 1.0f32)
+    let k = init_normal_vec(mut rng, 13 * 16, 1.0f32)
+    let v = init_normal_vec(mut rng, 13 * 16, 1.0f32)
+    let (before, _) = attention_forward(q.view_of(), k.view_of(), v.view_of(), s)
+    for from in [1u64, 6, 12] {
+        let (k2, v2) = (k.clone(), v.clone())
+        for i in from * 16..13 * 16 {
+            k2[i] = 1.0e3f32
+            v2[i] = -1.0e3f32
+        }
+        let (after, _) = attention_forward(q.view_of(), k2.view_of(), v2.view_of(), s)
+        for i in 0..from * 16 { assert after[i].to_bits() == before[i].to_bits() }
+        assert after[from * 16] != before[from * 16]
+    }
+}
+
+test "sigmoid matches float64 on both sides and at the ends" {
+    let xs: Vec<f32> = []
+    for i in 0..4003u64 { xs.push((i.to_f32() - 2001.0f32) * 0.05f32) }
+    xs.push(3.0e38f32)
+    xs.push(-3.0e38f32)
+    let out = Vec.filled(xs.len(), 0.0f32)
+    sigmoid_into(xs.view_of(), mut out.view_of_mut())
+    for i in 0..xs.len() {
+        let want = 1.0f64 / (1.0f64 + std.f64.exp(-xs[i].to_f64()))
+        assert (out[i].to_f64() - want).abs() <= 3e-7f64 * want + 1e-37f64
+    }
+}
+
+test "rope turns by position, keeps lengths, and undoes itself" {
+    let rng = std.rand.seeded(35)
+    let (seq, heads, hd) = (9u64, 2u64, 6u64)
+    let x = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
+    let y = rope_rotate(x.view_of(), seq, heads, hd, 10000.0f32, false)
+    let back = rope_rotate(y.view_of(), seq, heads, hd, 10000.0f32, true)
+    for r in 0..2 * seq {
+        for h in 0..heads {
+            for j in 0..hd / 2 {
+                let at = (r * heads + h) * hd + j
+                let ang = (r % seq).to_f64() * std.f64.pow(10000.0f64, -2.0f64 * j.to_f64() / hd.to_f64())
+                let (a, b) = (x[at].to_f64(), x[at + hd / 2].to_f64())
+                assert (y[at].to_f64() - (a * std.f64.cos(ang) - b * std.f64.sin(ang))).abs() <= 1e-6f64
+                assert (y[at + hd / 2].to_f64() - (a * std.f64.sin(ang) + b * std.f64.cos(ang))).abs() <= 1e-6f64
+            }
+        }
+    }
+    for i in 0..x.len() { assert (back[i] - x[i]).abs() <= 1e-6f32 }
+}
+
+test "gradients from several uses of one node add up" {
+    let n: u64 = 11
+    let rng = std.rand.seeded(36)
+    let tape = Tape.new()
+    let x = tape.param(init_normal_vec(mut rng, n, 1.0f32), [n])?
+    let y = tape.param(init_normal_vec(mut rng, n, 1.0f32), [n])?
+    // (x + x) * y + x, so dx = 2y + 1 and dy = 2x.
+    let out = tape.add(tape.mul(tape.add(x, x)?, y)?, x)?
+    for _ in 0..2 {
+        tape.backward(out)?
+        for i in 0..n {
+            assert (tape.grad_of(x)[i] - (2.0f32 * tape.value_of(y)[i] + 1.0f32)).abs() <= 1e-6f32
+            assert (tape.grad_of(y)[i] - 2.0f32 * tape.value_of(x)[i]).abs() <= 1e-6f32
         }
     }
 }

@@ -1,0 +1,175 @@
+/// Causal multi-head attention and rotary positions, shared by `Tape` and the two-layer Llama.
+/// Each head is copied out into small matrices, so the work runs in the packed matmul kernel.
+namespace torch
+
+/// Sizes of one causal attention over `batch` sequences of `seq` positions. Query head `h` is `hd`
+/// columns of `q[batch * seq, heads * hd]` and reads key/value head `h * kv_heads / heads` of
+/// `k[batch * seq, kv_heads * hd]` and `v`.
+@derive(Copy)
+priv struct AttnDims {
+    batch: u64
+    seq: u64
+    heads: u64
+    kv_heads: u64
+    hd: u64
+}
+
+/// `out[i, d] = x[i, off + d] * scale` for the `hd` columns of one head.
+priv fn copy_head(x: [f32], width: u64, off: u64, hd: u64, scale: f32, mut out: [f32]) {
+    for i in 0..out.len() / hd {
+        let src = x[i * width + off .. i * width + off + hd]
+        for d in 0..hd { out[i * hd + d] = src[d] * scale }
+    }
+}
+
+/// `out[d, i] = x[i, off + d]`: one head, transposed.
+priv fn copy_head_transposed(x: [f32], width: u64, off: u64, hd: u64, mut out: [f32]) {
+    let seq = out.len() / hd
+    for i in 0..seq {
+        let src = x[i * width + off .. i * width + off + hd]
+        for d in 0..hd { out[d * seq + i] = src[d] }
+    }
+}
+
+/// `x[i, off + d] += head[i, d]`.
+priv fn add_head(head: [f32], width: u64, off: u64, hd: u64, mut x: [f32]) {
+    for i in 0..head.len() / hd {
+        let src = head[i * hd .. i * hd + hd]
+        for d in 0..hd { x[i * width + off + d] += src[d] }
+    }
+}
+
+/// `c[k, n] += a[k, k]^T * b[k, n]` for a lower-triangular `a`.
+priv fn add_lower_t_matmul(a: [f32], b: [f32], mut c: [f32], k: u64, n: u64)
+    requires a.len() == k * k && b.len() == k * n && c.len() == k * n {
+    let i: u64 = 0
+    while i < k {
+        let rows = std.num.min(k - i, 4)
+        for j in 0..i + rows {
+            let col: [f32; 4] = [0.0f32; 4]
+            for r in 0..rows { col[r] = a[(i + r) * k + j] }
+            add_scaled_rows(col[0..rows], b[i * n .. (i + rows) * n], mut c[j * n .. j * n + n], n)
+        }
+        i += rows
+    }
+}
+
+/// Turn `s`, the gradient of a softmax output `p`, into the gradient of its input times `scale`.
+@inline
+priv fn softmax_row_grad(p: [f32], mut s: [f32], scale: f32)
+    requires p.len() == s.len() {
+    let dot = dot_f32(p, s)
+    for j in 0..s.len() { s[j] = p[j] * (s[j] - dot) * scale }
+}
+
+/// Attention output `[batch * seq, heads * hd]` and probabilities `[batch, heads, seq, seq]`.
+/// Scores are scaled by `1 / sqrt(hd)`; probabilities past a row's own position are zero.
+priv fn attention_forward(q: [f32], k: [f32], v: [f32], s: AttnDims) -> (Vec<f32>, Vec<f32>)
+    requires q.len() == s.batch * s.seq * s.heads * s.hd && k.len() == s.batch * s.seq * s.kv_heads * s.hd && v.len() == k.len() {
+    let (seq, hd) = (s.seq, s.hd)
+    let (qw, kw) = (s.heads * hd, s.kv_heads * hd)
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let out = Vec.filled(q.len(), 0.0f32)
+    let probs = Vec.filled(s.batch * s.heads * seq * seq, 0.0f32)
+    let qh = Vec.filled(seq * hd, 0.0f32)
+    let kt = Vec.filled(seq * hd, 0.0f32)
+    let vh = Vec.filled(seq * hd, 0.0f32)
+    let oh = Vec.filled(seq * hd, 0.0f32)
+    let scores = Vec.filled(seq * seq, 0.0f32)
+    let packed: Vec<f32> = []
+    for b in 0..s.batch {
+        let kb = k[b * seq * kw .. (b + 1) * seq * kw]
+        let vb = v[b * seq * kw .. (b + 1) * seq * kw]
+        for h in 0..s.heads {
+            let kv_off = h * s.kv_heads / s.heads * hd
+            copy_head(q[b * seq * qw .. (b + 1) * seq * qw], qw, h * hd, hd, scale, mut qh.view_of_mut())
+            copy_head_transposed(kb, kw, kv_off, hd, mut kt.view_of_mut())
+            copy_head(vb, kw, kv_off, hd, 1.0f32, mut vh.view_of_mut())
+            matmul_f32_scratch(qh.view_of(), kt.view_of(), mut scores.view_of_mut(), seq, hd, seq, mut packed)
+            let base = (b * s.heads + h) * seq * seq
+            for i in 0..seq {
+                let _ = softmax_row(scores[i * seq .. i * seq + i + 1], mut probs[base + i * seq .. base + i * seq + i + 1])
+            }
+            matmul_f32_scratch(probs[base .. base + seq * seq], vh.view_of(), mut oh.view_of_mut(), seq, seq, hd, mut packed)
+            add_head(oh.view_of(), qw, h * hd, hd, mut out[b * seq * qw .. (b + 1) * seq * qw])
+        }
+    }
+    (out, probs)
+}
+
+/// Gradients of `q`, `k` and `v` from `g`, the gradient of [[attention_forward]]'s output.
+priv fn attention_grads(g: [f32], q: [f32], k: [f32], v: [f32], probs: [f32], s: AttnDims) -> (Vec<f32>, Vec<f32>, Vec<f32>)
+    requires g.len() == q.len() && probs.len() == s.batch * s.heads * s.seq * s.seq {
+    let (seq, hd) = (s.seq, s.hd)
+    let (qw, kw) = (s.heads * hd, s.kv_heads * hd)
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let dq = Vec.filled(q.len(), 0.0f32)
+    let dk = Vec.filled(k.len(), 0.0f32)
+    let dv = Vec.filled(v.len(), 0.0f32)
+    let gh = Vec.filled(seq * hd, 0.0f32)
+    let vt = Vec.filled(seq * hd, 0.0f32)
+    let xh = Vec.filled(seq * hd, 0.0f32)
+    let dh = Vec.filled(seq * hd, 0.0f32)
+    let ds = Vec.filled(seq * seq, 0.0f32)
+    let packed: Vec<f32> = []
+    for b in 0..s.batch {
+        let (q0, q1) = (b * seq * qw, (b + 1) * seq * qw)
+        let (k0, k1) = (b * seq * kw, (b + 1) * seq * kw)
+        for h in 0..s.heads {
+            let kv_off = h * s.kv_heads / s.heads * hd
+            let base = (b * s.heads + h) * seq * seq
+            let p = probs[base .. base + seq * seq]
+            // How much each probability matters: g . v^T, then back through softmax and scale.
+            copy_head(g[q0..q1], qw, h * hd, hd, 1.0f32, mut gh.view_of_mut())
+            copy_head_transposed(v[k0..k1], kw, kv_off, hd, mut vt.view_of_mut())
+            matmul_f32_scratch(gh.view_of(), vt.view_of(), mut ds.view_of_mut(), seq, hd, seq, mut packed)
+            for i in 0..seq {
+                softmax_row_grad(p[i * seq .. i * seq + i + 1], mut ds[i * seq .. i * seq + i + 1], scale)
+                for j in i + 1..seq { ds[i * seq + j] = 0.0f32 }
+            }
+            copy_head(k[k0..k1], kw, kv_off, hd, 1.0f32, mut xh.view_of_mut())
+            matmul_f32_scratch(ds.view_of(), xh.view_of(), mut dh.view_of_mut(), seq, seq, hd, mut packed)
+            add_head(dh.view_of(), qw, h * hd, hd, mut dq[q0..q1])
+            copy_head(q[q0..q1], qw, h * hd, hd, 1.0f32, mut xh.view_of_mut())
+            for x in mut dh { x = 0.0f32 }
+            add_lower_t_matmul(ds.view_of(), xh.view_of(), mut dh.view_of_mut(), seq, hd)
+            add_head(dh.view_of(), kw, kv_off, hd, mut dk[k0..k1])
+            for x in mut dh { x = 0.0f32 }
+            add_lower_t_matmul(p, gh.view_of(), mut dh.view_of_mut(), seq, hd)
+            add_head(dh.view_of(), kw, kv_off, hd, mut dv[k0..k1])
+        }
+    }
+    (dq, dk, dv)
+}
+
+/// Rotate every head of `x[rows, heads * hd]` by its row's position, `row % seq`: columns `j` and
+/// `j + hd / 2` turn by `pos * base^(-2j / hd)`, or back by it when `invert` is set.
+priv fn rope_rotate(x: [f32], seq: u64, heads: u64, hd: u64, base: f32, invert: bool) -> Vec<f32>
+    requires hd % 2 == 0 && hd > 0 && heads > 0 && x.len() % (heads * hd) == 0 {
+    let half = hd / 2
+    let cos = Vec.with_capacity(seq * half)
+    let sin = Vec.with_capacity(seq * half)
+    for pos in 0..seq {
+        for j in 0..half {
+            let ang = pos.to_f32() * (1.0f32 / std.f32.pow(base, (2 * j).to_f32() / hd.to_f32()))
+            cos.push(std.f32.cos(ang))
+            sin.push(if invert { -std.f32.sin(ang) } else { std.f32.sin(ang) })
+        }
+    }
+    let out = Vec.filled(x.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    for r in 0..x.len() / (heads * hd) {
+        let at = r % seq * half
+        let c = cos[at .. at + half]
+        let s = sin[at .. at + half]
+        for h in 0..heads {
+            let off = (r * heads + h) * hd
+            let xs = x[off .. off + hd]
+            for j in 0..half {
+                ov[off + j] = xs[j] * c[j] - xs[j + half] * s[j]
+                ov[off + half + j] = xs[j] * s[j] + xs[j + half] * c[j]
+            }
+        }
+    }
+    out
+}

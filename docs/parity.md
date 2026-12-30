@@ -25,7 +25,7 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | F5 | Softmax and cross-entropy were scalar, in five copies | `done` | one 8-lane kernel, one thread: softmax 64x65 30.8 to 3.0 us (PyTorch 5.8), cross-entropy 30.5 to 4.1 us (PyTorch 6.4); worst of eight shapes 1.3x PyTorch |
 | F6 | Few rows times a very large matrix | `done` | 4x1024x1024: 576 to 195 us, PyTorch 127; 8x1024x1024: 648 to 332 us, PyTorch 223 (one thread) |
 | F7 | Small matmuls gain little from threads | `partial`: 64x784x128 still takes about 65 us, PyTorch 26 | below 0.8 million multiply-adds the threads cost more than they saved and are no longer used: 64x128x10 went from 19.7 to 4.5 us. The rest is start-up: the pool starts chunks about 1.3 us apart, and most run on this CPU's slower cores (19 us a chunk against 10) |
-| F8 | The looped transformer trains slower than PyTorch | `todo` | plain arm, 2,000 steps: 32.5 s; PyTorch 17.9 s (one thread) |
+| F8 | The looped transformer trains slower than PyTorch | `done` | plain arm, 200 steps, one thread: 3.7 to 1.6 s, PyTorch 2.4 s; looped arm 4.0 s, PyTorch 5.2 s. Attention forward 976 to 228 us (PyTorch 237), backward 1,459 to 675 us (PyTorch 424) |
 | F9 | Adam's update was written twice, one of them scalar | `done` | one shared 8-lane kernel; Llama step 84 to 10 us (22,752 weights, one thread) |
 | F10 | `1 - beta` was computed in `f32` | `done` | betas are `f64` now. Second moments were off by 1.3e-5 relative, now within 1e-6. Training did not drift because of it: after 100 steps the tiny Llama was 0.5x as far from a float64 run as PyTorch before, 0.6x after |
 | F11 | `backward_par` was only tested to 1e-5 | `done` | identical bits for loss and every gradient, seven batch sizes from 1 to 131 |
