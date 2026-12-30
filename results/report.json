@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-30T08:48:56.054918+00:00",
+  "generated_at": "2026-12-30T09:34:42.722214+00:00",
   "git": {
-    "commit": "5dc264a",
+    "commit": "c6a9e95",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -62,6 +62,14 @@
       "last_line": "mlp twin: PASS"
     },
     {
+      "file": "layers_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Every layer outside the model twins: forward and all gradients vs PyTorch, 10 seeds",
+      "command": "python3 scripts/layers_compare.py",
+      "last_line": "layers twin: PASS"
+    },
+    {
       "file": "diffusion_digits_compare.txt",
       "exists": true,
       "status": "PASS",
@@ -107,7 +115,7 @@
       "status": "MEASURED",
       "what": "MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default",
       "command": "python3 scripts/mnist_compare.py",
-      "last_line": "| batch=256 | PyTorch default | 485 | 93.56% | 0.4435 |"
+      "last_line": "| batch=256 | PyTorch default | 568 | 93.56% | 0.4435 |"
     },
     {
       "file": "cuda_matmul.txt",

@@ -189,6 +189,9 @@ GPU evaluation (10k test rows) takes 7 ms. GPU training is 4.0x faster than the
 28-thread Blood CPU run on this small MLP (4.8x in an earlier run) and ~7x faster
 than PyTorch eager GPU: PyTorch pays per-op launch and autograd overhead across 938
 tiny batches, while Blood launches 4 cuBLAS calls plus 7 NVRTC kernels per batch.
+That CPU run is older than the CPU speedups since: an epoch now takes about 270 ms
+(`results/mnist_compare.md`), so today the GPU would be about 1.4x faster. The two have not been timed
+side by side again.
 On large matmuls PyTorch GPU is competitive (see above). The isolated cu130 install
 lived on the home filesystem (`/home/adeerkhan/github/blood/.venv-cu130`) because
 `/tmp/opencode` is a small tmpfs and hit `Disk quota exceeded`.

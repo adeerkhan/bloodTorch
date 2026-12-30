@@ -28,7 +28,7 @@ Blood, and comparing it with PyTorch / NumPy on the same machine.
 | ML-adjacent packages | `pkg/kmeans` (SIMD + tasks), `pkg/gguf` (zero-copy GGUF header/tensor table), `pkg/arrow`, `pkg/parquet`, `pkg/csv`, `pkg/image`, `pkg/math`, `pkg/uint`, `pkg/rational`, `pkg/decimal` | No tensor, autograd, optimizer, tokenizer, or NN package |
 | GPU | `pkg/gpu` is a pure-Blood host primitive layer (layout, lease tracker, ring, cache, handles, service contract) with a simulator | No compute backend in-tree; rendering drivers live in `pkg/ui`; CUDA/cuBLAS reachable through `extern service` FFI (`libcuda.so.1` exists here) |
 | FFI / interop | `extern service`, `@export`/`@c_fn`, C headers via `abi.C`, staticlib/cdylib, WebAssembly targets | Can bind OpenBLAS, CUDA, tokenizers, or run in a browser |
-| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 64 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
+| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 83 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
 | Build / inner loop | `blood check` ~1 s warm, `blood test` ~1 s warm (cached), `blood bench`, `blood profile`, PGO/LTO flags | Fast iteration on kernels and tests |
 
 Summary: Blood has the **systems primitives** an ML runtime needs (numerics,
@@ -49,8 +49,11 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `RowBias`, `Attention`; persistent parameter leaves + `reset()` truncating
   per-batch graph nodes; sequential and parallel (`backward_par`) backward passes;
   `linear_par`.
-- `torch/attention.blood`: causal attention with grouped key/value heads and RoPE,
-  forward and backward, shared by the Tape and the Llama.
+- `torch/activation.blood`, `torch/norm.blood`, `torch/conv.blood`: sigmoid, tanh-form
+  GELU, log-softmax, NLL and reproducible dropout; group, instance and batch norm;
+  1D and 2D convolutions, the transposed 1D one, and max pooling.
+- `torch/attention.blood`: causal and full attention with grouped key/value heads, 1D
+  and 2D RoPE, forward and backward, shared by the Tape and the Llama.
 - `torch/nn.blood`: vectorized AdamW, Adam with L2 decay, and SGD with momentum.
 - `torch/train.blood`: `Trainer`, one training step for any model and optimizer, with
   gradient accumulation, clipping by global norm, warm-up and cosine learning rates,
@@ -74,7 +77,7 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `scripts/make_charts.py` builds the README SVGs; `scripts/fetch_mnist.sh`.
 - `docs/case-for-blood.md`, `README.md`, `docs/assets/*.svg`, `results/*.md`.
 
-64 tests pass (53 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
+83 tests pass (72 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
 has no `unsafe` and no FFI; `cuda/` is the FFI boundary and uses `std.Unsafe` only
 for the host kernel-argument array. Parallel and sequential training produce
 bitwise-identical loss and accuracy (row chunks preserve every output element's
@@ -126,29 +129,29 @@ He-normal init, 60k train / 10k test). Blood release build; PyTorch CPU.
 
 | Config | Run | Avg epoch | Test acc | Loss |
 |---|---|---:|---:|---:|
-| default (2 epochs) | Blood parallel (`PoolTasks`) | 480 ms | 96.52% | 0.1344 |
-| default (2 epochs) | Blood sequential | 678 ms | 96.52% | 0.1344 |
-| default (2 epochs) | PyTorch 1 thread | 1028 ms | 96.80% | 0.1335 |
-| default (2 epochs) | PyTorch default (20t) | 840 ms | 96.80% | 0.1335 |
-| wide h=512 (1 epoch) | Blood parallel | 1565 ms | 96.74% | 0.2282 |
-| wide h=512 (1 epoch) | Blood sequential | 2759 ms | 96.74% | 0.2282 |
-| wide h=512 (1 epoch) | PyTorch 1 thread | 2639 ms | 96.69% | 0.2266 |
-| wide h=512 (1 epoch) | PyTorch default | 1906 ms | 96.66% | 0.2265 |
-| batch=256 (1 epoch) | Blood parallel | 370 ms | 93.44% | 0.4379 |
-| batch=256 (1 epoch) | Blood sequential | 649 ms | 93.44% | 0.4379 |
-| batch=256 (1 epoch) | PyTorch 1 thread | 694 ms | 93.56% | 0.4435 |
-| batch=256 (1 epoch) | PyTorch default | 485 ms | 93.56% | 0.4435 |
+| default (2 epochs) | Blood parallel (`PoolTasks`) | 271 ms | 96.52% | 0.1344 |
+| default (2 epochs) | Blood sequential | 402 ms | 96.52% | 0.1344 |
+| default (2 epochs) | PyTorch 1 thread | 906 ms | 96.80% | 0.1335 |
+| default (2 epochs) | PyTorch default (20t) | 756 ms | 96.80% | 0.1335 |
+| wide h=512 (1 epoch) | Blood parallel | 880 ms | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | Blood sequential | 1562 ms | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | PyTorch 1 thread | 2496 ms | 96.69% | 0.2266 |
+| wide h=512 (1 epoch) | PyTorch default | 1436 ms | 96.66% | 0.2265 |
+| batch=256 (1 epoch) | Blood parallel | 173 ms | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | Blood sequential | 370 ms | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | PyTorch 1 thread | 656 ms | 93.56% | 0.4435 |
+| batch=256 (1 epoch) | PyTorch default | 568 ms | 93.56% | 0.4435 |
 
 Reading:
 
-- Blood parallel was the fastest run in all three configs of the latest paired run
-  (480 vs 840 ms for PyTorch's default threads on the default model). Earlier runs,
-  before the matmul and Adam fixes, had PyTorch's threads ahead on the wide model.
-- Blood sequential beat PyTorch 1-thread on default (678 vs 1028 ms) and batch=256,
-  and was 5% slower on the wide model. The small accuracy gap comes from RNG/init/shuffle order.
-- Phase split (MNIST default, parallel): gather ~25 ms, forward ~130 ms,
-  backward ~425 ms, Adam ~125 ms per epoch. Backward is the next target
-  (transposes, 4 temporary allocations per batch, and small-matmul overhead).
+- Blood parallel was the fastest run in all three configs of the latest run
+  (271 vs 756 ms for PyTorch's default threads on the default model).
+- Blood sequential beat PyTorch 1-thread in all three (402 vs 906 ms on the default model).
+  The small accuracy gap comes from RNG/init/shuffle order.
+- The input images are constants, so the first layer no longer works out a gradient for
+  them. That gradient was a third of the epoch; PyTorch never computed it either.
+- Phase split (MNIST default, parallel): gather ~24 ms, forward ~82 ms,
+  backward ~119 ms, Adam ~49 ms per epoch.
 
 ### 5.2 Matmul and kernels
 
@@ -411,6 +414,9 @@ in NVRTC-compiled CUDA kernels, launched from Blood:
 
 GPU training is 4.0x faster than 28-thread Blood CPU on this small MLP (4.8x in
 an earlier run) and ~7x faster than PyTorch eager GPU; GPU evaluation takes 7 ms.
+That CPU run is older than the CPU speedups since: an epoch now takes about 270 ms
+(`results/mnist_compare.md`), so today the GPU would be about 1.4x faster. The two have not been timed
+side by side again.
 PyTorch GPU matmul throughput (`results/torch_gpu_matmul.txt`) is 509 / 1715 /
 3941 / 2102 GFLOP/s on the four shapes, competitive with or faster than our
 `matmul64v` on 512³/1024³ (2261 / 3485 GF/s) and slower on 784x64x128. The two `cuda_demo` tests compare GPU forward logits and
@@ -530,7 +536,7 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
    GFLOP/s; earlier run 815 vs 802) and is faster on Adam (0.049 vs 0.263 ms) and
    elementwise add (0.353 vs 0.408 ms).
 4. **Fast feedback and strong tooling built in.** Warm `blood check`/`blood
-   test` ~1 s, 64 tests with finite-difference gradient checks, `@budget`
+   test` ~1 s, 83 tests with finite-difference gradient checks, `@budget`
    allocation budgets, service mocking via `provide`, property/model checking
    (`pkg/verify`), incremental store, `blood bench`/`profile`, PGO/LTO flags.
 5. **A path to everything else.** `extern service` FFI reaches OpenBLAS/CUDA;
@@ -604,11 +610,11 @@ pure-Blood tensor/autograd/transformer stack reproduces BendTorch's MNIST and
 two-layer Llama twins, Bend-lab's flow-2d (within 8e-6), classical tasks,
 diffusion-digits (first loss within 6.4e-6) and the looped transformer (exact
 first losses, same plain-arm final loss and evaluation as Bend-lab and PyTorch),
-trains MNIST at ~96.5% in the same range as single-thread PyTorch, with
+trains MNIST at ~96.5% in less than half of single-thread PyTorch's time, with
 bitwise-deterministic parallelism, ~1 s edit-check-test cycles, kernels reaching
 ~100 GFLOP/s single-thread and ~800 GFLOP/s with `PoolTasks`, and a pure-Blood
 CUDA FFI path (driver API + NVRTC + cuBLAS) that compiles and runs kernels on an
-sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only and trains MNIST 4.8x faster
+sm_120 RTX 5060 at up to ~5.1 TFLOP/s device-only and trains MNIST faster
 than 28-thread CPU Blood. It is not yet a
 GPU training platform: the shared tensor ecosystem, device-resident GPU tensors,
 cuBLAS/cuDNN, bounds-check-free kernels, and a PyTorch-competitive GPU baseline

@@ -40,12 +40,11 @@ different set of trade-offs from the Python + C++/CUDA stack:
   confined to the CUDA launch glue in `cuda/`, which is an FFI boundary.
 - **Deterministic parallelism is real.** `PoolTasks` row-chunked matmul splits output
   rows only, so the parallel training run produces the **same loss and accuracy** as
-  sequential element for element (tests assert gradients match to 1e-5; MNIST runs
-  match exactly). Parallel Blood matmul reached 473–808 GFLOP/s on 1024³ across runs,
+  sequential element for element (tests assert that every gradient has the same bits). Parallel Blood matmul reached 473–808 GFLOP/s on 1024³ across runs,
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
-- **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
+- **Transparent kernels, fast inner loop.** The Tape/tensor core is ~4.1k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 64 tests include finite-difference
+  `blood test` run in about a second warm; 83 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,7 +76,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 64 tests (53 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 83 tests (72 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -137,8 +136,11 @@ To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?
 | Path | What it is |
 |---|---|
 | `torch/tensor.blood` | row-major `f32` `Tensor`, elementwise ops, packed/tiled `f32x8` matmul, softmax cross-entropy, parallel matmul |
-| `torch/autograd.blood` | reverse-mode tape: `Add`, `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`, `RowBias`, `Attention`; sequential + parallel backward; `linear_par` |
-| `torch/attention.blood` | causal attention with grouped key/value heads and RoPE, forward and backward, shared by the Tape and the Llama |
+| `torch/autograd.blood` | reverse-mode tape: `Add`, `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`, `RowBias`, `Attention`; `Add` and `Mul` broadcast as PyTorch does; constant inputs, which take no gradient; sequential + parallel backward; `linear_par` |
+| `torch/activation.blood` | `Sigmoid`, tanh-form `GELU`, `LogSoftmax`, `NLL`, and `Dropout` with a mask that depends only on seed and step |
+| `torch/norm.blood` | `GroupNorm`, `InstanceNorm` (a group per channel) and `BatchNorm` with running statistics |
+| `torch/conv.blood` | `Conv1d`, `Conv2d`, transposed `Conv1d` with stride, padding, dilation and groups; `MaxPool2d` |
+| `torch/attention.blood` | causal and full attention with grouped key/value heads, 1D and 2D RoPE, forward and backward, shared by the Tape and the Llama |
 | `torch/nn.blood` | vectorized AdamW, Adam with L2 decay, and SGD with momentum (vanishing moments and velocities are stored as zero, so they never turn into slow subnormals); settings that cannot work are refused before a weight changes |
 | `torch/train.blood` | `Trainer`: one training step for any model and optimizer, gradient accumulation, clipping by global norm, warm-up and cosine learning rates, checkpoints that resume with the same bits, fan-in and norm initializers |
 | `torch/llama.blood` | BendTorch's two-layer Llama: forward/backward, AdamW, checkpoint bytes (BendTorch format), inference logits |
@@ -154,6 +156,7 @@ To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?
 | `demos/diffusion2d.blood` | Bend-lab two-moons DDPM twin: 10→64→64→2 SiLU denoiser, ancestral + DDIM sampling |
 | `demos/char_lm.blood` | Generic 2-layer causal char transformer built from the Tape ops; saves and resumes |
 | `demos/mlp_twin.blood` | BendTorch's two small test models, run with every training feature |
+| `demos/layers_twin.blood` | runs one layer on numbers from a file; `scripts/layers_compare.py` compares it with PyTorch |
 | `demos/periodic_transformer.blood` | Bend-lab one-block periodic transformer with grads mode |
 | `demos/cancer_knn.blood`, `demos/wine_pca.blood`, `demos/iris_mlp.blood`, `demos/wine_kmeans.blood`, `demos/cancer_naive_bayes.blood`, `demos/iris_crossval.blood` | Bend-lab classical tasks |
 | `bench/main.blood`, `torch/bench_tests.blood` | matmul, add, cross-entropy, softmax and Adam benchmarks |
@@ -178,6 +181,7 @@ and checks them with BendTorch's tolerance
 | BendTorch tiny Llama (`demos/tiny_llama.blood`) | grads on batch 0; 20 AdamW steps vs f32/f64; greedy generation; save 30 + resume 20 vs train 50 | **PASS** — grads 22,753 numbers, 4,193 bit-identical, worst 0.013 of tolerance; train-20 worst 0.923 (f32) / 0.862 (f64); generation 64/64 same ids; checkpoint 273,032 bytes resumed equals 50 steps bit-for-bit (`results/bendtorch_tiny_twin.txt`) |
 | Bend-lab flow-2d (`demos/flow2d.blood`) | 6000 AdamW steps train+Euler sample vs PyTorch twin and Bend-lab record (`results/bend_lab_flow2d_run.json`) | **PASS** — first loss delta 1.0e-8 vs torch, final 0.835964 vs torch 0.835968 vs record 0.835969, all 7 gates vs both; 6000-step curve max delta 0.0008; Blood train+sample 1.98 s vs PyTorch train 4.67 s (`results/flow2d_compare.txt`) |
 | Bend-lab classical (`demos/{cancer_knn,wine_pca,iris_mlp}.blood`) | cancer 3-NN accuracy; wine PCA explained variance; iris 4→8→3 MLP | **PASS** — cancer `0.978102189781` = NumPy = Bend-lab; wine PCA `0.275442604414` = both; iris accuracy `0.986667` = NumPy, `0.973333` Bend-lab (within 0.06 gate), loss `1.0798371 → 0.0421533` (`results/classical_compare.txt`) |
+| Every other layer (`demos/layers_twin.blood`) | 2,350 cases over 10 seeds: activations, losses, dropout, broadcasting, norms, convolutions, pooling, attention, RoPE, adaLN, AdaIN; forward and every gradient, sequential and parallel | **PASS** — 488,113 numbers, worst 0.939 of tolerance (`results/layers_compare.txt`) |
 | Generic char transformer (`demos/char_lm.blood`) | 2-layer transformer (65 vocab, d=32, 2 heads, T=16, B=4, FF=64) built from Tape ops; grads and 20 AdamW steps vs PyTorch twin with same init/batches | **PASS** — grads 25,602 numbers, 3,837 bit-identical, worst 0.031 of tolerance; 20 losses worst 0.012; loss `4.149003 → 3.677403` vs torch `4.149003 → 3.677403`; 30 steps, a checkpoint and 20 more in a new process equal 50 steps bit-for-bit (`results/char_lm_compare.txt`) |
 | BendTorch small models (`demos/mlp_twin.blood`) | 7-6-3 MLP and Linear(4→2): SGD, momentum, Adam, Adam with L2 decay and AdamW over 12 seeds; accumulation; clipping; learning-rate plans; resume | **PASS** — 27,651 numbers, worst 0.089 of tolerance; four batches of 5 rows match one of 20 within 1.2e-7; one batch gives a whole step's bits (`results/mlp_compare.txt`) |
 | Bend-lab diffusion-digits (`demos/diffusion_digits.blood`) | optdigits first 1024 rows, 72→64→64→64 SiLU, 3000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — `data_mean` exact; first loss 1.0038942 vs 1.0038943 (rel 1.3e-7, gate 1e-4); final 0.0130414 vs NumPy 0.0444931 / Bend 0.0416787 (not gated: one rounding step in the starting weights moves it between 0.01 and 0.07, see `docs/parity.md` F12); sample mean/std 0.3792/0.3520 vs NumPy 0.3807/0.3594 / Bend 0.3846/0.3549; Blood 8.7 s train vs NumPy 23.3 s (`results/diffusion_digits_compare.txt`) |
@@ -340,6 +344,9 @@ GPU evaluation of the 10k test rows takes 7 ms. GPU training is **4.0x** faster
 than 28-thread Blood CPU (4.8x in an earlier run) and **~7x** faster than PyTorch
 eager GPU on this tiny-batch MLP (PyTorch pays per-op launch/autograd overhead
 for 938 tiny batches; on large matmuls PyTorch GPU is competitive, see below).
+That CPU run is older than the CPU speedups since: an epoch now takes about 270 ms
+(`results/mnist_compare.md`), so today the GPU would be about 1.4x faster. The two have not been timed
+side by side again.
 The isolated cu130 install needed a venv on the home filesystem because
 `/tmp/opencode` is a small tmpfs (`Disk quota exceeded`). The `cuda_demo` tests check GPU forward
 logits and one complete AdamW step (gradients, bias grads, ReLU backward, AdamW)
@@ -365,21 +372,21 @@ a few cores, which slows runs with many threads the most; raw outputs are in [`r
 
 | Config | Run | Epoch ms | Test acc | Loss |
 |---|---|---:|---:|---:|
-| default (2 epochs) | Blood parallel (`PoolTasks`) | 480 | 96.52% | 0.1344 |
-| default (2 epochs) | Blood sequential | 678 | 96.52% | 0.1344 |
-| default (2 epochs) | PyTorch 1 thread | 1028 | 96.80% | 0.1335 |
-| default (2 epochs) | PyTorch default (20t) | 840 | 96.80% | 0.1335 |
-| wide h=512 (1 epoch) | Blood parallel | 1565 | 96.74% | 0.2282 |
-| wide h=512 (1 epoch) | Blood sequential | 2759 | 96.74% | 0.2282 |
-| wide h=512 (1 epoch) | PyTorch 1 thread | 2639 | 96.69% | 0.2266 |
-| wide h=512 (1 epoch) | PyTorch default | 1906 | 96.66% | 0.2265 |
-| batch=256 (1 epoch) | Blood parallel | 370 | 93.44% | 0.4379 |
-| batch=256 (1 epoch) | Blood sequential | 649 | 93.44% | 0.4379 |
-| batch=256 (1 epoch) | PyTorch 1 thread | 694 | 93.56% | 0.4435 |
-| batch=256 (1 epoch) | PyTorch default | 485 | 93.56% | 0.4435 |
+| default (2 epochs) | Blood parallel (`PoolTasks`) | 271 | 96.52% | 0.1344 |
+| default (2 epochs) | Blood sequential | 402 | 96.52% | 0.1344 |
+| default (2 epochs) | PyTorch 1 thread | 906 | 96.80% | 0.1335 |
+| default (2 epochs) | PyTorch default (20t) | 756 | 96.80% | 0.1335 |
+| wide h=512 (1 epoch) | Blood parallel | 880 | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | Blood sequential | 1562 | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | PyTorch 1 thread | 2496 | 96.69% | 0.2266 |
+| wide h=512 (1 epoch) | PyTorch default | 1436 | 96.66% | 0.2265 |
+| batch=256 (1 epoch) | Blood parallel | 173 | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | Blood sequential | 370 | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | PyTorch 1 thread | 656 | 93.56% | 0.4435 |
+| batch=256 (1 epoch) | PyTorch default | 568 | 93.56% | 0.4435 |
 
-Blood parallel was the fastest run in all three configs of this paired run, and Blood
-sequential was slower than PyTorch 1-thread only on the wide model.
+Blood parallel was the fastest run in all three configs, and Blood sequential beat PyTorch on one
+thread in all three. The accuracies differ because the two draw different starting weights and batches.
 
 ### Kernels — paired run
 
@@ -411,12 +418,13 @@ path, from 0.8 million multiply-adds up.
 
 Working: tensors, SIMD matmul, full transformer op set in the Tape (including
 RMSNorm, RoPE, LinearNB, GatherRows, Softmax/SoftmaxCausal, LayerNorm, GELU,
-Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+momentum,
+Embedding, Transpose, RowBias, causal or full Attention with shared key/value heads,
+2D RoPE), convolutions, max pooling, group/instance/batch norm, dropout, Adam/AdamW/SGD+momentum,
 a `Trainer` with accumulation, clipping, schedules and checkpoints,
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 64 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 83 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free
