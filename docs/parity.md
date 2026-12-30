@@ -31,7 +31,7 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | F11 | `backward_par` was only tested to 1e-5 | `done` | identical bits for loss and every gradient, seven batch sizes from 1 to 131 |
 | F12 | diffusion-digits' final loss differs from both references | `todo` | Blood 0.0278, NumPy 0.0445, Bend 0.0417; cause unknown |
 | F13 | The looped arm differs from one Bend-lab record | `todo` | 2.1453705 here and in PyTorch, 2.2999907 recorded; cause unknown |
-| F14 | `demos/flow2d.blood`'s header gives the wrong weight decay | `todo` | says 0.1, runs 0.0 |
+| F14 | `demos/flow2d.blood`'s header gave the wrong weight decay | `done` | the code was right: Bend-lab also runs 0. The 0.1 was the next field of its config, `1 - beta1` |
 | F15 | README text and table disagree on softmax and cross-entropy | `todo` | text 1.3-1.6x slower, table 3.8x and 4.8x |
 | F16 | Benchmark tables and charts predate F1 and F2 | `todo` | - |
 

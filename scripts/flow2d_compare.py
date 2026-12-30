@@ -2,7 +2,7 @@
 """Check bloodTorch's flow-2d twin against PyTorch and Bend-lab's record.
 
 Runs `demos.flow2d` (3 -> 128 -> 128 -> 2 SiLU MLP, full batch 128, AdamW
-lr 3e-3 wd 0.1, 6000 steps) and the same network in PyTorch with Bend-lab's
+lr 3e-3 wd 0, 6000 steps) and the same network in PyTorch with Bend-lab's
 exact initial weights, data order, U32 Weyl levels and per-step Box-Muller
 noise, then compares with each other and `results/bend_lab_flow2d_run.json`.
 """

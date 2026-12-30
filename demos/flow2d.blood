@@ -1,6 +1,6 @@
 /// Rectified flow on two moons: a port of Bend-lab's
 /// examples/diffusion/flow_matching/main.bend. Three linear layers with SiLU
-/// (3 -> 128 -> 128 -> 2), full batch of 128 points, AdamW lr 3e-3 wd 0.1 for
+/// (3 -> 128 -> 128 -> 2), full batch of 128 points, AdamW lr 3e-3 wd 0 for
 /// 6000 steps, Euler sampling over 32 steps from noise_of(2000000, 256).
 /// Prints Bend-lab's log format (`loss:`, `final_loss:`, `samples:`, ...).
 namespace demos.flow2d
