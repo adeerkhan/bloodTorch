@@ -78,7 +78,7 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | N4 | BF16 weights, moments and layer rounding | `partial`: `Tape.bf16` and BF16 moments in `Adam`; training a Llama with them is open | the `adamw16m` and `adamw16mv` cases of `scripts/mlp_compare.py` (from BendTorch `test_mlp.py` and `test_accum.py`); still to come: `test_tiny_mixed.py`, `test_tiny_bf16opt.py` |
 | N5 | Int8 weights and matmul | `done` | `scripts/formats_compare.py int8`: numbers and scales with PyTorch's bits, products within the tolerance; `torch/int8.blood` |
 | N6 | Precise long sums and dot products | `done` | `scripts/formats_compare.py sums`: `sum_f64` and `dot_f64` within the error bound of an `f64` sum, up to a million terms; `torch/tensor.blood` |
-| N7 | safetensors reader and writer | `todo` | round trip with PyTorch, bit for bit |
+| N7 | safetensors reader and writer | `done` | `scripts/formats_compare.py files`: 24 files in `f32`, F16 and BF16 read and written again with PyTorch's bits, 18 damaged files refused; `torch/safetensors.blood` |
 | N8 | SmolLM2-135M: loss, 3 AdamW steps, cached generation, fine-tune | `todo` | |
 | N9 | SmolLM2-360M and 1.7B | `won't do`: too large for a 15 GB machine kept light | |
 

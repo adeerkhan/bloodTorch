@@ -24,6 +24,7 @@ pub enum Op {
     RmsNorm
     RoPE
     LinearNB
+    LinearRows
     GatherRows
     Sigmoid
     GELUTanh
@@ -73,6 +74,9 @@ pub struct Tape {
     pub params: Vec<u64> = []
     /// Reusable packing buffer for matmul kernels.
     pub packed: Vec<f32> = []
+    /// Drop the numbers and the gradient of each computed node, apart from the root, once `backward` is done
+    /// with it. Parameters and leaves keep theirs. A deep model then needs about half the memory.
+    pub lean: bool = false
 }
 
 pub fn Tape.new() -> Tape {
@@ -403,6 +407,22 @@ pub fn Tape.linear_nb(mut t: Tape, x: u64, w: u64) -> u64 fails { Error } {
     id
 }
 
+/// No-bias linear layer with one row of `w` for each output: `y = x @ w^T` for `x[rows, in_dim]` and
+/// `w[out_dim, in_dim]`, the way PyTorch and model files keep a weight. An embedding table fits as it is, so
+/// a head can share it. Large products are split across `std.tasks.Tasks`.
+pub fn Tape.linear_rows(mut t: Tape, x: u64, w: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if x >= t.nodes.len() || w >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[x].shape.len() != 2 || t.nodes[w].shape.len() != 2 { fail Error.NotMatrix }
+    let (m, k, n) = (t.nodes[x].shape[0], t.nodes[x].shape[1], t.nodes[w].shape[0])
+    if t.nodes[w].shape[1] != k { fail Error.MatmulInner }
+    if m == 0 || k == 0 || n == 0 { fail Error.ZeroDim }
+    let out = Vec.filled(m * n, 0.0f32)
+    matmul_rows(t.nodes[x].value.view_of(), t.nodes[w].value.view_of(), mut out.view_of_mut(), m, k, n, mut t.packed)
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .LinearRows, a: x, b: w, value: out, shape: [m, n] })
+    id
+}
+
 /// RMSNorm over `[rows, d]` with learnable `gamma` (`[d]`): `y = x * rsqrt(mean(x^2) + eps) * gamma`.
 /// Saves `rstd` per row in `saved` and `xhat = x * rstd` in `saved2`.
 pub fn Tape.rms_norm(mut t: Tape, a: u64, gamma: u64, eps: f32) -> u64 fails { Error } {
@@ -614,15 +634,28 @@ priv fn seed_backward(mut t: Tape, root: u64) -> () fails { Error } {
             for j in 0..gl { t.nodes[i].grad[j] = 0.0f32 }
             t.nodes[i].has_grad = false
         }
-        // Parameters that take no part in this graph still need a zero gradient
-        // buffer of their own length for optimizers.
-        if t.nodes[i].param && t.nodes[i].grad.len() != t.nodes[i].value.len() {
-            t.nodes[i].grad = Vec.filled(t.nodes[i].value.len(), 0.0f32)
-        }
     }
     let rn = t.nodes[root].value.len()
     t.nodes[root].grad = Vec.filled(rn, 1.0f32)
     t.nodes[root].has_grad = true
+}
+
+/// Free what `backward` has finished with at node `idx`, when the tape is `lean`.
+priv fn drop_used(mut t: Tape, idx: u64, root: u64) {
+    if !t.lean || idx == root || t.nodes[idx].op == .Leaf { return }
+    t.nodes[idx].value = []
+    t.nodes[idx].grad = []
+    t.nodes[idx].saved = []
+    t.nodes[idx].saved2 = []
+    t.nodes[idx].has_grad = false
+}
+
+/// Parameters that take no part in this graph still need a zero gradient of their own length for optimizers.
+priv fn fill_unused(mut t: Tape) {
+    for id in t.params.clone() {
+        let n = t.nodes[id].value.len()
+        if t.nodes[id].grad.len() != n { t.nodes[id].grad = Vec.filled(n, 0.0f32) }
+    }
 }
 
 priv fn softmax_backward(mut t: Tape, idx: u64, causal: bool, seq_len: u64) {
@@ -744,7 +777,7 @@ priv fn rope_backward(mut t: Tape, idx: u64) {
     accum_grad(mut t, a, dx)
 }
 
-/// Backpropagate every op except `Matmul`, `Linear` and `LinearNB`. Returns false for those.
+/// Backpropagate every op except the matrix products. Returns false for those.
 priv fn backward_small(mut t: Tape, idx: u64) -> bool {
     let op = t.nodes[idx].op
     match op {
@@ -984,6 +1017,7 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
         .Matmul => false,
         .Linear => false,
         .LinearNB => false,
+        .LinearRows => false,
     }
 }
 
@@ -999,6 +1033,21 @@ priv fn product_dims(t: Tape, idx: u64) -> (u64, u64, u64, u64) {
 /// Gradients of `y = x @ w`, plus a bias for `Linear`. An input made with [[Tape.constant]] costs nothing.
 priv fn product_backward(mut t: Tape, idx: u64) {
     let (x, w) = (t.nodes[idx].a, t.nodes[idx].b)
+    if t.nodes[idx].op == .LinearRows {
+        let (m, k, n) = (t.nodes[x].shape[0], t.nodes[x].shape[1], t.nodes[w].shape[0])
+        if !t.nodes[x].constant {
+            let gx = Vec.filled(m * k, 0.0f32)
+            matmul_f32_scratch(t.nodes[idx].grad.view_of(), t.nodes[w].value.view_of(), mut gx.view_of_mut(), m, n, k, mut t.packed)
+            accum_grad(mut t, x, gx)
+        }
+        if !t.nodes[w].constant {
+            let (gw, gt) = (Vec.filled(n * k, 0.0f32), Vec.filled(n * m, 0.0f32))
+            transpose_f32(t.nodes[idx].grad.view_of(), mut gt.view_of_mut(), m, n)
+            matmul_f32_scratch(gt.view_of(), t.nodes[x].value.view_of(), mut gw.view_of_mut(), n, m, k, mut t.packed)
+            accum_grad(mut t, w, gw)
+        }
+        return
+    }
     let (stack, m, k, n) = product_dims(t, idx)
     if !t.nodes[x].constant {
         // grad_x[m, k] = g[m, n] @ w[k, n]^T, via a transposed w and the tiled kernel
@@ -1032,6 +1081,21 @@ priv fn par_chunk_rows(m: u64) -> u64 {
 /// [[product_backward]] with its products split across `std.tasks.Tasks`.
 priv fn product_backward_par(mut t: Tape, idx: u64) needs { std.tasks.Tasks } {
     let (x, w) = (t.nodes[idx].a, t.nodes[idx].b)
+    if t.nodes[idx].op == .LinearRows {
+        let (m, k, n) = (t.nodes[x].shape[0], t.nodes[x].shape[1], t.nodes[w].shape[0])
+        if !t.nodes[x].constant {
+            let gx = Vec.filled(m * k, 0.0f32)
+            matmul_f32_par_scratch(t.nodes[idx].grad.view_of(), t.nodes[w].value.view_of(), mut gx.view_of_mut(), m, n, k, par_chunk_rows(m), mut t.packed)
+            accum_grad(mut t, x, gx)
+        }
+        if !t.nodes[w].constant {
+            let (gw, gt) = (Vec.filled(n * k, 0.0f32), Vec.filled(n * m, 0.0f32))
+            transpose_f32(t.nodes[idx].grad.view_of(), mut gt.view_of_mut(), m, n)
+            matmul_f32_par_scratch(gt.view_of(), t.nodes[x].value.view_of(), mut gw.view_of_mut(), n, m, k, par_chunk_rows(n), mut t.packed)
+            accum_grad(mut t, w, gw)
+        }
+        return
+    }
     let (stack, m, k, n) = product_dims(t, idx)
     if !t.nodes[x].constant {
         // grad_x[m, k] = g[m, n] @ w[k, n]^T, via a transposed w and the tiled kernel
@@ -1076,7 +1140,9 @@ pub fn Tape.backward(mut t: Tape, root: u64) -> () fails { Error } {
         idx -= 1
         if !t.nodes[idx].has_grad { continue }
         if !backward_small(mut t, idx) { product_backward(mut t, idx) }
+        drop_used(mut t, idx, root)
     }
+    fill_unused(mut t)
 }
 
 /// Backpropagate with the `Matmul` and `Linear` gradients split across `std.tasks.Tasks`.
@@ -1087,7 +1153,9 @@ pub fn Tape.backward_par(mut t: Tape, root: u64) -> () needs { std.tasks.Tasks }
         idx -= 1
         if !t.nodes[idx].has_grad { continue }
         if !backward_small(mut t, idx) { product_backward_par(mut t, idx) }
+        drop_used(mut t, idx, root)
     }
+    fill_unused(mut t)
 }
 
 /// `y = x @ w + b` with the matmul split across `std.tasks.Tasks`.

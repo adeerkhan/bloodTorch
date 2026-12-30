@@ -19,6 +19,12 @@ pub enum Error {
     ZeroDim
     /// A weight is infinite or NaN, so it cannot be scaled to 8 bits.
     NotFinite
+    /// A file that is damaged, cut short or not of the kind expected.
+    BadFile
+    /// A number format that cannot be read.
+    BadDtype
+    /// A file without a tensor of that name.
+    NoTensor
     /// An optimizer setting is out of range, or its state was made for other parameters.
     BadConfig
     /// `Trainer.flush` was called with no gradient waiting.
@@ -721,20 +727,51 @@ pub fn matmul_f32_par_scratch(
             pack_panel(b, k, n, jt, mut panel)
         })
     }
-    let packed_v = scratch.view_of()
-    let chunk_elems = chunk_rows * n
-    std.tasks.par_for_chunks_mut<f32>(mut c, chunk_elems, { chunk: u64, mut part: [f32] =>
+    multiply_packed_par(a, scratch.view_of(), mut c, k, n, chunk_rows)
+}
+
+/// [[matmul_f32_packed]] with `chunk_rows` rows of `c` to a task.
+priv fn multiply_packed_par(a: [f32], packed: [f32], mut c: [f32], k: u64, n: u64, chunk_rows: u64) needs { std.tasks.Tasks }
+    requires n > 0 && chunk_rows > 0 && a.len() * n == c.len() * k {
+    std.tasks.par_for_chunks_mut<f32>(mut c, chunk_rows * n, { chunk: u64, mut part: [f32] =>
         let row0 = chunk * chunk_rows
         let rows = part.len() / n
-        matmul_f32_packed(
-            a[row0 * k .. (row0 + rows) * k],
-            packed_v,
-            mut part,
-            rows,
-            k,
-            n,
-        )
+        matmul_f32_packed(a[row0 * k .. (row0 + rows) * k], packed, mut part, rows, k, n)
     })
+}
+
+/// Pack `w[n, k]^T` into the panels of [[pack_b_panels]]: 16 rows of `w` side by side in each.
+priv fn pack_rows_into(w: [f32], k: u64, n: u64, mut out: Vec<f32>) needs { std.tasks.Tasks }
+    requires w.len() == n * k && k > 0 {
+    let need = packed_len(k, n)
+    if out.len() < need { out = Vec.filled(need, 0.0f32) }
+    let size = k * 16
+    if need <= LARGE_LEN {
+        for jt in 0..need / size { pack_row_panel(w, k, n, jt, mut out[jt * size .. (jt + 1) * size]) }
+    } else {
+        std.tasks.par_for_chunks_mut<f32>(mut out[0 .. need], size, { jt: u64, mut panel: [f32] =>
+            pack_row_panel(w, k, n, jt, mut panel)
+        })
+    }
+}
+
+/// Rows `16 jt` to `16 jt + 15` of `w[n, k]`, side by side; a short last panel is padded with zeros.
+priv fn pack_row_panel(w: [f32], k: u64, n: u64, jt: u64, mut panel: [f32])
+    requires w.len() == n * k && panel.len() == k * 16 && jt * 16 < n {
+    let rows = std.num.min(n - jt * 16, 16)
+    if rows < 16 { for x in mut panel { x = 0.0f32 } }
+    transpose_steps(w[jt * 16 * k .. (jt * 16 + rows) * k], k, mut panel, 16, rows, k)
+}
+
+/// `c[m, n] = a[m, k] * w[n, k]^T`, with the bits of [[matmul_f32]] on the turned matrix, for any `m`.
+priv fn matmul_rows(a: [f32], w: [f32], mut c: [f32], m: u64, k: u64, n: u64, mut scratch: Vec<f32>) needs { std.tasks.Tasks }
+    requires a.len() == m * k && w.len() == n * k && c.len() == m * n && m * k * n > 0 {
+    pack_rows_into(w, k, n, mut scratch)
+    if m * k * n < PAR_MIN_OPS {
+        matmul_f32_packed(a, scratch.view_of(), mut c, m, k, n)
+    } else {
+        multiply_packed_par(a, scratch.view_of(), mut c, k, n, par_chunk_rows(m))
+    }
 }
 
 /// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks

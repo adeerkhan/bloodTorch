@@ -12,8 +12,9 @@ priv fn pattern(n: u64, from: u64) -> Vec<f32> {
 }
 
 /// The layer under test, by name: adds it to the tape and returns its output.
-priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Error } {
+priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 needs { std.tasks.Tasks } fails { torch.Error } {
     match layer {
+        "linear_rows" => t.linear_rows(x[0], x[1])?,
         "sigmoid" => t.sigmoid(x[0])?,
         "gelu_tanh" => t.gelu_tanh(x[0])?,
         "log_softmax" => t.log_softmax(x[0])?,
@@ -89,7 +90,7 @@ priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Erro
 }
 
 /// `sum(y * w)` for fixed weights `w`.
-priv fn weighted(layer: str, data: [Vec<f32>], shapes: [Vec<u64>]) -> f64 fails { torch.Error } {
+priv fn weighted(layer: str, data: [Vec<f32>], shapes: [Vec<u64>]) -> f64 needs { std.tasks.Tasks } fails { torch.Error } {
     let t = torch.Tape.new()
     let x: Vec<u64> = []
     for i in 0..data.len() { x.push(t.leaf(data[i].clone(), shapes[i].clone())?) }
@@ -452,4 +453,37 @@ test "attention and 2D rotary positions refuse what does not fit" {
     assert (try t.rope_2d(q, 2, 3, 2, 6, 100.0f32)) == .Err(torch.Error.BadShape)
     assert (try t.rope_2d(q, 2, 3, 2, 1, 100.0f32)) == .Err(torch.Error.BadShape)
     assert (try t.rope_2d(q, 0, 3, 2, 2, 100.0f32)) == .Err(torch.Error.ZeroDim)
+}
+
+test "linear_rows is linear_nb with the weights turned, bit for bit, and its gradients match" {
+    // around the 16 rows packed together and the four rows multiplied together, and past the parallel limit
+    for (m, k, n) in [(1u64, 1u64, 1u64), (1, 5, 17), (3, 8, 16), (5, 9, 31), (130, 70, 100)] {
+        let t = torch.Tape.new()
+        let (x, w) = (t.leaf(pattern(m * k, 1), [m, k])?, t.leaf(pattern(n * k, 9), [n, k])?)
+        let turned = Vec.filled(n * k, 0.0f32)
+        torch.transpose_f32(t.value_of(w), mut turned.view_of_mut(), n, k)
+        let v = t.leaf(turned, [k, n])?
+        provide { std.tasks.PoolTasks } {
+            let (y, z) = (t.linear_rows(x, w)?, t.linear_nb(x, v)?)
+            assert same_bits(t.value_of(y), t.value_of(z)) && t.shape_of(y).to_vec() == [m, n]
+            let slope = t.constant(pattern(m * n, 4), [m, n])?
+            let (a, b) = (t.mul(y, slope)?, t.mul(z, slope)?)
+            t.backward(b)?
+            let (dx, dv) = (t.grad_of(x).to_vec(), t.grad_of(v).to_vec())
+            let dw = Vec.filled(n * k, 0.0f32)
+            torch.transpose_f32(dv.view_of(), mut dw.view_of_mut(), k, n)
+            for par in [false, true] {
+                if par { t.backward_par(a)? } else { t.backward(a)? }
+                assert same_bits(t.grad_of(x), dx.view_of()) && same_bits(t.grad_of(w), dw.view_of())
+            }
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        check_gradients("linear_rows", [pattern(12, 0), pattern(20, 5)], [[3, 4], [5, 4]])?
+        let t = torch.Tape.new()
+        let (x, w, v) = (t.leaf(pattern(6, 0), [2, 3])?, t.leaf(pattern(8, 0), [4, 2])?, t.leaf([1.0f32], [1])?)
+        assert (try t.linear_rows(x, w)) == .Err(torch.Error.MatmulInner)
+        assert (try t.linear_rows(x, v)) == .Err(torch.Error.NotMatrix)
+        assert (try t.linear_rows(x, 9)) == .Err(torch.Error.BadShape)
+    }
 }

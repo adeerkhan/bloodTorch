@@ -1,0 +1,200 @@
+/// The Llama of any size: its shape, its gradients, and generation with kept keys and values.
+/// `scripts/llama_compare.py` holds it against PyTorch.
+namespace torch.tests
+
+priv fn small_dims(tied: bool, bf16: bool) -> torch.LlamaDims {
+    // sizes that divide neither 8 nor 16, and heads that are not `dim / heads` wide
+    torch.LlamaDims { vocab: 19, dim: 10, hidden: 13, layers: 2, heads: 4, kv_heads: 2, hd: 6, base: 100.0f32, tied, bf16 }
+}
+
+priv fn small_net(mut t: torch.Tape, dims: torch.LlamaDims) -> torch.LlamaNet fails { torch.Error } {
+    let rng = std.rand.seeded(11)
+    let values: Vec<Vec<f32>> = []
+    for (_, shape) in dims.weights() {
+        let n = torch.numel(shape.view_of())
+        let w = torch.init_normal_vec(mut rng, n, if shape.len() == 1 { 0.2f32 } else { 0.4f32 })
+        // every norm its own numbers around 1
+        if shape.len() == 1 { for v in mut w { v = v + 1.0f32 } }
+        values.push(w)
+    }
+    torch.LlamaNet.new(dims.clone(), mut t, values)?
+}
+
+test "a Llama's weights have Hugging Face's names and order" {
+    let list = small_dims(false, false).weights()
+    assert list.len() == 1 + 2 * 9 + 2
+    assert list[0].0 == "model.embed_tokens.weight" && list[0].1 == [19, 10]
+    assert list[11].0 == "model.layers.1.self_attn.q_proj.weight" && list[11].1 == [24, 10]
+    assert list[13].0 == "model.layers.1.self_attn.v_proj.weight" && list[13].1 == [12, 10]
+    assert list[18].0 == "model.layers.1.mlp.down_proj.weight" && list[18].1 == [10, 13]
+    assert list[20].0 == "lm_head.weight" && list[20].1 == [19, 10]
+    assert small_dims(true, false).weights().len() == 20
+    // SmolLM2-135M, whose size is known
+    let smol = torch.LlamaDims { vocab: 49152, dim: 576, hidden: 1536, layers: 30, heads: 9, kv_heads: 3, hd: 64, tied: true }
+    let total: u64 = 0
+    for (_, shape) in smol.weights() { total += torch.numel(shape.view_of()) }
+    assert total == 134_515_008
+}
+
+test "a Llama's gradients match finite differences, whole or lean, on one thread or many" {
+    let (tokens, targets): (Vec<u64>, Vec<u64>) = ([3, 18, 0, 7, 7, 2], [18, 0, 5, 7, 2, 11])
+    provide { std.tasks.PoolTasks } {
+        for tied in [false, true] {
+            let t = torch.Tape.new()
+            let net = small_net(mut t, small_dims(tied, false))?
+            let grads: Vec<Vec<f32>> = []
+            for (lean, par) in [(false, false), (true, false), (true, true)] {
+                t.reset()
+                t.lean = lean
+                let logits = net.logits(mut t, tokens.view_of(), 2)?
+                let loss = t.cross_entropy(logits, targets.view_of())?
+                if par { t.backward_par(loss)? } else { t.backward(loss)? }
+                assert t.value_of(loss).len() == 1
+                assert t.value_of(logits).len() == if lean { 0u64 } else { 6 * 19 }
+                for i in 0..net.params.len() {
+                    if grads.len() == i { grads.push(t.grad_of(net.params[i]).to_vec()) }
+                    assert same_bits(grads[i].view_of(), t.grad_of(net.params[i]))
+                    assert t.value_of(net.params[i]).len() == grads[i].len()
+                }
+            }
+            // a few numbers of every weight, a step along each
+            for i in 0..net.params.len() {
+                let id = net.params[i]
+                for j in [0u64, grads[i].len() / 2, grads[i].len() - 1] {
+                    let (old, side) = (t.value_of(id)[j], [0.0f64, 0.0])
+                    for k in 0..2u64 {
+                        t.reset()
+                        t.nodes[id].value[j] = if k == 0 { old + 0.0078125f32 } else { old - 0.0078125f32 }
+                        let logits = net.logits(mut t, tokens.view_of(), 2)?
+                        side[k] = t.value_of(t.cross_entropy(logits, targets.view_of())?)[0].to_f64()
+                    }
+                    t.nodes[id].value[j] = old
+                    assert ((side[0] - side[1]) * 64.0 - grads[i][j].to_f64()).abs() < 2.0e-3
+                }
+            }
+        }
+    }
+}
+
+test "in BF16 every weight in use and every layer's output is rounded, the weights on the tape are not" {
+    provide { std.tasks.PoolTasks } { for tied in [false, true] { check_rounding(tied)? } }
+}
+
+priv fn check_rounding(tied: bool) needs { std.tasks.Tasks } fails { torch.Error } {
+    let t = torch.Tape.new()
+    let net = small_net(mut t, small_dims(tied, true))?
+    let kept = t.value_of(net.params[3]).to_vec()
+    let logits = net.logits(mut t, [1, 2, 3], 1)?
+    for id in t.leaf_count..t.nodes.len() {
+        // what is not rounded itself goes straight into a rounding
+        if t.nodes[id].op == torch.Op.Bf16 {
+            for x in t.value_of(id) { assert x.to_bits() & 0xffff == 0 }
+        } else {
+            let next = if t.nodes[id + 1].op == torch.Op.Bf16 { t.nodes[id + 1].a } else { t.nodes[id + 2].a }
+            assert next == id || t.nodes[id + 1].a == id
+            // and no weight is read as it is
+            assert t.nodes[id].a >= t.leaf_count
+            let two = match t.nodes[id].op { torch.Op.LinearRows | torch.Op.RmsNorm => true, _ => false }
+            assert !two || t.nodes[id].b >= t.leaf_count
+        }
+    }
+    assert t.nodes[logits].op == torch.Op.Bf16
+    t.backward(t.cross_entropy(logits, [2, 3, 4])?)?
+    assert (try torch.LlamaRun.new(net, t, false)) is .Err(torch.Error.BadConfig)
+    assert same_bits(t.value_of(net.params[3]), kept.view_of())
+    for id in net.params { for g in t.grad_of(id) { assert g.to_bits() & 0xffff == 0 } }
+}
+
+test "generation with kept keys and values has the bits of the whole sequence" {
+    let t = torch.Tape.new()
+    let tokens: Vec<u64> = [4, 0, 18, 9, 9, 1, 16, 3, 12, 5, 7]
+    provide { std.tasks.PoolTasks } {
+        for tied in [false, true] {
+            t = torch.Tape.new()
+            let net = small_net(mut t, small_dims(tied, false))?
+            let whole = t.value_of(net.logits(mut t, tokens.view_of(), 1)?).to_vec()
+            let run = torch.LlamaRun.new(net, t, false)?
+            // the same tokens in pieces of 1, of 4, and all at once
+            for piece in [1u64, 4, 11] {
+                run.clear()
+                let at: u64 = 0
+                while at < tokens.len() {
+                    let to = std.num.min(at + piece, tokens.len())
+                    let got = run.feed(tokens[at..to])?
+                    assert run.len == to && same_bits(got.view_of(), whole[(to - 1) * 19..to * 19])
+                    at = to
+                }
+            }
+            // each new token is the likeliest one after everything before it
+            run.clear()
+            let made = run.generate(tokens[0..3], 5)?
+            let all = tokens[0..3].to_vec()
+            for id in made {
+                t.reset()
+                let logits = net.logits(mut t, all.view_of(), 1)?
+                let row = t.value_of(logits)[(all.len() - 1) * 19..]
+                for x in row { assert x <= row[id] }
+                all.push(id)
+            }
+            assert made.len() == 5 && run.len == 7
+        }
+    }
+}
+
+test "generation in 8 bits uses the rounded weights" {
+    provide { std.tasks.PoolTasks } {
+        let (t, u) = (torch.Tape.new(), torch.Tape.new())
+        let net = small_net(mut t, small_dims(false, false))?
+        // a model whose linear layers hold the numbers that 8 bits stand for
+        let values: Vec<Vec<f32>> = []
+        for id in net.params {
+            let shape = t.shape_of(id)
+            let turned = shape.len() == 2 && id != net.params[0]
+            values.push(if turned { torch.Int8Matrix.from_f32(t.value_of(id), shape[0], shape[1])?.to_f32() } else { t.value_of(id).to_vec() })
+        }
+        let twin = torch.LlamaNet.new(net.dims.clone(), mut u, values)?
+        let want = u.value_of(twin.logits(mut u, [5, 6, 1, 18], 1)?).to_vec()
+        let (small, full) = (torch.LlamaRun.new(net, t, true)?, torch.LlamaRun.new(net, t, false)?)
+        let (got, plain) = (small.feed([5, 6, 1, 18])?, full.feed([5, 6, 1, 18])?)
+        for i in 0..19u64 { assert (got[i] - want[57 + i]).abs() < 2.0e-5f32 }
+        assert !same_bits(got.view_of(), plain.view_of())
+    }
+}
+
+test "a Llama refuses sizes and tokens that do not fit" {
+    provide { std.tasks.PoolTasks } {
+        let t = torch.Tape.new()
+        let odd = small_dims(false, false)
+        odd.kv_heads = 3
+        assert (try torch.LlamaNet.new(odd, mut t, [])) is .Err(torch.Error.BadConfig)
+        let flat = small_dims(false, false)
+        flat.hidden = 0
+        assert (try torch.LlamaNet.new(flat, mut t, [])) is .Err(torch.Error.ZeroDim)
+        assert (try torch.LlamaNet.new(small_dims(false, false), mut t, [])) is .Err(torch.Error.NumelMismatch)
+        let short: Vec<Vec<f32>> = []
+        for (_, shape) in small_dims(false, false).weights() { short.push(Vec.filled(torch.numel(shape.view_of()), 0.5f32)) }
+        short[20].truncate(189)
+        assert (try torch.LlamaNet.new(small_dims(false, false), mut t, short)) is .Err(torch.Error.NumelMismatch)
+        assert t.params.len() == 0
+        let net = small_net(mut t, small_dims(false, false))?
+        assert (try net.logits(mut t, [1, 2, 3], 2)) == .Err(torch.Error.ShapeMismatch)
+        assert (try net.logits(mut t, [], 1)) == .Err(torch.Error.ZeroDim)
+        assert (try net.logits(mut t, [19], 1)) == .Err(torch.Error.BadTarget)
+        let run = torch.LlamaRun.new(net, t, false)?
+        let first = run.feed([1, 2])?
+        assert (try run.feed([3, 19])) is .Err(torch.Error.BadTarget)
+        assert run.len == 2
+        run.clear()
+        assert same_bits(run.feed([1, 2])?.view_of(), first.view_of())
+    }
+}
+
+test "a parameter that a loss does not use gets a gradient of zeros, on a lean tape too" {
+    for lean in [false, true] {
+        let t = torch.Tape.new()
+        t.lean = lean
+        let (used, idle) = (t.param([2.0f32, 3.0f32], [2])?, t.param([1.0f32, 1.0f32, 1.0f32], [3])?)
+        t.backward(t.sum(t.mul(used, used)?)?)?
+        assert t.grad_of(used).to_vec() == [4.0f32, 6.0f32] && t.grad_of(idle).to_vec() == [0.0f32, 0.0f32, 0.0f32]
+    }
+}

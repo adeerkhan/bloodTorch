@@ -67,37 +67,38 @@ priv fn softmax_row_grad(p: [f32], mut s: [f32], scale: f32)
     for j in 0..s.len() { s[j] = p[j] * (s[j] - dot) * scale }
 }
 
-/// Attention output `[batch * seq, heads * hd]` and probabilities `[batch, heads, seq, seq]`.
+/// Attention output `[batch * rows, heads * hd]` and probabilities `[batch, heads, rows, seq]`, where `q`
+/// holds the last `rows = seq - from` positions of each sequence, and `k` and `v` all `seq` of them.
 /// Scores are scaled by `1 / sqrt(hd)`; the probability of a position that is not read is zero.
-priv fn attention_forward(q: [f32], k: [f32], v: [f32], s: AttnDims) -> (Vec<f32>, Vec<f32>)
-    requires q.len() == s.batch * s.seq * s.heads * s.hd && k.len() == s.batch * s.seq * s.kv_heads * s.hd && v.len() == k.len() {
-    let (seq, hd) = (s.seq, s.hd)
+priv fn attention_forward(q: [f32], k: [f32], v: [f32], s: AttnDims, from: u64 = 0) -> (Vec<f32>, Vec<f32>)
+    requires from <= s.seq && q.len() == s.batch * (s.seq - from) * s.heads * s.hd && k.len() == s.batch * s.seq * s.kv_heads * s.hd && v.len() == k.len() {
+    let (seq, rows, hd) = (s.seq, s.seq - from, s.hd)
     let (qw, kw) = (s.heads * hd, s.kv_heads * hd)
     let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
     let out = Vec.filled(q.len(), 0.0f32)
-    let probs = Vec.filled(s.batch * s.heads * seq * seq, 0.0f32)
-    let qh = Vec.filled(seq * hd, 0.0f32)
+    let probs = Vec.filled(s.batch * s.heads * rows * seq, 0.0f32)
+    let qh = Vec.filled(rows * hd, 0.0f32)
     let kt = Vec.filled(seq * hd, 0.0f32)
     let vh = Vec.filled(seq * hd, 0.0f32)
-    let oh = Vec.filled(seq * hd, 0.0f32)
-    let scores = Vec.filled(seq * seq, 0.0f32)
+    let oh = Vec.filled(rows * hd, 0.0f32)
+    let scores = Vec.filled(rows * seq, 0.0f32)
     let packed: Vec<f32> = []
     for b in 0..s.batch {
         let kb = k[b * seq * kw .. (b + 1) * seq * kw]
         let vb = v[b * seq * kw .. (b + 1) * seq * kw]
         for h in 0..s.heads {
             let kv_off = h * s.kv_heads / s.heads * hd
-            copy_head(q[b * seq * qw .. (b + 1) * seq * qw], qw, h * hd, hd, scale, mut qh.view_of_mut())
+            copy_head(q[b * rows * qw .. (b + 1) * rows * qw], qw, h * hd, hd, scale, mut qh.view_of_mut())
             copy_head_transposed(kb, kw, kv_off, hd, mut kt.view_of_mut())
             copy_head(vb, kw, kv_off, hd, 1.0f32, mut vh.view_of_mut())
-            matmul_f32_scratch(qh.view_of(), kt.view_of(), mut scores.view_of_mut(), seq, hd, seq, mut packed)
-            let base = (b * s.heads + h) * seq * seq
-            for i in 0..seq {
-                let n = s.reads(i)
+            matmul_f32_scratch(qh.view_of(), kt.view_of(), mut scores.view_of_mut(), rows, hd, seq, mut packed)
+            let base = (b * s.heads + h) * rows * seq
+            for i in 0..rows {
+                let n = s.reads(from + i)
                 let _ = softmax_row(scores[i * seq .. i * seq + n], mut probs[base + i * seq .. base + i * seq + n])
             }
-            matmul_f32_scratch(probs[base .. base + seq * seq], vh.view_of(), mut oh.view_of_mut(), seq, seq, hd, mut packed)
-            add_head(oh.view_of(), qw, h * hd, hd, mut out[b * seq * qw .. (b + 1) * seq * qw])
+            matmul_f32_scratch(probs[base .. base + rows * seq], vh.view_of(), mut oh.view_of_mut(), rows, seq, hd, mut packed)
+            add_head(oh.view_of(), qw, h * hd, hd, mut out[b * rows * qw .. (b + 1) * rows * qw])
         }
     }
     (out, probs)
@@ -155,20 +156,21 @@ priv fn attention_grads(g: [f32], q: [f32], k: [f32], v: [f32], probs: [f32], s:
 priv fn rope_rotate(x: [f32], height: u64, width: u64, heads: u64, hd: u64, y_dims: u64, base: f32, invert: bool) -> Vec<f32>
     requires hd % 2 == 0 && y_dims % 2 == 0 && y_dims <= hd && hd > 0 && heads > 0 && height > 0 && width > 0 && x.len() % (heads * hd) == 0 {
     let out = Vec.filled(x.len(), 0.0f32)
-    let rows = RopePart { from: 0, dims: y_dims, each: width, count: height }
-    let cols = RopePart { from: y_dims, dims: hd - y_dims, each: 1, count: width }
+    let rows = RopePart { from: 0, dims: y_dims, each: width, first: 0, count: height }
+    let cols = RopePart { from: y_dims, dims: hd - y_dims, each: 1, first: 0, count: width }
     for part in [rows, cols] {
         if part.dims > 0 { rope_part(x, mut out.view_of_mut(), heads, hd, part, base, invert) }
     }
     out
 }
 
-/// Columns `from..from + dims` of every head, turned by the position `row / each % count`.
+/// Columns `from..from + dims` of every head, turned by the position `first + row / each % count`.
 @derive(Copy)
 priv struct RopePart {
     from: u64
     dims: u64
     each: u64
+    first: u64
     count: u64
 }
 
@@ -181,7 +183,7 @@ priv fn rope_part(x: [f32], mut out: [f32], heads: u64, hd: u64, part: RopePart,
     let sin = Vec.with_capacity(part.count * half)
     for pos in 0..part.count {
         for j in 0..half {
-            let ang = pos.to_f32() * (1.0f32 / std.f32.pow(base, (2 * j).to_f32() / part.dims.to_f32()))
+            let ang = (part.first + pos).to_f32() * (1.0f32 / std.f32.pow(base, (2 * j).to_f32() / part.dims.to_f32()))
             cos.push(std.f32.cos(ang))
             sin.push(if invert { -std.f32.sin(ang) } else { std.f32.sin(ang) })
         }

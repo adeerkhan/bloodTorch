@@ -1,17 +1,23 @@
 """Number formats, long sums, int8 weights and safetensors files, against PyTorch.
 
-`demos/formats_twin.blood` does the work on inputs written here. The `f32` samples and the int8 cases follow
-BendTorch's `reference/test_dtype.py` (MIT, Copyright (c) 2026 Renan Vinicius, commit afbe09d).
+`demos/formats_twin.blood` does the work on inputs written here. The `f32` samples, the int8 cases
+and the safetensors files follow BendTorch's `reference/test_dtype.py` and `reference/test_safetensors.py`
+(MIT, Copyright (c) 2026 Renan Vinicius, commit afbe09d).
 
   half    `f32` to BF16 and F16 for about 1.4 million numbers of every kind, all 65,536 patterns of each
           format to `f32`, and back; bit for bit
   sums    a sum and a dot product of up to a million terms against the exact answer (`math.fsum`), within the
           error bound of adding up in `f64`
   int8    8-bit weights by row, their scales and the way back, bit for bit; the product within the tolerance
+  files   safetensors files written here and read by Blood, and written by Blood and read here, bit for bit, in
+          `f32`, F16 and BF16; damaged files must be refused. The header is read by PyTorch's own reader, and the
+          whole file by the `safetensors` package too if that is installed
 
 Usage: scripts/formats_compare.py [path of a built demos.formats_twin.main] [group ..]
 """
+import json
 import math
+import struct
 import subprocess
 import sys
 import tempfile
@@ -164,7 +170,110 @@ def int8(binary, d):
     return failures
 
 
-GROUPS = {"half": half, "sums": sums, "int8": int8}
+DTYPES = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+
+
+def raw_bytes(t):
+    return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
+
+
+def write_safetensors(path, tensors, order=None, meta="first", indent=None, pad=0):
+    """`tensors`: name to tensor; `order`: the names in the order of their bytes. By the format's description, and
+    apart from Blood's writer."""
+    names, spans, at = {v: k for k, v in DTYPES.items()}, {}, 0
+    for name in order or tensors:
+        size = tensors[name].numel() * tensors[name].element_size()
+        spans[name], at = [at, at + size], at + size
+    items = [(n, {"dtype": names[t.dtype], "shape": list(t.shape), "data_offsets": spans[n]}) for n, t in tensors.items()]
+    if meta:
+        items.insert(0 if meta == "first" else len(items), ("__metadata__", {"format": "pt", "note": 'a "b": \\ {'}))
+    text = json.dumps(dict(items), indent=indent).encode() + b" " * pad
+    Path(path).write_bytes(struct.pack("<Q", len(text)) + text + b"".join(raw_bytes(tensors[n]) for n in order or tensors))
+
+
+def read_safetensors(path):
+    from torch.distributed.checkpoint._hf_utils import _get_safetensors_file_metadata
+    with open(path, "rb") as f:
+        head, at = _get_safetensors_file_metadata(f)
+        data = bytearray(f.read())
+    out, end = {}, 0
+    assert at % 8 == 0 and head.pop("__metadata__") == {"format": "pt"}
+    for name, e in head.items():
+        a, b = e["data_offsets"]
+        assert a == end, "a gap or an overlap"
+        out[name], end = torch.frombuffer(data[a:b] or bytearray(8), dtype=DTYPES[e["dtype"]])[:(b - a)].reshape(e["shape"]) \
+            if b > a else torch.empty(e["shape"], dtype=DTYPES[e["dtype"]]), b
+    assert end == len(data)
+    return out
+
+
+def files(binary, d):
+    failures, numbers, g = [], 0, torch.Generator().manual_seed(1021)
+    try:
+        from safetensors.torch import load_file
+    except ImportError:
+        load_file = None
+    every = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.int16).copy())
+    t = {"model.a.weight": torch.randn(3, 5, generator=g), "model.b.weight": (torch.randn(7, 2, generator=g) * 3).bfloat16(),
+         "model.c": torch.randn((), generator=g), 'odd "name" with \\ : { and \u00e9': (torch.randn(9, generator=g)).half(),
+         "none": torch.empty(0, 4), "every bf16": every.view(torch.bfloat16), "every f16": every.view(torch.float16).reshape(256, 256),
+         "large": torch.randn(1000, 1000, generator=g)}
+    order, count = sorted(t, key=lambda n: (len(n), n)), 0
+    for meta in ("first", "last", None):
+        for indent in (None, 2):
+            for pad in (0, 1, 3, 6):
+                write_safetensors(f"{d}/in.safetensors", t, order, meta, indent, pad)
+                kind = ("f32", "f16", "bf16")[count % 3]
+                run(binary, "files", f"{d}/in.safetensors", f"{d}/out.safetensors", kind)
+                got = read_safetensors(f"{d}/out.safetensors")
+                if list(got) != order:
+                    failures.append(f"files: {list(got)} instead of {order}")
+                if load_file and any(raw_bytes(load_file(f"{d}/out.safetensors")[n]) != raw_bytes(got[n]) for n in order):
+                    failures.append("files: the safetensors package reads other numbers")
+                for name, x in t.items():
+                    want = x.to(torch.float32).to(DTYPES[kind.upper()])
+                    a, b = raw_bytes(got[name]), raw_bytes(want)
+                    if got[name].shape != x.shape or a != b:
+                        failures.append(f"files: {name} in {kind} differs from PyTorch")
+                    numbers += x.numel()
+                count += 1
+    print(f"files: {count} files read and written again, {numbers} numbers with PyTorch's bits; "
+          + ("the safetensors package reads them too" if load_file else "the safetensors package is not installed"))
+
+    # Files that must be refused: the bytes, and what Blood says
+    write_safetensors(f"{d}/good", {k: t[k] for k in ("model.a.weight", "model.c")})
+    good = Path(d, "good").read_bytes()
+    n = struct.unpack("<Q", good[:8])[0]
+
+    def with_header(change):
+        head = json.loads(good[8:8 + n])
+        change(head)
+        text = json.dumps(head).encode()
+        return struct.pack("<Q", len(text)) + text + good[8 + n:]
+
+    def entry(**kw):
+        return with_header(lambda h: h["model.a.weight"].update(kw))
+
+    bad = {"empty": b"", "three bytes": b"\x05\0\0", "header cut": good[:40], "no numbers": good[:8 + n], "one byte short": good[:-1],
+           "one byte long": good + b"\0", "a header longer than the file": struct.pack("<Q", 1000) + b"{}",
+           "a header of 2^63 bytes": struct.pack("<Q", 1 << 63) + good[8:], "a broken header": good[:8] + b"{" * n + good[8 + n:],
+           "wrong shape": entry(shape=[3, 6]), "negative shape": entry(shape=[-3, -5]), "an end past the file": entry(data_offsets=[0, 6000]),
+           "an end before the start": entry(data_offsets=[60, 0]), "a gap": with_header(lambda h: h.pop("model.a.weight")),
+           "overlap": with_header(lambda h: h["model.c"].update(data_offsets=[56, 60])),
+           "a shape past 2^64": entry(shape=[1 << 40, 1 << 40]), "an unknown format": entry(dtype="F31"),
+           "whole numbers": entry(dtype="I32")}
+    for name, raw in bad.items():
+        Path(d, "bad").write_bytes(raw)
+        Path(d, "none").unlink(missing_ok=True)
+        done = subprocess.run([binary, "files", f"{d}/bad", f"{d}/none", "f32"], capture_output=True, text=True)
+        want = "BadDtype" if name in ("an unknown format", "whole numbers") else "BadFile"
+        if done.returncode != 2 or want not in done.stdout + done.stderr or Path(d, "none").exists():
+            failures.append(f"files: {name}: exit {done.returncode}, {done.stderr.strip()[:80]!r}, expected {want}")
+    print(f"files: {len(bad)} damaged files, all refused" if not failures else "files: FAILED")
+    return failures
+
+
+GROUPS = {"half": half, "sums": sums, "int8": int8, "files": files}
 
 
 def main():

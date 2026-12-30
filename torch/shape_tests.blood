@@ -48,7 +48,7 @@ test "arithmetic on long rows matches one number at a time" {
         for v in mut long { v = v + 3.0f32 }
         let a = t.leaf(wide.clone(), [2, n])?
         let b = t.leaf(long.clone(), [n])?
-        let y = build(op, mut t, [a, b])?
+        let y = provide { std.tasks.PoolTasks } { build(op, mut t, [a, b])? }
         t.backward(y)?
         for i in 0..2 * n {
             let (x, d) = (wide[i], long[i % n])
@@ -230,7 +230,7 @@ test "a constant gets no gradient, whatever it goes through" {
     let t = torch.Tape.new()
     let x = t.constant(pattern(24, 0), [2, 3, 4])?
     for layer in ["mean", "sum middle", "flatten", "permute", "narrow"] {
-        let y = build(layer, mut t, [x])?
+        let y = provide { std.tasks.PoolTasks } { build(layer, mut t, [x])? }
         t.backward(y)?
         assert t.grad_of(x).len() == 0
     }

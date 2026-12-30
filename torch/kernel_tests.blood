@@ -237,3 +237,17 @@ test "eight lanes round to BF16 as one number does" {
         for i in 0..8u64 { assert got[i].to_bits() == bf16_round(x[at + i]).to_bits() }
     }
 }
+
+test "packed rows are padded with zeros, whatever the buffer held" {
+    let (w, room) = ([0.0f32; 57], Vec.filled(200, 7.0f32))
+    for i in 0..57u64 { w[i] = i.to_f32() }
+    provide { std.tasks.PoolTasks } { pack_rows_into(w, 3, 19, mut room) }
+    for p in 0..3u64 {
+        for q in 0..16u64 {
+            assert room[p * 16 + q] == w[q * 3 + p]
+            assert room[48 + p * 16 + q] == if q < 3 { w[(16 + q) * 3 + p] } else { 0.0f32 }
+        }
+    }
+    // no further than the panels go
+    assert room[96] == 7.0f32
+}

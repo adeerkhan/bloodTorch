@@ -1,0 +1,255 @@
+/// Llama language models of any size: training on a [[Tape]] with [[LlamaNet]], and generation one token at a
+/// time with [[LlamaRun]]. Weights have the names, the order and the layout they have on Hugging Face.
+namespace torch
+
+/// The sizes and constants of a Llama: a token embedding; `layers` blocks of attention with rotary positions,
+/// then SwiGLU, each behind an RMSNorm and around a residual; an RMSNorm; and a head.
+pub struct LlamaDims {
+    pub vocab: u64
+    pub dim: u64
+    pub hidden: u64
+    pub layers: u64
+    pub heads: u64
+    pub kv_heads: u64
+    /// Columns of one head, usually `dim / heads`.
+    pub hd: u64
+    pub base: f32 = 10000.0f32
+    pub eps: f32 = 1.0e-5f32
+    /// The head is the embedding table.
+    pub tied: bool = false
+    /// Round every weight that is used, and what every layer hands on, to BF16. The tape's weights stay `f32`.
+    pub bf16: bool = false
+}
+
+/// Weights of one block, the first of them at `1 + layer * PER_BLOCK`.
+priv const PER_BLOCK: u64 = 9
+
+/// Every weight's name and shape, in the order [[LlamaNet.new]] takes them. A linear layer has one row for
+/// each output.
+pub fn LlamaDims.weights(s: LlamaDims) -> Vec<(str, Vec<u64>)> {
+    let (q, kv) = (s.heads * s.hd, s.kv_heads * s.hd)
+    let out: Vec<(str, Vec<u64>)> = [("model.embed_tokens.weight", [s.vocab, s.dim])]
+    for i in 0..s.layers {
+        let block: Vec<(str, Vec<u64>)> = [
+            ("input_layernorm", [s.dim]), ("self_attn.q_proj", [q, s.dim]), ("self_attn.k_proj", [kv, s.dim]),
+            ("self_attn.v_proj", [kv, s.dim]), ("self_attn.o_proj", [s.dim, q]), ("post_attention_layernorm", [s.dim]),
+            ("mlp.gate_proj", [s.hidden, s.dim]), ("mlp.up_proj", [s.hidden, s.dim]), ("mlp.down_proj", [s.dim, s.hidden]),
+        ]
+        for (name, shape) in block { out.push(("model.layers.$i.$name.weight", shape.clone())) }
+    }
+    out.push(("model.norm.weight", [s.dim]))
+    if !s.tied { out.push(("lm_head.weight", [s.vocab, s.dim])) }
+    out
+}
+
+priv fn LlamaDims.check(s: LlamaDims) fails { Error } {
+    if s.vocab == 0 || s.dim == 0 || s.hidden == 0 || s.heads == 0 || s.kv_heads == 0 || s.hd == 0 { fail Error.ZeroDim }
+    if s.heads % s.kv_heads != 0 || s.hd % 2 != 0 { fail Error.BadConfig }
+}
+
+/// A Llama whose weights are parameters of a tape.
+pub struct LlamaNet {
+    pub dims: LlamaDims
+    /// Node of each weight, in the order of [[LlamaDims.weights]].
+    pub params: Vec<u64>
+}
+
+/// Put `values`, one entry for each of [[LlamaDims.weights]], on the tape as parameters.
+pub fn LlamaNet.new(move dims: LlamaDims, mut t: Tape, move values: Vec<Vec<f32>>) -> LlamaNet fails { Error } {
+    dims.check()?
+    let list = dims.weights()
+    if values.len() != list.len() { fail Error.NumelMismatch }
+    for i in 0..list.len() {
+        if values[i].len() != numel(list[i].1.view_of()) { fail Error.NumelMismatch }
+    }
+    let params = Vec.with_capacity(list.len())
+    for i in 0..list.len() { params.push(t.param(std.mem.take(mut values[i]), list[i].1.clone())?) }
+    LlamaNet { dims, params }
+}
+
+/// `id` as the model uses it: rounded if it trains in BF16.
+priv fn LlamaNet.used(net: LlamaNet, mut t: Tape, id: u64) -> u64 fails { Error } {
+    if net.dims.bf16 { t.bf16(id)? } else { id }
+}
+
+/// Logits `[tokens.len(), vocab]` for `batch` sequences of equal length, one after another in `tokens`.
+pub fn LlamaNet.logits(net: LlamaNet, mut t: Tape, tokens: [u64], batch: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let s = net.dims
+    if batch == 0 || tokens.len() == 0 { fail Error.ZeroDim }
+    if tokens.len() % batch != 0 { fail Error.ShapeMismatch }
+    let seq = tokens.len() / batch
+    let sizes = AttnDims { batch, seq, heads: s.heads, kv_heads: s.kv_heads, hd: s.hd }
+    let table = net.used(mut t, net.params[0])?
+    let h = t.embedding(table, tokens)?
+    h = net.used(mut t, h)?
+    for layer in 0..s.layers {
+        let w: Vec<u64> = []
+        for i in 0..PER_BLOCK { w.push(net.used(mut t, net.params[1 + layer * PER_BLOCK + i])?) }
+        let n = t.rms_norm(h, w[0], s.eps)?
+        n = net.used(mut t, n)?
+        let (q, k, v) = (net.map(mut t, n, w[1])?, net.map(mut t, n, w[2])?, net.map(mut t, n, w[3])?)
+        q = t.rope(q, batch, seq, s.heads, s.base)?
+        q = net.used(mut t, q)?
+        k = t.rope(k, batch, seq, s.kv_heads, s.base)?
+        k = net.used(mut t, k)?
+        let a = t.attention_with(q, k, v, sizes)?
+        a = net.used(mut t, a)?
+        h = t.add(h, net.map(mut t, a, w[4])?)?
+        h = net.used(mut t, h)?
+        n = t.rms_norm(h, w[5], s.eps)?
+        n = net.used(mut t, n)?
+        let gate = t.silu(net.map(mut t, n, w[6])?)?
+        gate = net.used(mut t, gate)?
+        let up = t.mul(gate, net.map(mut t, n, w[7])?)?
+        up = net.used(mut t, up)?
+        h = t.add(h, net.map(mut t, up, w[8])?)?
+        h = net.used(mut t, h)?
+    }
+    let last = net.used(mut t, net.params[1 + s.layers * PER_BLOCK])?
+    h = t.rms_norm(h, last, s.eps)?
+    h = net.used(mut t, h)?
+    let head = if s.tied { table } else { net.used(mut t, net.params[2 + s.layers * PER_BLOCK])? }
+    net.map(mut t, h, head)?
+}
+
+/// `x @ w^T`, rounded if the model trains in BF16.
+priv fn LlamaNet.map(net: LlamaNet, mut t: Tape, x: u64, w: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let y = t.linear_rows(x, w)?
+    net.used(mut t, y)?
+}
+
+/// The matrix of one linear layer, ready to multiply rows with. A row's bits do not depend on how many rows
+/// are multiplied together.
+priv enum RowMap {
+    /// Packed by [[pack_rows_into]].
+    F32 { packed: Vec<f32>, k: u64, n: u64 }
+    Int8(Int8Matrix)
+}
+
+priv fn RowMap.apply(w: RowMap, x: [f32]) -> Vec<f32> fails { Error } {
+    match w {
+        .F32 { packed, k, n } => {
+            let m = x.len() / k
+            let out = Vec.filled(m * n, 0.0f32)
+            matmul_f32_packed(x, packed.view_of(), mut out.view_of_mut(), m, k, n)
+            out
+        }
+        .Int8(q) => {
+            let out = Vec.filled(x.len() / q.cols * q.rows, 0.0f32)
+            q.apply(x, mut out.view_of_mut())?
+            out
+        }
+    }
+}
+
+/// One sequence that grows token by token. The keys and values of what came before are kept, so a new token
+/// costs one row of work; its logits have the bits of a run over the whole sequence.
+pub struct LlamaRun {
+    pub dims: LlamaDims
+    /// Tokens read so far.
+    pub len: u64 = 0
+    table: Vec<f32>
+    /// Two RMSNorms for each block, then the last one.
+    norms: Vec<Vec<f32>>
+    /// Seven linear layers for each block, then the head.
+    maps: Vec<RowMap>
+    /// Turned keys, and values, of each block: `[len, kv_heads * hd]`.
+    keys: Vec<Vec<f32>> = []
+    values: Vec<Vec<f32>> = []
+}
+
+/// A copy of the model's weights as they are now, for generation. With `int8` every linear layer and the head
+/// are kept in 8 bits, a quarter of the memory; the embedding and the norms stay `f32`.
+pub fn LlamaRun.new(net: LlamaNet, t: Tape, int8: bool) -> LlamaRun needs { std.tasks.Tasks } fails { Error } {
+    let s = net.dims.clone()
+    if s.bf16 { fail Error.BadConfig }
+    let (norms, maps, empty): (Vec<Vec<f32>>, Vec<RowMap>, Vec<Vec<f32>>) = ([], [], [])
+    let mats = net.params[1..].to_vec()
+    if s.tied { mats.push(net.params[0]) }
+    for id in mats {
+        let (value, shape) = (t.value_of(id), t.shape_of(id))
+        if shape.len() == 1 {
+            norms.push(value.to_vec())
+        } else if int8 {
+            maps.push(RowMap.Int8(Int8Matrix.from_f32(value, shape[0], shape[1])?))
+        } else {
+            let packed: Vec<f32> = []
+            pack_rows_into(value, shape[1], shape[0], mut packed)
+            maps.push(RowMap.F32 { packed, k: shape[1], n: shape[0] })
+        }
+    }
+    for _ in 0..s.layers { empty.push([]) }
+    LlamaRun { dims: s, table: t.value_of(net.params[0]).to_vec(), norms, maps, keys: empty.clone(), values: empty }
+}
+
+/// Forget every token, for a new sequence.
+pub fn LlamaRun.clear(mut run: LlamaRun) {
+    run.len = 0
+    for x in mut run.keys { x = [] }
+    for x in mut run.values { x = [] }
+}
+
+/// Read `tokens` after what was read before, and return the logits that follow the last of them. A token
+/// outside the vocabulary fails and changes nothing.
+pub fn LlamaRun.feed(mut run: LlamaRun, tokens: [u64]) -> Vec<f32> fails { Error } {
+    let s = run.dims.clone()
+    let (rows, dim) = (tokens.len(), s.dim)
+    if rows == 0 { fail Error.ZeroDim }
+    let h = Vec.with_capacity(rows * dim)
+    for id in tokens {
+        if id >= s.vocab { fail Error.BadTarget }
+        h.append_cloned(run.table[id * dim..(id + 1) * dim].to_vec())
+    }
+    let turn = RopePart { from: 0, dims: s.hd, each: 1, first: run.len, count: rows }
+    let sizes = AttnDims { batch: 1, seq: run.len + rows, heads: s.heads, kv_heads: s.kv_heads, hd: s.hd }
+    for layer in 0..s.layers {
+        let w = run.maps[layer * 7..(layer + 1) * 7]
+        let n = rms_rows(h.view_of(), run.norms[layer * 2].view_of(), s.eps)
+        let (q0, k0, v) = (w[0].apply(n.view_of())?, w[1].apply(n.view_of())?, w[2].apply(n.view_of())?)
+        let (q, k) = (Vec.filled(q0.len(), 0.0f32), Vec.filled(k0.len(), 0.0f32))
+        rope_part(q0.view_of(), mut q.view_of_mut(), s.heads, s.hd, turn, s.base, false)
+        rope_part(k0.view_of(), mut k.view_of_mut(), s.kv_heads, s.hd, turn, s.base, false)
+        run.keys[layer].append_cloned(k)
+        run.values[layer].append_cloned(v)
+        let (a, _) = attention_forward(q.view_of(), run.keys[layer].view_of(), run.values[layer].view_of(), sizes, run.len)
+        add_assign(mut h.view_of_mut(), w[3].apply(a.view_of())?.view_of())
+        n = rms_rows(h.view_of(), run.norms[layer * 2 + 1].view_of(), s.eps)
+        let (gate, up) = (w[4].apply(n.view_of())?, w[5].apply(n.view_of())?)
+        let (open, mixed) = (Vec.filled(gate.len(), 0.0f32), Vec.filled(gate.len(), 0.0f32))
+        sigmoid_into(gate.view_of(), mut open.view_of_mut())
+        for i in 0..gate.len() { mixed[i] = gate[i] * open[i] * up[i] }
+        add_assign(mut h.view_of_mut(), w[6].apply(mixed.view_of())?.view_of())
+    }
+    run.len += rows
+    let last = rms_rows(h[(rows - 1) * dim..], run.norms[s.layers * 2].view_of(), s.eps)
+    run.maps[s.layers * 7].apply(last.view_of())?
+}
+
+/// Read `prompt` and add up to `n` tokens, each the likeliest one (the first of equals).
+pub fn LlamaRun.generate(mut run: LlamaRun, prompt: [u64], n: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let next = prompt.to_vec()
+    for _ in 0..n {
+        let logits = run.feed(next.view_of())?
+        let best: u64 = 0
+        for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+        out.push(best)
+        next = [best]
+    }
+    out
+}
+
+/// RMSNorm of each row, with the arithmetic of [[Tape.rms_norm]].
+priv fn rms_rows(x: [f32], gamma: [f32], eps: f32) -> Vec<f32>
+    requires gamma.len() > 0 && x.len() % gamma.len() == 0 {
+    let d = gamma.len()
+    let out = Vec.with_capacity(x.len())
+    for r in 0..x.len() / d {
+        let row = x[r * d..(r + 1) * d]
+        let ss: f32 = 0.0f32
+        for v in row { ss += v * v }
+        let rs = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + eps)
+        for c in 0..d { out.push(row[c] * rs * gamma[c]) }
+    }
+    out
+}

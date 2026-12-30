@@ -1,0 +1,134 @@
+/// Safetensors files: what is read, what is refused, and what is written. `scripts/formats_compare.py files`
+/// exchanges whole files with PyTorch.
+namespace torch.tests
+
+/// A file with this header and `data` bytes of numbers after it, counting up from 0.
+priv fn file_of(header: str, data: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    for i in 0..data { out.push_byte((i % 251).to_u8()) }
+    out.into_vec()
+}
+
+priv fn parse(header: str, data: u64) -> torch.SafeIndex fails { torch.Error } {
+    let bytes = file_of(header, data)
+    torch.SafeIndex.parse(bytes[0..8 + header.len()], bytes.len())?
+}
+
+priv const TWO: str = r#"{"b":{"dtype":"F16","shape":[3],"data_offsets":[8,14]},"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]}}"#
+
+test "a safetensors header: order of the bytes, texts, odd names, numbers without a shape and empty tensors" {
+    let two = parse(TWO, 14)?
+    assert two.tensors.len() == 2 && two.tensors[0].name == "a" && two.tensors[1].name == "b"
+    assert two.tensors[1].dtype == "F16" && two.tensors[1].shape == [3] && two.tensors[1].from == 8 && two.tensors[1].to == 14
+    assert two.metadata == [("format", "pt")] && two.data_at == 8 + TWO.len()
+    // padding, spaces inside, an escaped name, one number of rank 0 and a tensor of nothing
+    let odd = parse(r#"{ "x\"\u00e9" : { "shape" : [ ] , "data_offsets" : [ 0 , 4 ] , "dtype" : "I32" }, "none": {"dtype":"F64","shape":[0,7],"data_offsets":[4,4]} }   "#, 4)?
+    assert odd.tensors.len() == 2 && odd.tensors[0].name == "x\"é" && odd.tensors[0].shape == [] && odd.tensors[1].name == "none"
+    assert parse("{}", 0)?.tensors.len() == 0
+}
+
+/// The header of one `F32` tensor.
+priv fn entry(shape: str, from: u64, to: u64) -> str {
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":$shape,\"data_offsets\":[$from,$to]}}"
+}
+
+/// Why `load_weights` refuses, or `None` if it does not.
+priv fn refusal(path: str, list: [(str, Vec<u64>)]) -> Option<torch.Error> needs { std.sys.Fs } {
+    let _ = torch.load_weights(path, list) catch {
+        std.sys.IoError { .. } => return .None,
+        e => return .Some(e),
+    }
+    .None
+}
+
+test "a safetensors header that does not describe its file is refused" {
+    assert parse(entry("[2]", 0, 8), 8)?.tensors.len() == 1
+    let bad: Vec<(str, u64)> = [
+        // too few numbers, too many, a gap in front, an end before the start, a size that does not fit
+        (entry("[2]", 0, 8), 7), (entry("[2]", 0, 8), 9), (entry("[2]", 4, 12), 12), (entry("[2]", 8, 0), 8), (entry("[3]", 0, 8), 8),
+        // sizes that are no counts, or whose product does not fit in 64 bits
+        (entry("[-2]", 0, 8), 8), (entry("[2.0]", 0, 8), 8), (entry("[\"2\"]", 0, 8), 8), (entry("2", 0, 8), 8),
+        (entry("[4294967296,4294967296]", 0, 0), 0),
+        // overlap, gap between two, the same name twice
+        (r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}"#, 6),
+        (r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[5,9]}}"#, 9),
+        (r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"a":{"dtype":"U8","shape":[4],"data_offsets":[4,8]}}"#, 8),
+        // something missing, something extra, wrong kinds, broken or absent JSON
+        (r#"{"a":{"dtype":"U8","shape":[4]}}"#, 4), (r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4],"x":1}}"#, 4),
+        (r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4,4]}}"#, 4), (r#"{"a":{"dtype":8,"shape":[4],"data_offsets":[0,4]}}"#, 4),
+        (r#"{"a":7}"#, 0), (r#"{"__metadata__":{"n":1}}"#, 0), (r#"{"__metadata__":[]}"#, 0), (r#"{"a":"#, 0), ("[]", 0), (" {}", 0), ("", 0),
+    ]
+    for (header, data) in bad { assert (try parse(header, data)) is .Err(torch.Error.BadFile) }
+    assert (try parse(r#"{"a":{"dtype":"Q3","shape":[4],"data_offsets":[0,4]}}"#, 4)) is .Err(torch.Error.BadDtype)
+    // a length in front that is not the header's
+    let bytes = file_of(TWO, 14)
+    assert (try torch.SafeIndex.parse(bytes[0..TWO.len()], bytes.len())) is .Err(torch.Error.BadFile)
+    let spaced = file_of("{}  ", 0)
+    assert torch.SafeIndex.parse(spaced.view_of(), 12)?.data_at == 12
+    spaced[0] = 2
+    assert (try torch.SafeIndex.parse(spaced.view_of(), 12)) is .Err(torch.Error.BadFile)
+    assert (try torch.SafeIndex.parse([], 0)) is .Err(torch.Error.BadFile)
+}
+
+test "tensors come back in the order asked for, whatever their format" {
+    provide { std.sys.MemFs } {
+        // 1.5 and -2 as `f32`, then 1, 0.5 and the smallest number as F16, then 1 and -infinity as BF16
+        let header = r#"{"w":{"dtype":"F32","shape":[2,1],"data_offsets":[0,8]},"h":{"dtype":"F16","shape":[3],"data_offsets":[8,14]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[14,18]},"i":{"dtype":"I32","shape":[1],"data_offsets":[18,22]}}"#
+        let bytes = file_of(header, 0)
+        for b in [0u8, 0, 192, 63, 0, 0, 0, 192, 0, 60, 0, 56, 1, 0, 128, 63, 128, 255, 9, 0, 0, 0] { bytes.push(b) }
+        std.sys.Fs.write("m", bytes)?
+        let got = torch.load_weights("m", [("b", [2]), ("w", [2, 1]), ("h", [3])])?
+        assert got[0] == [1.0f32, -std.f32.INFINITY] && got[1] == [1.5f32, -2.0f32] && got[2] == [1.0f32, 0.5f32, 5.960_464_5e-8f32]
+        assert torch.SafeIndex.open("m")?.tensors.len() == 4
+        // one wrong request refuses them all
+        assert refusal("m", [("b", [2]), ("w", [1, 2])]) == .Some(torch.Error.ShapeMismatch)
+        assert refusal("m", [("b", [2]), ("W", [2, 1])]) == .Some(torch.Error.NoTensor)
+        assert refusal("m", [("b", [2]), ("i", [1])]) == .Some(torch.Error.BadDtype)
+        // cut anywhere, the file is refused before a number is used
+        for n in [0u64, 7, 8, 60, 8 + header.len(), bytes.len() - 1] {
+            std.sys.Fs.write("cut", bytes[0..n].to_vec())?
+            assert refusal("cut", []) == .Some(torch.Error.BadFile)
+        }
+        // a length of the header no file could have
+        for b in 0..8u64 { bytes[b] = 255 }
+        std.sys.Fs.write("long", bytes)?
+        assert refusal("long", []) == .Some(torch.Error.BadFile)
+    }
+}
+
+test "written weights come back bit for bit, or rounded to 16 bits" {
+    provide { std.sys.MemFs } {
+        let t = torch.Tape.new()
+        // longer than the part that is written at a time
+        let big = pattern(300_000, 0)
+        big[262_143] = std.f32.from_bits(0x7fc0_1234u32)
+        let (a, b, c) = (t.param(big.clone(), [3, 100_000])?, t.param([0.1f32], [])?, t.param([], [0, 4])?)
+        let names = ["model.a", "quote\" and \\", "none"]
+        for (kind, size) in [(torch.Stored.F32, 4u64), (torch.Stored.F16, 2), (torch.Stored.Bf16, 2)] {
+            t.save_weights("w", names, [a, b, c], kind)?
+            let index = torch.SafeIndex.open("w")?
+            assert index.data_at % 8 == 0 && index.metadata == [("format", "pt")]
+            assert index.tensors[0].name == names[0] && index.tensors[0].to == 300_000 * size
+            let got = torch.load_weights("w", [(names[1].clone(), []), (names[0].clone(), [3, 100_000]), (names[2].clone(), [0, 4])])?
+            let want = big.clone()
+            let half = Vec.filled(300_000, 0u16)
+            if kind == torch.Stored.F16 {
+                torch.pack_f16(big.view_of(), mut half.view_of_mut())
+                torch.unpack_f16(half.view_of(), mut want.view_of_mut())
+            } else if kind == torch.Stored.Bf16 {
+                torch.pack_bf16(big.view_of(), mut half.view_of_mut())
+                torch.unpack_bf16(half.view_of(), mut want.view_of_mut())
+            }
+            assert same_bits(got[1].view_of(), want.view_of()) && got[2].len() == 0
+            assert (got[0][0] - 0.1f32).abs() < 5.0e-4f32 && (got[0][0] == 0.1f32) == (kind == torch.Stored.F32)
+        }
+        // names that would make a file nobody can read; the old file stays
+        let before = std.sys.Fs.read("w")?
+        for twice in [["x", "x", "y"], ["__metadata__", "x", "y"]] {
+            assert try { t.save_weights("w", twice, [a, b, c], .F32)?; false } catch { torch.Error.BadConfig => true, _ => ? }
+        }
+        assert std.sys.Fs.read("w")? == before
+    }
+}
