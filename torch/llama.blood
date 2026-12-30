@@ -161,8 +161,8 @@ pub fn Llama.adamw_step_bc(mut model: Llama, bc1: f32, bc2: f32, lr: f32, beta1:
             let g = model.p[pi].grad[i]
             let mprev = model.p[pi].m[i]
             let vprev = model.p[pi].v[i]
-            let mi = beta1 * mprev + (1.0f32 - beta1) * g
-            let vi = beta2 * vprev + (1.0f32 - beta2) * g * g
+            let mi = zero_below(beta1 * mprev + (1.0f32 - beta1) * g, ADAM_M_MIN)
+            let vi = zero_below(beta2 * vprev + (1.0f32 - beta2) * g * g, ADAM_V_MIN)
             model.p[pi].m[i] = mi
             model.p[pi].v[i] = vi
             let mhat = mi / bc1

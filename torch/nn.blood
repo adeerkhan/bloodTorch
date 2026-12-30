@@ -13,6 +13,20 @@ pub struct Adam {
     pub v: Vec<Vec<f32>> = []
 }
 
+/// Adam moments smaller than these are stored as zero. A weight that stops getting gradient has
+/// moments that shrink every step until they stick at subnormal values, which make each later step
+/// about 30 times slower. `sqrt(v)` this small rounds away next to the default `eps`, and an `m`
+/// this small moves a weight by less than `1e-20` per step at usual learning rates. The limit for
+/// `m` is higher so that `lr * m` stays out of the subnormal range too.
+priv const ADAM_M_MIN: f32 = 1e-30f32
+priv const ADAM_V_MIN: f32 = 1e-36f32
+
+/// `x`, or zero when `x` is closer to zero than `limit`. NaN stays NaN.
+@inline(always)
+priv fn zero_below(x: f32, limit: f32) -> f32 {
+    if x.abs() < limit { 0.0f32 } else { x }
+}
+
 pub fn Adam.new(lr: f32) -> Adam {
     Adam { lr }
 }
@@ -54,6 +68,9 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
         let mv = opt.m[k].view_of_mut()
         let vv = opt.v[k].view_of_mut()
         let w = (n / 8u64) * 8u64
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let m_min = std.simd.f32x8.splat(ADAM_M_MIN)
+        let v_min = std.simd.f32x8.splat(ADAM_V_MIN)
         let j: u64 = 0
         while j < w {
             let gx = std.simd.f32x8.load_slice(gv, j)
@@ -62,6 +79,8 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
             let cx = std.simd.f32x8.load_slice(cur, j)
             let mi = std.simd.f32x8.fma(std.simd.f32x8.splat(om1), gx, mx * std.simd.f32x8.splat(b1))
             let vi = std.simd.f32x8.fma(std.simd.f32x8.splat(om2), gx * gx, vx * std.simd.f32x8.splat(b2))
+            mi = std.simd.f32x8.select(std.simd.f32x8.abs(mi) < m_min, zero, mi)
+            vi = std.simd.f32x8.select(vi < v_min, zero, vi)
             let mhat = mi * std.simd.f32x8.splat(inv1)
             let vhat = vi * std.simd.f32x8.splat(inv2)
             let denom = std.simd.f32x8.sqrt(vhat) + std.simd.f32x8.splat(eps)
@@ -74,8 +93,8 @@ pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
         }
         while j < n {
             let gx = gv[j]
-            let mi = om1 * gx + b1 * mv[j]
-            let vi = om2 * gx * gx + b2 * vv[j]
+            let mi = zero_below(om1 * gx + b1 * mv[j], ADAM_M_MIN)
+            let vi = zero_below(om2 * gx * gx + b2 * vv[j], ADAM_V_MIN)
             mv[j] = mi
             vv[j] = vi
             cur[j] = cur[j] * (1.0f32 - lr * wd) - lr * (mi * inv1) / (std.f32.sqrt(vi * inv2) + eps)

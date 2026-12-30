@@ -22,6 +22,89 @@ test "Adam step moves a parameter against its gradient" {
     assert tape.value_of(w)[1] < -2.0f32
   }
 
+test "Adam moments settle at zero once a weight stops getting gradient" {
+    // 11 weights: eight in the SIMD loop and three in the scalar tail.
+    let n: u64 = 11
+    let tape = torch.Tape.new()
+    let start: Vec<f32> = Vec.with_capacity(n)
+    let grad: Vec<f32> = Vec.with_capacity(n)
+    for j in 0..n {
+        start.push(j.to_f32() * 0.1f32 - 0.5f32)
+        grad.push(if j % 2 == 0 { 0.01f32 } else { -0.02f32 } * (j + 1).to_f32())
+    }
+    let w = tape.param(start.clone(), [n])?
+    let params: Vec<u64> = [w]
+    let opt = torch.Adam.new(0.001f32)
+    opt.prepare(tape, params.view_of())
+
+    // The same update written out plainly, keeping every tiny moment.
+    let want = start.clone()
+    let m = Vec.filled(n, 0.0f32)
+    let v = Vec.filled(n, 0.0f32)
+    let b1t: f32 = 1.0
+    let b2t: f32 = 1.0
+    for s in 0..1000 {
+        tape.nodes[w].grad = if s == 0 { grad.clone() } else { Vec.filled(n, 0.0f32) }
+        opt.step(mut tape, params.view_of())
+        b1t *= 0.9f32
+        b2t *= 0.999f32
+        for j in 0..n {
+            let g = if s == 0 { grad[j] } else { 0.0f32 }
+            m[j] = 0.9f32 * m[j] + 0.1f32 * g
+            v[j] = 0.999f32 * v[j] + 0.001f32 * g * g
+            want[j] = want[j] - 0.001f32 * (m[j] / (1.0f32 - b1t)) / (std.f32.sqrt(v[j] / (1.0f32 - b2t)) + 1e-8f32)
+        }
+    }
+    for j in 0..n {
+        assert m[j] != 0.0f32
+        assert opt.m[0][j] == 0.0f32
+        assert opt.v[0][j] > 0.0f32
+        assert close_nn(tape.value_of(w)[j], want[j], 1e-6f32)
+    }
+}
+
+/// `(m, v)` before a step without gradient, and whether each must survive it.
+priv const MOMENT_CASES: [(f32, f32, bool, bool); 5] = [
+    (2e-30f32, 2e-36f32, true, true),
+    (-2e-30f32, 1e-8f32, true, true),
+    (9e-31f32, 9e-37f32, false, false),
+    (-9e-31f32, 1e-40f32, false, false),
+    (-1e-40f32, 1e-8f32, false, true),
+]
+
+test "both Adam updates drop only moments below the limits and keep NaN" {
+    let n: u64 = 11
+    let tape = torch.Tape.new()
+    let w = tape.param(Vec.filled(n, 1.0f32), [n])?
+    let params: Vec<u64> = [w]
+    let raw: Vec<u8> = Vec.filled((3 * torch.LLAMA_FLOATS + 2) * 4, 0u8)
+    let (llama, _, _) = torch.llama_from_checkpoint_bytes(raw.view_of())
+    for (m, v, keep_m, keep_v) in MOMENT_CASES {
+        let opt = torch.Adam.new(0.001f32)
+        opt.prepare(tape, params.view_of())
+        opt.m[0] = Vec.filled(n, m)
+        opt.v[0] = Vec.filled(n, v)
+        tape.nodes[w].grad = Vec.filled(n, 0.0f32)
+        opt.step(mut tape, params.view_of())
+        for j in 0..n {
+            assert (opt.m[0][j] != 0.0f32) == keep_m
+            assert (opt.v[0][j] != 0.0f32) == keep_v
+        }
+        llama.p[0].m[0] = m
+        llama.p[0].v[0] = v
+        llama.adamw_step_bc(0.1f32, 0.001f32, 0.001f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32)
+        assert (llama.p[0].m[0] != 0.0f32) == keep_m
+        assert (llama.p[0].v[0] != 0.0f32) == keep_v
+    }
+    // A diverged run must still show up as NaN in every weight.
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let opt = torch.Adam.new(0.001f32)
+    opt.prepare(tape, params.view_of())
+    tape.nodes[w].grad = Vec.filled(n, nan)
+    opt.step(mut tape, params.view_of())
+    for x in tape.value_of(w) { assert x != x }
+}
+
 test "a tiny MLP learns a two-cluster task with Adam" {
     let tape = torch.Tape.new()
     let rng = std.rand.seeded(7)
