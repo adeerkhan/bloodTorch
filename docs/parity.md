@@ -1,0 +1,132 @@
+# Parity with BendTorch and Bend-lab
+
+What bloodTorch has from [BendTorch](https://github.com/nuxyel/BendTorch) and
+[Bend-lab](https://github.com/adeerkhan/bend-lab), what is missing, and how each row is checked.
+
+| Status | Meaning |
+|---|---|
+| `done` | the check in the row passes |
+| `partial` | some of it passes; the row says what is missing |
+| `todo` | not started |
+| `blocked` | cannot go on; the row says why |
+| `won't do` | left out on purpose; the row says why |
+
+Every `done` and `partial` check below passed on 2026-12-30, unless its row gives another date.
+PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row says otherwise.
+
+## Fixes
+
+| Id | Problem | Status | Measured |
+|---|---|---|---|
+| F1 | Matmul was scalar below 16 columns or 4 rows | `done` | 64x128x10: 38.9 to 3.7 us; 1x1024x1024: 3846 to 101 us (one thread) |
+| F2 | Adam slowed down over 30x once moments went subnormal | `done` | MNIST epochs 2-6: 715 to 507 ms (all threads) |
+| F3 | SGD with momentum slows down the same way, and its loop is scalar | `todo` | about 0.1 ms to 5 ms or more per step, 100,352 weights |
+| F4 | `Tensor.sum` and `Tensor.mean` add in one running `f32` | `todo` | the method, emulated in NumPy, gives 1,087,937 for ten million 0.1s |
+| F5 | Softmax and cross-entropy are scalar, in three copies | `todo` | 64x65: 0.0347 and 0.0295 ms; PyTorch 0.0072 and 0.0078 (one thread) |
+| F6 | Few rows times a very large matrix | `todo` | 4x1024x1024: 678 us; PyTorch 146 (one thread) |
+| F7 | Small matmuls gain little from threads | `todo` | 64x784x128: about 163 GFLOP/s; PyTorch 443 (separate runs) |
+| F8 | The looped transformer trains slower than PyTorch | `todo` | plain arm, 2,000 steps: 32.5 s; PyTorch 17.9 s (one thread) |
+| F9 | Adam's update is written twice, one of them scalar | `todo` | - |
+| F10 | `1 - beta` is computed in `f32` | `todo` | `1 - 0.999` is off by 1.3e-5 relative; effect on training not measured |
+| F11 | `backward_par` is only tested to 1e-5, not for identical bits | `todo` | - |
+| F12 | diffusion-digits' final loss differs from both references | `todo` | Blood 0.0278, NumPy 0.0445, Bend 0.0417; cause unknown |
+| F13 | The looped arm differs from one Bend-lab record | `todo` | 2.1453705 here and in PyTorch, 2.2999907 recorded; cause unknown |
+| F14 | `demos/flow2d.blood`'s header gives the wrong weight decay | `todo` | says 0.1, runs 0.0 |
+| F15 | README text and table disagree on softmax and cross-entropy | `todo` | text 1.3-1.6x slower, table 3.8x and 4.8x |
+| F16 | Benchmark tables and charts predate F1 and F2 | `todo` | - |
+
+## BendTorch: training
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| T1 | SGD, momentum, Adam, AdamW | `done` | `scripts/mnist_twin_compare.py` |
+| T2 | One training step for any model and loss | `todo` | |
+| T3 | Gradient accumulation | `todo` | BendTorch `reference/test_accum.py` cases |
+| T4 | Learning-rate schedules, clipping by global norm | `todo` | |
+| T5 | Adam with L2 decay, configuration check | `todo` | BendTorch `reference/test_cfg.py` cases |
+| T6 | Initializers: norm gains at 1, fan-in | `todo` | |
+| T7 | Checkpoints: save, resume, same bits | `partial`: the two-layer Llama only | `scripts/tiny_twin_compare.py` |
+| T8 | 7-6-3 MLP, every optimizer, 12 seeds | `todo` | BendTorch `reference/test_mlp.py` cases |
+
+## BendTorch: layers and losses
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| L1 | Linear, LinearNB, Embedding, ReLU, Tanh, SiLU, exact GELU | `done` | finite differences in `torch/autograd_tests.blood`; twins |
+| L2 | Softmax, LayerNorm, RMSNorm, RoPE, causal attention | `done` | same |
+| L3 | CrossEntropy, MSE | `done` | same |
+| L4 | Sigmoid, tanh-form GELU, LogSoftmax, NLL | `todo` | |
+| L5 | Dropout with a reproducible mask | `todo` | |
+| L6 | GroupNorm, InstanceNorm | `todo` | |
+| L7 | BatchNorm | `todo` | |
+| L8 | Conv2d with and without bias, im2col, col2im, MaxPool2d | `todo` | |
+| L9 | Conv1d, ConvTranspose1d with and without bias | `todo` | |
+| L10 | Full attention | `todo` | |
+| L11 | Grouped-query attention | `partial`: only inside `torch/llama.blood`, not in the Tape | `scripts/tiny_twin_compare.py` |
+| L12 | 2D RoPE | `todo` | |
+| L13 | Tied embeddings, Tile, broadcasting add and multiply, residual | `todo` | |
+| L14 | First layer without an input gradient | `todo` | |
+| L15 | adaLN and AdaIN | `todo` | BendTorch `reference/adaln_check.py`, `adain_check.py` |
+
+## BendTorch: tensors, number formats, files, SmolLM2
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| N1 | Rank 0 to 4 with broadcasting, and gradients | `todo` | BendTorch `reference/test_tensor.py` cases |
+| N2 | Axis sum and mean, reshape, permute, narrow, concatenate, batched matmul | `todo` | same |
+| N3 | BF16 and F16 conversion | `todo` | all 65,536 patterns against PyTorch |
+| N4 | BF16 weights, moments and layer rounding | `todo` | BendTorch `test_tiny_mixed.py`, `test_tiny_bf16opt.py` cases |
+| N5 | Int8 weights and matmul | `todo` | |
+| N6 | Precise long sums and dot products | `todo` | |
+| N7 | safetensors reader and writer | `todo` | round trip with PyTorch, bit for bit |
+| N8 | SmolLM2-135M: loss, 3 AdamW steps, cached generation, fine-tune | `todo` | |
+| N9 | SmolLM2-360M and 1.7B | `won't do`: too large for a 15 GB machine kept light | |
+
+## Bend-lab: packages
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| P1 | `metrics` | `todo` | scikit-learn |
+| P2 | `preprocess`, `pipeline` | `todo` | scikit-learn |
+| P3 | `split`, `select`, grid search | `partial`: stratified folds inside `demos/iris_crossval.blood` | `scripts/classical_compare.py` |
+| P4 | `cluster` | `partial`: k-means inside `demos/wine_kmeans.blood` | same |
+| P5 | `report` | `todo` | scikit-learn |
+| P6 | `generative` | `partial`: noise, time embedding, linear schedule, DDIM rungs; no cosine schedule | `torch/tensor_tests.blood` |
+| P7 | `datasets`, `hf` | `todo` | |
+
+## Bend-lab: examples
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| E1 | k-NN, naive Bayes (cancer), PCA, k-means, iris MLP, iris cross-validation | `done` | `scripts/classical_compare.py` |
+| E2 | Periodic transformer | `done` | `scripts/periodic_compare.py` |
+| E3 | flow-2d | `done` | `scripts/flow2d_compare.py 6000` |
+| E4 | diffusion-2d | `done` | `scripts/diffusion2d_compare.py` |
+| E5 | diffusion-digits | `partial`: gates pass, final loss unexplained (F12) | `scripts/diffusion_digits_compare.py` |
+| E6 | Looped transformer | `partial`: plain and looped arms, one seed; no eight-block arm, seed sweep or short convolution | `scripts/looped_compare.py`; with `--full`, last run 2026-12-26 |
+| E7 | Attention forward pass | `todo` | checksum 1.76295 within 1e-4 |
+| E8 | Logistic regression on iris | `todo` | loss 1.0986 to 1.0672 over four steps |
+| E9 | Naive Bayes on heart failure | `todo` | accuracy 0.950000 within 1e-6 |
+| E10 | CIFAR denoiser and CIFAR training | `todo` | first loss 1e-4 relative; loss drop 2e-3 relative |
+| E11 | ViT denoiser on digits | `todo` | first loss 1e-4 relative; legibility at least 0.75 |
+| E12 | DiT | `todo` | Bend-lab `dit_*_check.py`, `test_dit_full.py` |
+| E13 | Rectified-flow layers | `todo` | 14 checks in `test_rectified_flow_layers.py` |
+| E14 | Flow on 64x64 flowers | `todo` | held-out legibility within 0.05 |
+| E15 | Five-level UNet on flowers | `todo` | twin within 2e-5; held-out legibility at least 0.40 |
+| E16 | GLM-5.3-Flash small, dense | `todo` | golden logits, loss and gradients |
+| E17 | GLM linear attention and hybrid | `todo` | Bend-lab `test_glm53_bwd.py` |
+| E18 | Mamba-3 block and its variants | `todo` | forward 1e-5, backward 1e-4 relative |
+| E19 | Mamba-3 tiny language model | `todo` | 6.2476 bits per byte within 0.02 |
+| E20 | MambaViT on MNIST | `todo` | forward 1e-5, 120 gradients 1e-4 |
+| E21 | TEM | `blocked`: needs a decision; its Python version failed at 64x64 | |
+| E22 | HiT, Dimba | `won't do`: Python references only, never ported to Bend | |
+
+## GPU
+
+| Id | Item | Status | Check |
+|---|---|---|---|
+| G1 | Matmul, cuBLAS, streams, MNIST training | `done` | `blood test cuda/ cuda_demo/`; `scripts/cuda_mnist_compare.py`, last run 2026-12-26 |
+| G2 | The Tape on the GPU | `todo` | |
+| G3 | Softmax, cross-entropy, norms, RoPE, attention kernels | `todo` | |
+| G4 | Char transformer and ViT training against PyTorch on the GPU | `todo` | |
+| G5 | `blood test` without the CUDA libraries installed | `todo` | |

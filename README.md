@@ -129,6 +129,7 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 | `reference/` | BendTorch's PyTorch twin scripts (MIT, data path patched) |
 | `scripts/` | PyTorch/NumPy references, comparison harnesses, report generator (`report.py`), chart generator, data fetchers, CUDA setup |
 | `docs/case-for-blood.md` | the case so far: capabilities, results, gaps, roadmap |
+| `docs/parity.md` | what is ported from BendTorch and Bend-lab, what is missing, and how each item is checked |
 | `docs/cuda.md` | CUDA learning path, package API, commands and results |
 | `docs/assets/` | SVG logo and charts used in this README |
 | `results/` | saved outputs of every comparison and benchmark run, plus `report.json`, `index.md` and `summary.svg` from `scripts/report.py` |
