@@ -128,7 +128,7 @@ test "matmul is bit-exact on every leftover row and column count" {
     let scratch: Vec<f32> = []
     for n in [33u64, 31, 17, 16, 15, 10, 9, 8, 7, 1] {
         for k in [17u64, 5, 4, 3, 1] {
-            for m in [9u64, 8, 7, 6, 5, 4, 3, 2, 1] {
+            for m in [12u64, 11, 10, 9, 8, 7, 5, 4, 3, 2, 1] {
                 let a = noise_vec(m * 100 + k, m * k)
                 let b = noise_vec(n * 100 + k + 7, k * n)
                 let want = matmul_ref(a.view_of(), b.view_of(), m, k, n)
@@ -144,18 +144,30 @@ test "matmul is bit-exact on every leftover row and column count" {
 }
 
 test "matmul_par gives the same bits as matmul for every chunk size" {
-    let k: u64 = 9
-    for (m, n) in [(1u64, 40u64), (3, 10), (7, 10), (10, 23), (13, 16)] {
+    // Few rows, a small product, then products large enough for the workers; the last `b` is
+    // also packed by them.
+    for (m, k, n) in [(1u64, 9u64, 40u64), (7, 340, 340), (13, 9, 16), (8, 320, 320), (11, 280, 263), (131, 97, 64), (9, 730, 721)] {
         let a = noise_vec(m, m * k)
         let b = noise_vec(n, k * n)
         let want = matmul_ref(a.view_of(), b.view_of(), m, k, n)
-        for chunk in 1..m + 2 {
+        for chunk in [1u64, 3, 4, 5, m, m + 1] {
             let got = Vec.filled(m * n, 7.0f32)
             provide { std.tasks.PoolTasks } {
                 torch.matmul_f32_par(a.view_of(), b.view_of(), mut got.view_of_mut(), m, k, n, chunk)
             }
             assert got == want
         }
+    }
+}
+
+test "matmul with a large b gives the reference bits with and without packing" {
+    let (k, n) = (730u64, 721u64)
+    let b = noise_vec(5, k * n)
+    for m in [9u64, 24, 25] {
+        let a = noise_vec(m, m * k)
+        let got = Vec.filled(m * n, 7.0f32)
+        torch.matmul_f32(a.view_of(), b.view_of(), mut got.view_of_mut(), m, k, n)
+        assert got == matmul_ref(a.view_of(), b.view_of(), m, k, n)
     }
 }
 

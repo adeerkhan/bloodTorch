@@ -154,16 +154,16 @@ test "reset keeps parameters and drops graph nodes" {
 /// Loss bits, then the gradient bits of `x` and all four parameters, for
 /// `cross_entropy(linear_nb(relu(linear(x, w1, b)), w2) @ w3)`.
 priv fn three_product_grads(m: u64, par: bool) -> Vec<u32> needs { std.tasks.Tasks } fails { torch.Error } {
-    let (k, h, n) = (29u64, 35u64, 18u64)
+    let (k, h, n, classes) = (97u64, 131u64, 66u64, 99u64)
     let rng = std.rand.seeded(77)
     let tape = torch.Tape.new()
     let x = tape.param(torch.init_normal_vec(mut rng, m * k, 1.0f32), [m, k])?
     let w1 = tape.param(torch.init_normal_vec(mut rng, k * h, 0.3f32), [k, h])?
     let b = tape.param(torch.init_normal_vec(mut rng, h, 0.3f32), [h])?
     let w2 = tape.param(torch.init_normal_vec(mut rng, h * n, 0.3f32), [h, n])?
-    let w3 = tape.param(torch.init_normal_vec(mut rng, n * 10, 0.3f32), [n, 10])?
+    let w3 = tape.param(torch.init_normal_vec(mut rng, n * classes, 0.3f32), [n, classes])?
     let targets: Vec<u64> = []
-    for r in 0..m { targets.push((r * 7) % 10) }
+    for r in 0..m { targets.push((r * 7) % classes) }
     let y1 = tape.relu(if par { tape.linear_par(x, w1, b)? } else { tape.linear(x, w1, b)? })?
     let y3 = tape.matmul(tape.linear_nb(y1, w2)?, w3)?
     let loss = tape.cross_entropy(y3, targets.view_of())?
@@ -175,10 +175,10 @@ priv fn three_product_grads(m: u64, par: bool) -> Vec<u32> needs { std.tasks.Tas
 
 test "parallel forward and backward give the bits of the sequential ones" {
     provide { std.tasks.PoolTasks } {
-        // Below, at and past the 4-row and 16-row chunks, with leftovers.
+        // At 128 rows and more, every product is large enough to be split across the workers.
         for m in [1u64, 3, 4, 5, 37, 128, 131] {
             let seq = three_product_grads(m, false)?
-            assert seq.len() == 1 + m * 29 + 29 * 35 + 35 + 35 * 18 + 18 * 10
+            assert seq.len() == 1 + m * 97 + 97 * 131 + 131 + 131 * 66 + 66 * 99
             assert three_product_grads(m, true)? == seq
         }
     }
