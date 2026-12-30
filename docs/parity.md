@@ -39,14 +39,14 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 
 | Id | Item | Status | Check |
 |---|---|---|---|
-| T1 | SGD, momentum, Adam, AdamW | `done` | `scripts/mnist_twin_compare.py` |
-| T2 | One training step for any model and loss | `todo` | |
-| T3 | Gradient accumulation | `todo` | BendTorch `reference/test_accum.py` cases |
-| T4 | Learning-rate schedules, clipping by global norm | `todo` | |
-| T5 | Adam with L2 decay, configuration check | `todo` | BendTorch `reference/test_cfg.py` cases |
-| T6 | Initializers: norm gains at 1, fan-in | `todo` | |
-| T7 | Checkpoints: save, resume, same bits | `partial`: the two-layer Llama only | `scripts/tiny_twin_compare.py` |
-| T8 | 7-6-3 MLP, every optimizer, 12 seeds | `todo` | BendTorch `reference/test_mlp.py` cases |
+| T1 | SGD, momentum, Adam, AdamW | `done` | `scripts/mnist_twin_compare.py`, `scripts/mlp_compare.py` |
+| T2 | One training step for any model and loss | `done` | `Trainer` in `torch/train.blood`. Ten demos use it instead of their own loops, and `demos/iris_mlp.blood` no longer writes out its gradients. Every training demo but that one prints what it printed before, digit for digit |
+| T3 | Gradient accumulation | `done` | BendTorch `reference/test_accum.py` cases, 8 seeds, in `scripts/mlp_compare.py`: one batch gives a whole step's bits; four batches of 5 rows match PyTorch within 0.035 of tolerance, and one batch of 20 rows within 1.2e-7 |
+| T4 | Learning-rate schedules, clipping by global norm | `done` | `scripts/mlp_compare.py`: warm-up and cosine against `LinearLR` and `CosineAnnealingLR` within 1e-6 relative; clipping against `clip_grad_norm_`, 96 steps, half of them clipped, worst 0.033 of tolerance |
+| T5 | Adam with L2 decay, configuration check | `done` | BendTorch `reference/test_cfg.py` cases in `scripts/mlp_compare.py`; refused settings in `torch/train_tests.blood` fail with `BadConfig` and change nothing |
+| T6 | Initializers: norm gains at 1, fan-in | `done` | `torch/train_tests.blood`: gains, biases, bound and spread over 100,000 draws, against PyTorch's rules for `nn.Linear` and `kaiming_normal_` |
+| T7 | Checkpoints: save, resume, same bits | `done` | any model on a `Tape`: the character transformer, 30 steps, a new process and 20 more give the bytes of 50 straight (`scripts/char_lm_compare.py`); all five optimizers on the 7-6-3 MLP. A cut file, any one damaged byte or another model's file is refused |
+| T8 | 7-6-3 MLP, every optimizer, 12 seeds | `done` | BendTorch `reference/test_mlp.py` cases in `scripts/mlp_compare.py`: 12,384 numbers, worst 0.089 of tolerance. Its BF16-moment optimizers wait for N4 |
 
 ## BendTorch: layers and losses
 
@@ -75,7 +75,7 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | N1 | Rank 0 to 4 with broadcasting, and gradients | `todo` | BendTorch `reference/test_tensor.py` cases |
 | N2 | Axis sum and mean, reshape, permute, narrow, concatenate, batched matmul | `todo` | same |
 | N3 | BF16 and F16 conversion | `todo` | all 65,536 patterns against PyTorch |
-| N4 | BF16 weights, moments and layer rounding | `todo` | BendTorch `test_tiny_mixed.py`, `test_tiny_bf16opt.py` cases |
+| N4 | BF16 weights, moments and layer rounding | `todo` | BendTorch `test_tiny_mixed.py`, `test_tiny_bf16opt.py` cases, and the `adamw16` cases of `test_mlp.py` and `test_accum.py` |
 | N5 | Int8 weights and matmul | `todo` | |
 | N6 | Precise long sums and dot products | `todo` | |
 | N7 | safetensors reader and writer | `todo` | round trip with PyTorch, bit for bit |

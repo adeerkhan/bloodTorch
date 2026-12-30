@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-30T08:20:00.924756+00:00",
+  "generated_at": "2026-12-30T08:48:56.054918+00:00",
   "git": {
-    "commit": "e552c75",
+    "commit": "5dc264a",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -52,6 +52,14 @@
       "what": "Generic 2-layer causal char transformer twin vs PyTorch",
       "command": "python3 scripts/char_lm_compare.py",
       "last_line": "char_lm twin: PASS"
+    },
+    {
+      "file": "mlp_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "BendTorch 7-6-3 MLP and Linear(4 -> 2): optimizers, accumulation, clipping, schedules, resume vs PyTorch",
+      "command": "python3 scripts/mlp_compare.py",
+      "last_line": "mlp twin: PASS"
     },
     {
       "file": "diffusion_digits_compare.txt",

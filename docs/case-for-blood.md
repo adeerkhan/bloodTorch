@@ -28,7 +28,7 @@ Blood, and comparing it with PyTorch / NumPy on the same machine.
 | ML-adjacent packages | `pkg/kmeans` (SIMD + tasks), `pkg/gguf` (zero-copy GGUF header/tensor table), `pkg/arrow`, `pkg/parquet`, `pkg/csv`, `pkg/image`, `pkg/math`, `pkg/uint`, `pkg/rational`, `pkg/decimal` | No tensor, autograd, optimizer, tokenizer, or NN package |
 | GPU | `pkg/gpu` is a pure-Blood host primitive layer (layout, lease tracker, ring, cache, handles, service contract) with a simulator | No compute backend in-tree; rendering drivers live in `pkg/ui`; CUDA/cuBLAS reachable through `extern service` FFI (`libcuda.so.1` exists here) |
 | FFI / interop | `extern service`, `@export`/`@c_fn`, C headers via `abi.C`, staticlib/cdylib, WebAssembly targets | Can bind OpenBLAS, CUDA, tokenizers, or run in a browser |
-| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 51 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
+| Testing | `test` blocks with `?`, property tests (`std.Tape`, `pkg/verify`), service mocks via `provide`, `@budget` allocation/copy budgets | Our 64 tests include finite-difference gradient checks and sequential-vs-parallel backward parity |
 | Build / inner loop | `blood check` ~1 s warm, `blood test` ~1 s warm (cached), `blood bench`, `blood profile`, PGO/LTO flags | Fast iteration on kernels and tests |
 
 Summary: Blood has the **systems primitives** an ML runtime needs (numerics,
@@ -51,8 +51,10 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `linear_par`.
 - `torch/attention.blood`: causal attention with grouped key/value heads and RoPE,
   forward and backward, shared by the Tape and the Llama.
-- `torch/nn.blood`: vectorized Adam/AdamW with bias correction, SGD with momentum,
-  He-normal initializer.
+- `torch/nn.blood`: vectorized AdamW, Adam with L2 decay, and SGD with momentum.
+- `torch/train.blood`: `Trainer`, one training step for any model and optimizer, with
+  gradient accumulation, clipping by global norm, warm-up and cosine learning rates,
+  bit-exact checkpoints and initializers.
 - `torch/llama.blood`: BendTorch's two-layer Llama (forward/backward, AdamW,
   BendTorch-format checkpoints, inference logits for any batch).
 - `torch/random.blood`: Bend-lab counter noise, time embeddings, linear schedule,
@@ -72,7 +74,7 @@ but almost no **ML layer**. `bloodTorch` starts to fill that layer.
   `scripts/make_charts.py` builds the README SVGs; `scripts/fetch_mnist.sh`.
 - `docs/case-for-blood.md`, `README.md`, `docs/assets/*.svg`, `results/*.md`.
 
-51 tests pass (40 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
+64 tests pass (53 `torch` + 9 `cuda` + 2 `cuda_demo`), `blood lint` reports 0 findings. `torch/`
 has no `unsafe` and no FFI; `cuda/` is the FFI boundary and uses `std.Unsafe` only
 for the host kernel-argument array. Parallel and sequential training produce
 bitwise-identical loss and accuracy (row chunks preserve every output element's
@@ -528,7 +530,7 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
    GFLOP/s; earlier run 815 vs 802) and is faster on Adam (0.049 vs 0.263 ms) and
    elementwise add (0.353 vs 0.408 ms).
 4. **Fast feedback and strong tooling built in.** Warm `blood check`/`blood
-   test` ~1 s, 51 tests with finite-difference gradient checks, `@budget`
+   test` ~1 s, 64 tests with finite-difference gradient checks, `@budget`
    allocation budgets, service mocking via `provide`, property/model checking
    (`pkg/verify`), incremental store, `blood bench`/`profile`, PGO/LTO flags.
 5. **A path to everything else.** `extern service` FFI reaches OpenBLAS/CUDA;

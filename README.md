@@ -45,7 +45,7 @@ different set of trade-offs from the Python + C++/CUDA stack:
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 51 tests include finite-difference
+  `blood test` run in about a second warm; 64 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,7 +77,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 51 tests (40 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 64 tests (53 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -94,6 +94,7 @@ python3 scripts/tiny_twin_compare.py              # BendTorch tiny-Llama twin su
 python3 scripts/flow2d_compare.py 6000            # Bend-lab flow-2d twin
 python3 scripts/classical_compare.py              # Bend-lab classical tasks
 python3 scripts/char_lm_compare.py                # generic transformer twin
+python3 scripts/mlp_compare.py                    # optimizers, accumulation, clipping, schedules, checkpoints
 python3 scripts/periodic_compare.py               # Bend-lab periodic transformer twin
 python3 scripts/diffusion2d_compare.py           # Bend-lab two-moons DDPM + DDIM twin
 python3 scripts/diffusion_digits_compare.py       # Bend-lab diffusion-digits twin
@@ -104,6 +105,33 @@ python3 scripts/make_charts.py                    # regenerate docs/assets/*.svg
 Without the CUDA env vars, `blood check` still succeeds; linking `blood test` fails
 because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 
+## Training a model
+
+A model is a function that builds its loss on a `Tape`. `Trainer` does the rest, for any model and
+either optimizer:
+
+```blood
+let rng = std.rand.seeded(1)
+let tape = torch.Tape.new()
+let (w1, b1) = tape.linear_params(mut rng, 784, 128)?
+let (w2, b2) = tape.linear_params(mut rng, 128, 10)?
+let tr = torch.Trainer.new(torch.Adam { lr: 0.001f32, wd: 0.01f32 }, tape)?
+tr.max_norm = .Some(1.0f32)                    // clip by global norm
+for step in 0..1000u64 {
+    tr.opt.lr = torch.warmup_cosine(step, 50, 1000, 0.001f32, 0.0001f32)
+    let x = tape.leaf(images(step), [64, 784])?
+    let h = tape.linear(x, w1, b1)?
+    let a = tape.relu(h)?
+    let logits = tape.linear(a, w2, b2)?
+    let loss = tape.cross_entropy(logits, labels(step))?
+    let value = tr.step(mut tape, loss)?       // backward, clip, update, reset
+}
+std.sys.Fs.write("model.ck", tr.to_bytes(tape)?)?
+```
+
+To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?` for each and then
+`tr.flush(mut tape)?`.
+
 ## What is here
 
 | Path | What it is |
@@ -111,7 +139,8 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 | `torch/tensor.blood` | row-major `f32` `Tensor`, elementwise ops, packed/tiled `f32x8` matmul, softmax cross-entropy, parallel matmul |
 | `torch/autograd.blood` | reverse-mode tape: `Add`, `Mul`, `Scale`, `Matmul`, `Linear`, `ReLU`, `Tanh`, `CrossEntropy`, `Silu`, `MSE`, `Softmax`, `SoftmaxCausal`, `LayerNorm`, `GELU`, `Embedding`, `Transpose`, `RowBias`, `Attention`; sequential + parallel backward; `linear_par` |
 | `torch/attention.blood` | causal attention with grouped key/value heads and RoPE, forward and backward, shared by the Tape and the Llama |
-| `torch/nn.blood` | vectorized Adam/AdamW with bias correction and SGD with momentum (vanishing moments and velocities are stored as zero, so they never turn into slow subnormals), He-normal init |
+| `torch/nn.blood` | vectorized AdamW, Adam with L2 decay, and SGD with momentum (vanishing moments and velocities are stored as zero, so they never turn into slow subnormals); settings that cannot work are refused before a weight changes |
+| `torch/train.blood` | `Trainer`: one training step for any model and optimizer, gradient accumulation, clipping by global norm, warm-up and cosine learning rates, checkpoints that resume with the same bits, fan-in and norm initializers |
 | `torch/llama.blood` | BendTorch's two-layer Llama: forward/backward, AdamW, checkpoint bytes (BendTorch format), inference logits |
 | `torch/random.blood` | Bend-lab counter noise (Box-Muller), time embeddings, linear beta/alpha schedule, DDIM rungs |
 | `demos/looped_transformer.blood` | Bend-lab looped transformer (4 stored blocks, runtime passes, 16-note chain puzzle, RoPE/RMSNorm/GQA/SwiGLU) |
@@ -123,7 +152,8 @@ because `cuda/` links `libnvrtc` (see [docs/cuda.md](docs/cuda.md)).
 | `demos/flow2d.blood` | Bend-lab flow-2d twin: SiLU MLP, moons, Weyl levels, Box-Muller, AdamW, Euler sample |
 | `demos/diffusion_digits.blood` | Bend-lab diffusion-digits twin: 72→64→64→64 SiLU denoiser, DDPM + DDIM sampling |
 | `demos/diffusion2d.blood` | Bend-lab two-moons DDPM twin: 10→64→64→2 SiLU denoiser, ancestral + DDIM sampling |
-| `demos/char_lm.blood` | Generic 2-layer causal char transformer built from the Tape ops |
+| `demos/char_lm.blood` | Generic 2-layer causal char transformer built from the Tape ops; saves and resumes |
+| `demos/mlp_twin.blood` | BendTorch's two small test models, run with every training feature |
 | `demos/periodic_transformer.blood` | Bend-lab one-block periodic transformer with grads mode |
 | `demos/cancer_knn.blood`, `demos/wine_pca.blood`, `demos/iris_mlp.blood`, `demos/wine_kmeans.blood`, `demos/cancer_naive_bayes.blood`, `demos/iris_crossval.blood` | Bend-lab classical tasks |
 | `bench/main.blood`, `torch/bench_tests.blood` | matmul, add, cross-entropy, softmax and Adam benchmarks |
@@ -148,7 +178,8 @@ and checks them with BendTorch's tolerance
 | BendTorch tiny Llama (`demos/tiny_llama.blood`) | grads on batch 0; 20 AdamW steps vs f32/f64; greedy generation; save 30 + resume 20 vs train 50 | **PASS** — grads 22,753 numbers, 4,193 bit-identical, worst 0.013 of tolerance; train-20 worst 0.923 (f32) / 0.862 (f64); generation 64/64 same ids; checkpoint 273,032 bytes resumed equals 50 steps bit-for-bit (`results/bendtorch_tiny_twin.txt`) |
 | Bend-lab flow-2d (`demos/flow2d.blood`) | 6000 AdamW steps train+Euler sample vs PyTorch twin and Bend-lab record (`results/bend_lab_flow2d_run.json`) | **PASS** — first loss delta 1.0e-8 vs torch, final 0.835964 vs torch 0.835968 vs record 0.835969, all 7 gates vs both; 6000-step curve max delta 0.0008; Blood train+sample 1.98 s vs PyTorch train 4.67 s (`results/flow2d_compare.txt`) |
 | Bend-lab classical (`demos/{cancer_knn,wine_pca,iris_mlp}.blood`) | cancer 3-NN accuracy; wine PCA explained variance; iris 4→8→3 MLP | **PASS** — cancer `0.978102189781` = NumPy = Bend-lab; wine PCA `0.275442604414` = both; iris accuracy `0.986667` = NumPy, `0.973333` Bend-lab (within 0.06 gate), loss `1.0798371 → 0.0421533` (`results/classical_compare.txt`) |
-| Generic char transformer (`demos/char_lm.blood`) | 2-layer transformer (65 vocab, d=32, 2 heads, T=16, B=4, FF=64) built from Tape ops; grads and 20 AdamW steps vs PyTorch twin with same init/batches | **PASS** — grads 25,602 numbers, 3,837 bit-identical, worst 0.031 of tolerance; 20 losses worst 0.012; loss `4.149003 → 3.677403` vs torch `4.149003 → 3.677403` (`results/char_lm_compare.txt`) |
+| Generic char transformer (`demos/char_lm.blood`) | 2-layer transformer (65 vocab, d=32, 2 heads, T=16, B=4, FF=64) built from Tape ops; grads and 20 AdamW steps vs PyTorch twin with same init/batches | **PASS** — grads 25,602 numbers, 3,837 bit-identical, worst 0.031 of tolerance; 20 losses worst 0.012; loss `4.149003 → 3.677403` vs torch `4.149003 → 3.677403`; 30 steps, a checkpoint and 20 more in a new process equal 50 steps bit-for-bit (`results/char_lm_compare.txt`) |
+| BendTorch small models (`demos/mlp_twin.blood`) | 7-6-3 MLP and Linear(4→2): SGD, momentum, Adam, Adam with L2 decay and AdamW over 12 seeds; accumulation; clipping; learning-rate plans; resume | **PASS** — 27,651 numbers, worst 0.089 of tolerance; four batches of 5 rows match one of 20 within 1.2e-7; one batch gives a whole step's bits (`results/mlp_compare.txt`) |
 | Bend-lab diffusion-digits (`demos/diffusion_digits.blood`) | optdigits first 1024 rows, 72→64→64→64 SiLU, 3000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — `data_mean` exact; first loss 1.0038942 vs 1.0038943 (rel 1.3e-7, gate 1e-4); final 0.0130414 vs NumPy 0.0444931 / Bend 0.0416787 (not gated: one rounding step in the starting weights moves it between 0.01 and 0.07, see `docs/parity.md` F12); sample mean/std 0.3792/0.3520 vs NumPy 0.3807/0.3594 / Bend 0.3846/0.3549; Blood 8.7 s train vs NumPy 23.3 s (`results/diffusion_digits_compare.txt`) |
 | Bend-lab diffusion-2d (`demos/diffusion2d.blood`) | two moons, 10→64→64→2 SiLU, 4000 AdamW steps, ancestral + DDIM sampling vs Bend-lab NumPy twin and Bend record | **PASS** — data stats match; first loss 152.9537 vs NumPy 152.9537048 (delta 4.8e-6, gate 1e-3); printed loss curve max delta 4.8e-6; final 0.0569123 vs NumPy 0.0569123 / Bend 0.0649613 (reported); sample mean/std match NumPy (0.385002/0.599225 x); Blood trains in 0.42 s (`results/diffusion2d_compare.txt`) |
 
@@ -381,10 +412,11 @@ path, from 0.8 million multiply-adds up.
 Working: tensors, SIMD matmul, full transformer op set in the Tape (including
 RMSNorm, RoPE, LinearNB, GatherRows, Softmax/SoftmaxCausal, LayerNorm, GELU,
 Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+momentum,
+a `Trainer` with accumulation, clipping, schedules and checkpoints,
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 51 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 64 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free
