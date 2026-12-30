@@ -1,8 +1,10 @@
-mlp: 12 seeds, 5 optimizers: 12384 numbers, 6179 with PyTorch's bits, worst 0.089 of the tolerance
-accum: 8 seeds, 4 batches of 5 rows, 5 optimizers: 9904 numbers, 6135 with PyTorch's bits, worst 0.035 of the tolerance
+mlp: 12 seeds, 7 optimizers: 17367 numbers, 10177 with PyTorch's bits, worst 0.100 of the tolerance
+       19 weights left out: a moment of theirs was a tie between two BF16 numbers
+accum: 8 seeds, 4 batches of 5 rows, 7 optimizers: 14513 numbers, 9896 with PyTorch's bits, worst 0.071 of the tolerance
+       5 weights left out: a moment of theirs was a tie between two BF16 numbers
        four batches against one of 20 rows: largest weight difference 1.2e-07
 clip: 8 seeds, SGD and AdamW, 48 of 96 steps clipped: 4704 numbers, 2590 with PyTorch's bits, worst 0.033 of the tolerance
 config: Linear(4 -> 2), 7 learning-rate plans: 330 numbers, 102 with PyTorch's bits, worst 0.052 of the tolerance
 rates: 4 schedules against LinearLR and CosineAnnealingLR: 329 numbers, 171 with PyTorch's bits, worst 0.002 of the tolerance
-resume: 12 steps, a new process and 8 more give the bits of 20 straight, 5 optimizers
+resume: 12 steps, a new process and 8 more give the bits of 20 straight, 7 optimizers
 mlp twin: PASS

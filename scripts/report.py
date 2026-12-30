@@ -34,6 +34,8 @@ EVIDENCE = [
      "BendTorch 7-6-3 MLP and Linear(4 -> 2): optimizers, accumulation, clipping, schedules, resume vs PyTorch", "PASS"),
     ("layers_compare.txt", "python3 scripts/layers_compare.py",
      "Every layer outside the model twins: forward and all gradients vs PyTorch, 10 seeds", "PASS"),
+    ("formats_compare.txt", "python3 scripts/formats_compare.py",
+     "BF16, F16 and 8-bit weights, long sums and safetensors files vs PyTorch and exact sums", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
     ("diffusion2d_compare.txt", "python3 scripts/diffusion2d_compare.py",

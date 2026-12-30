@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-30T12:43:03.575332+00:00",
+  "generated_at": "2026-12-30T14:29:37.593657+00:00",
   "git": {
-    "commit": "d89c349",
+    "commit": "58ab8c9",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -68,6 +68,14 @@
       "what": "Every layer outside the model twins: forward and all gradients vs PyTorch, 10 seeds",
       "command": "python3 scripts/layers_compare.py",
       "last_line": "layers twin: PASS"
+    },
+    {
+      "file": "formats_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "BF16, F16 and 8-bit weights, long sums and safetensors files vs PyTorch and exact sums",
+      "command": "python3 scripts/formats_compare.py",
+      "last_line": "formats twin: PASS"
     },
     {
       "file": "diffusion_digits_compare.txt",
