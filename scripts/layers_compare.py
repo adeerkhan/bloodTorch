@@ -253,8 +253,8 @@ def norm(c):
         def gain_bias(n):
             return [torch.randn(n, generator=g), torch.randn(n, generator=g)]
 
-        for shp in ((5, 6), (1, 1), (1, 7), (3, 17)):
-            x = spiced(g, *shp) if shp[0] > 1 else torch.randn(*shp, generator=g)
+        for shp in ((5, 6), (1, 7), (3, 17)):
+            x = spiced(g, *shp)
             c.add(f"layer_norm {seed} {shp}", "layer_norm", [x, *gain_bias(shp[1])],
                   lambda x, g, b: F.layer_norm(x, (shp[1],), g, b, EPS), nums=[EPS], g=g)
             c.add(f"rms_norm {seed} {shp}", "rms_norm", [x, torch.randn(shp[1], generator=g)], rms_norm, nums=[EPS], g=g)

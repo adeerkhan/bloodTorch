@@ -1,0 +1,190 @@
+/// Normalisation over channels-last tensors `[images, .., channels]`: GroupNorm, InstanceNorm (GroupNorm
+/// with one channel per group) and BatchNorm. They differ only in which numbers share a mean and variance.
+namespace torch
+
+/// Running statistics of one batch normalisation. They belong to the model: keep them between steps and
+/// save them with the weights.
+pub struct BatchNorm {
+    pub mean: Vec<f32>
+    /// The unbiased variance, as PyTorch keeps it.
+    pub var: Vec<f32>
+    /// The share of the newest batch in the running statistics.
+    pub momentum: f32 = 0.1
+    pub eps: f32 = 1e-5
+}
+
+pub fn BatchNorm.new(channels: u64) -> BatchNorm {
+    BatchNorm { mean: Vec.filled(channels, 0.0f32), var: Vec.filled(channels, 1.0f32) }
+}
+
+/// Replace each run of `size` sums, taken over `rows` rows, by the mean of all their numbers.
+priv fn group_mean(mut sums: [f64], size: u64, rows: u64) {
+    for g in 0..sums.len() / size {
+        let total: f64 = 0.0
+        for k in g * size..(g + 1) * size { total += sums[k] }
+        for k in g * size..(g + 1) * size { sums[k] = total / (rows * size).to_f64() }
+    }
+}
+
+/// Mean and variance over `x[rows, c]` for `groups` groups of neighbouring channels, one pair per channel.
+priv fn group_moments(x: [f32], c: u64, groups: u64) -> (Vec<f64>, Vec<f64>) {
+    let rows = x.len() / c
+    let mean = Vec.filled(c, 0.0f64)
+    for r in 0..rows {
+        let row = x[r * c..(r + 1) * c]
+        for k in 0..c { mean[k] += row[k].to_f64() }
+    }
+    group_mean(mut mean.view_of_mut(), c / groups, rows)
+    let var = Vec.filled(c, 0.0f64)
+    for r in 0..rows {
+        let row = x[r * c..(r + 1) * c]
+        for k in 0..c {
+            let d = row[k].to_f64() - mean[k]
+            var[k] += d * d
+        }
+    }
+    group_mean(mut var.view_of_mut(), c / groups, rows)
+    (mean, var)
+}
+
+/// Checks the inputs of a normalisation and returns the number of channels.
+priv fn norm_channels(t: Tape, a: u64, gamma: u64, beta: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || gamma >= t.nodes.len() || beta >= t.nodes.len() { fail Error.BadShape }
+    let rank = t.nodes[a].shape.len()
+    if rank < 2 { fail Error.BadShape }
+    let c = t.nodes[a].shape[rank - 1]
+    if t.nodes[gamma].value.len() != c || t.nodes[beta].value.len() != c { fail Error.ShapeMismatch }
+    if t.nodes[a].value.len() == 0 { fail Error.ZeroDim }
+    c
+}
+
+/// `(x - mean) * scale * gamma + beta` with one `mean` and `scale` for each image and channel.
+/// `groups` is 0 when they are fixed numbers, not statistics of `x`.
+priv fn push_norm(mut t: Tape, a: u64, gamma: u64, beta: u64, move mean: Vec<f32>, move scale: Vec<f32>, groups: u64) -> u64 {
+    let x = t.nodes[a].value.view_of()
+    let g = t.nodes[gamma].value.view_of()
+    let b = t.nodes[beta].value.view_of()
+    let c = g.len()
+    let images = mean.len() / c
+    let rows = x.len() / c / images
+    let out = Vec.filled(x.len(), 0.0f32)
+    for r in 0..images * rows {
+        let at = r / rows * c
+        let (m, s) = (mean[at..at + c], scale[at..at + c])
+        let row = x[r * c..(r + 1) * c]
+        for k in 0..c { out[r * c + k] = (row[k] - m[k]) * s[k] * g[k] + b[k] }
+    }
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Norm, a, b: gamma, c: beta, value: out, shape, saved: mean, saved2: scale, saved_dims: [groups] })
+    id
+}
+
+priv fn inverse_deviation(var: f64, eps: f32) -> f32 { (1.0 / std.f64.sqrt(var + eps.to_f64())).to_f32() }
+
+/// PyTorch's `GroupNorm` over `[images, .., channels]`: each image's channels are cut into `groups` runs,
+/// each run is brought to mean 0 and variance 1 over the whole image, and then `gamma` and `beta`
+/// (`[channels]`) scale and shift each channel. `groups` equal to the channels is `InstanceNorm`.
+pub fn Tape.group_norm(mut t: Tape, a: u64, gamma: u64, beta: u64, groups: u64, eps: f32) -> u64 fails { Error } {
+    let c = norm_channels(t, a, gamma, beta)?
+    if groups == 0 || c % groups != 0 { fail Error.BadShape }
+    let images = t.nodes[a].shape[0]
+    let size = t.nodes[a].value.len() / images
+    let mean = Vec.with_capacity(images * c)
+    let scale = Vec.with_capacity(images * c)
+    for i in 0..images {
+        let (m, v) = group_moments(t.nodes[a].value[i * size..(i + 1) * size], c, groups)
+        for k in 0..c {
+            mean.push(m[k].to_f32())
+            scale.push(inverse_deviation(v[k], eps))
+        }
+    }
+    push_norm(mut t, a, gamma, beta, mean, scale, groups)
+}
+
+/// PyTorch's `BatchNorm` over `[.., channels]`. With `train`, each channel is brought to mean 0 and
+/// variance 1 over the whole batch, and `stats` moves toward the batch's statistics; that needs at least
+/// two rows. Without it, `stats` is used and left alone.
+pub fn Tape.batch_norm(mut t: Tape, a: u64, gamma: u64, beta: u64, mut stats: BatchNorm, train: bool) -> u64 fails { Error } {
+    let c = norm_channels(t, a, gamma, beta)?
+    if stats.mean.len() != c || stats.var.len() != c { fail Error.ShapeMismatch }
+    let scale = Vec.with_capacity(c)
+    if !train {
+        for k in 0..c { scale.push(inverse_deviation(stats.var[k].to_f64(), stats.eps)) }
+        return push_norm(mut t, a, gamma, beta, stats.mean.clone(), scale, 0)
+    }
+    let rows = t.nodes[a].value.len() / c
+    if rows < 2 { fail Error.BadShape }
+    let (m, v) = group_moments(t.nodes[a].value.view_of(), c, c)
+    let mean = Vec.with_capacity(c)
+    let share = stats.momentum.to_f64()
+    for k in 0..c {
+        mean.push(m[k].to_f32())
+        scale.push(inverse_deviation(v[k], stats.eps))
+        let unbiased = v[k] * rows.to_f64() / (rows - 1).to_f64()
+        stats.mean[k] = (share * m[k] + (1.0 - share) * stats.mean[k].to_f64()).to_f32()
+        stats.var[k] = (share * unbiased + (1.0 - share) * stats.var[k].to_f64()).to_f32()
+    }
+    push_norm(mut t, a, gamma, beta, mean, scale, c)
+}
+
+priv fn norm_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let gamma = t.nodes[idx].b
+    let beta = t.nodes[idx].c
+    let groups = t.nodes[idx].saved_dims[0]
+    let x = t.nodes[a].value.view_of()
+    let dy = t.nodes[idx].grad.view_of()
+    let g = t.nodes[gamma].value.view_of()
+    let c = g.len()
+    let images = t.nodes[idx].saved.len() / c
+    let rows = x.len() / c / images
+    let dx = Vec.filled(x.len(), 0.0f32)
+    let dgamma = Vec.filled(c, 0.0f64)
+    let dbeta = Vec.filled(c, 0.0f64)
+    for i in 0..images {
+        let mean = t.nodes[idx].saved[i * c..(i + 1) * c]
+        let scale = t.nodes[idx].saved2[i * c..(i + 1) * c]
+        // Sums of dy, and of dy times the normalised input, down each channel.
+        let plain = Vec.filled(c, 0.0f64)
+        let along = Vec.filled(c, 0.0f64)
+        for r in i * rows..(i + 1) * rows {
+            let (d, row) = (dy[r * c..(r + 1) * c], x[r * c..(r + 1) * c])
+            for k in 0..c {
+                plain[k] += d[k].to_f64()
+                along[k] += (d[k] * ((row[k] - mean[k]) * scale[k])).to_f64()
+            }
+        }
+        for k in 0..c {
+            dgamma[k] += along[k]
+            dbeta[k] += plain[k]
+            plain[k] *= g[k].to_f64()
+            along[k] *= g[k].to_f64()
+        }
+        if groups == 0 {
+            // Fixed statistics: a plain scaling.
+            for r in i * rows..(i + 1) * rows {
+                for k in 0..c { dx[r * c + k] = dy[r * c + k] * g[k] * scale[k] }
+            }
+            continue
+        }
+        // Moving one number also moves its group's mean and variance.
+        group_mean(mut plain.view_of_mut(), c / groups, rows)
+        group_mean(mut along.view_of_mut(), c / groups, rows)
+        for r in i * rows..(i + 1) * rows {
+            for k in 0..c {
+                let unit = (x[r * c + k] - mean[k]) * scale[k]
+                dx[r * c + k] = scale[k] * (dy[r * c + k] * g[k] - plain[k].to_f32() - unit * along[k].to_f32())
+            }
+        }
+    }
+    let dg = Vec.filled(c, 0.0f32)
+    let db = Vec.filled(c, 0.0f32)
+    for k in 0..c {
+        dg[k] = dgamma[k].to_f32()
+        db[k] = dbeta[k].to_f32()
+    }
+    accum_grad(mut t, a, dx)
+    accum_grad(mut t, gamma, dg)
+    accum_grad(mut t, beta, db)
+}

@@ -24,6 +24,16 @@ priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Erro
         "transpose" => t.transpose(x[0])?,
         "reshape" => t.reshape(x[0], [t.value_of(x[0]).len()])?,
         "repeat_rows" => t.repeat_rows(x[0], 3)?,
+        "group_norm" => t.group_norm(x[0], x[1], x[2], 2, 1e-5f32)?,
+        "instance_norm" => t.group_norm(x[0], x[1], x[2], 4, 1e-5f32)?,
+        "batch_norm" => {
+            let stats = torch.BatchNorm.new(4)
+            t.batch_norm(x[0], x[1], x[2], mut stats, true)?
+        }
+        "batch_norm_eval" => {
+            let stats = torch.BatchNorm { mean: pattern(4, 60), var: [0.5f32, 1.0f32, 2.0f32, 0.1f32] }
+            t.batch_norm(x[0], x[1], x[2], mut stats, false)?
+        }
         "tied" => {
             let h = t.embedding(x[0], [3, 0, 3])?
             let out = t.transpose(x[0])?
@@ -74,6 +84,7 @@ priv fn check_gradients(layer: str, data: [Vec<f32>], shapes: [Vec<u64>]) needs 
             }
         }
     }
+    if wrong.len() > 0 { dbg(wrong.clone()) }
     assert wrong == []
 }
 
@@ -210,4 +221,65 @@ test "a constant input gets no gradient and changes no other" {
         }
         for k in 0..3 { assert same_bits(grads[k].view_of(), grads[k + 3].view_of()) }
     }
+}
+
+test "group, instance and batch normalisation: gradients" {
+    let data = [pattern(48, 0), pattern(4, 50), pattern(4, 70)]
+    let cases: Vec<(str, Vec<u64>)> = [
+        ("group_norm", [2, 6, 4]), ("group_norm", [2, 2, 3, 4]), ("instance_norm", [2, 6, 4]), ("instance_norm", [1, 3, 4, 4]),
+        ("batch_norm", [12, 4]), ("batch_norm", [2, 2, 3, 4]), ("batch_norm_eval", [12, 4]), ("batch_norm_eval", [2, 6, 4]),
+    ]
+    for (layer, shape) in cases {
+        provide { std.tasks.PoolTasks } { check_gradients(layer, data, [shape.clone(), [4], [4]])? }
+    }
+}
+
+test "group, instance and batch normalisation: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let numbers: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 5.0f32, -1.0f32, 0.0f32, 2.0f32, 8.0f32]
+    let x = t.leaf(numbers.clone(), [2, 2, 2])?
+    let gain = t.leaf([2.0f32, 1.0f32], [2])?
+    let bias = t.leaf([0.0f32, 1.0f32], [2])?
+    let group = t.group_norm(x, gain, bias, 1, 1e-5f32)?
+    assert near(t.value_of(group), [-2.36642647f32, 0.492908597f32, 0.338060856f32, 2.52127409f32, -1.86189795f32, 0.355496883f32, -0.143222928f32, 2.64706349f32])
+    let (one, zero) = (t.constant([1.0f32, 1.0f32], [2])?, t.constant([0.0f32, 0.0f32], [2])?)
+    let instance = t.group_norm(x, one, zero, 2, 1e-5f32)?
+    assert near(t.value_of(instance), [-0.999994993f32, -0.999997854f32, 0.999994993f32, 0.999997735f32, -0.999997795f32, -0.999999702f32, 0.999997795f32, 0.999999702f32])
+
+    let stats = torch.BatchNorm.new(2)
+    let flat = t.leaf(numbers, [4, 2])?
+    let batch = t.batch_norm(flat, gain, bias, mut stats, true)?
+    assert near(t.value_of(batch), [-0.338060856f32, 0.422650039f32, 2.36642647f32, 1.41239285f32, -3.04254818f32, -0.237178519f32, 1.01418281f32, 2.40213561f32])
+    assert near(stats.mean.view_of(), [0.125f32, 0.375f32]) && near(stats.var.view_of(), [1.1916666f32, 2.125f32])
+    let before = stats.var.clone()
+    let eval = t.batch_norm(flat, gain, bias, mut stats, false)?
+    assert near(t.value_of(eval), [1.6030935f32, 2.11473823f32, 5.26730728f32, 4.17271614f32, -2.06112027f32, 0.742752731f32, 3.43520021f32, 6.23069429f32])
+    assert stats.var == before
+}
+
+test "normalisation at the edges" {
+    let t = torch.Tape.new()
+    let g = t.leaf([3.0f32], [1])?
+    let b = t.leaf([0.5f32], [1])?
+    // One number has mean itself: the output is the bias, and nothing flows back.
+    let x = t.leaf([7.0f32], [1, 1])?
+    let layer = t.layer_norm(x, g, b, 1e-5f32)?
+    let group = t.group_norm(x, g, b, 1, 1e-5f32)?
+    let sum = t.add(layer, group)?
+    t.backward(sum)?
+    assert t.value_of(sum).to_vec() == [1.0f32] && t.grad_of(x).to_vec() == [0.0f32] && t.grad_of(g).to_vec() == [0.0f32]
+    let stats = torch.BatchNorm.new(1)
+    assert (try t.batch_norm(x, g, b, mut stats, true)) == .Err(torch.Error.BadShape)
+    assert stats.mean == [0.0f32] && stats.var == [1.0f32]
+    // Squares of 1e30 overflow f32; the sums are f64, so the output stays finite.
+    let big = t.leaf([1e30f32, -1e30f32, 1e30f32, -1e30f32], [1, 4, 1])?
+    let y = t.group_norm(big, g, b, 1, 1e-5f32)?
+    assert near(t.value_of(y), [3.5f32, -2.5f32, 3.5f32, -2.5f32])
+
+    let wide = t.leaf(pattern(12, 0), [2, 6])?
+    let six = t.leaf(pattern(6, 0), [6])?
+    for groups in [0u64, 4] { assert (try t.group_norm(wide, six, six, groups, 1e-5f32)) == .Err(torch.Error.BadShape) }
+    assert (try t.group_norm(wide, g, six, 2, 1e-5f32)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.batch_norm(wide, six, six, mut stats, true)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.group_norm(six, six, six, 2, 1e-5f32)) == .Err(torch.Error.BadShape)
 }

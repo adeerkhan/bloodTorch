@@ -58,8 +58,8 @@ priv fn read_case(bytes: [u8], mut at: u64) -> Case fails { std.Malformed } {
     case
 }
 
-/// The layer's output from the inputs `x`.
-priv fn forward(mut t: torch.Tape, c: Case, x: [u64]) -> u64 fails { torch.Error } {
+/// The layer's output from the inputs `x`. Results that are not on the tape go to `extra`.
+priv fn forward(mut t: torch.Tape, c: Case, x: [u64], mut extra: Vec<Vec<f32>>) -> u64 fails { torch.Error } {
     match c.op {
         "relu" => t.relu(x[0])?,
         "tanh" => t.tanh(x[0])?,
@@ -94,6 +94,17 @@ priv fn forward(mut t: torch.Tape, c: Case, x: [u64]) -> u64 fails { torch.Error
         "embedding" => t.embedding(x[0], c.ids.view_of())?,
         "layer_norm" => t.layer_norm(x[0], x[1], x[2], c.nums[0])?,
         "rms_norm" => t.rms_norm(x[0], x[1], c.nums[0])?,
+        "group_norm" => t.group_norm(x[0], x[1], x[2], c.ints[0], c.nums[0])?,
+        "batch_norm" => {
+            let n = (c.nums.len() - 2) / 2
+            let stats = torch.BatchNorm {
+                mean: c.nums[2..2 + n].to_vec(), var: c.nums[2 + n..2 + 2 * n].to_vec(), momentum: c.nums[1], eps: c.nums[0],
+            }
+            let y = t.batch_norm(x[0], x[1], x[2], mut stats, c.ints[0] == 1)?
+            extra.push(stats.mean)
+            extra.push(stats.var)
+            y
+        }
         "rope" => t.rope(x[0], c.ints[0], c.ints[1], c.ints[2], c.nums[0])?,
         _ => fail torch.Error.BadConfig,
     }
@@ -112,7 +123,8 @@ priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } f
         let (data, shape) = (c.data[i].clone(), c.shapes[i].clone())
         x.push(if fixed.contains(i) { t.constant(data, shape)? } else { t.leaf(data, shape)? })
     }
-    let y = forward(mut t, c, x.view_of())?
+    let extra: Vec<Vec<f32>> = []
+    let y = forward(mut t, c, x.view_of(), mut extra)?
     // The gradient of sum(y * dy) with respect to y is dy.
     let root = if is_loss(c.op) { y } else {
         let dy = t.leaf(c.data[inputs].clone(), c.shapes[inputs].clone())?
@@ -123,6 +135,7 @@ priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } f
     for i in 0..inputs {
         if !fixed.contains(i) { out.push(t.grad_of(x[i]).to_vec()) }
     }
+    for e in extra { out.push(e.clone()) }
     out
 }
 

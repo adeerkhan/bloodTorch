@@ -32,6 +32,7 @@ pub enum Op {
     NLL
     Dropout
     Reshape
+    Norm
 }
 
 pub struct Node {
@@ -1078,6 +1079,10 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
             let dx = Vec.filled(t.nodes[idx].grad.len(), 0.0f32)
             mul_into(t.nodes[idx].grad.view_of(), t.nodes[idx].saved.view_of(), mut dx.view_of_mut())
             accum_grad(mut t, a, dx)
+            true
+        }
+        .Norm => {
+            norm_backward(mut t, idx)
             true
         }
         .Matmul => false,
