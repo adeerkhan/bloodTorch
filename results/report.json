@@ -1,13 +1,13 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-26T17:37:35.919433+00:00",
+  "generated_at": "2026-12-30T08:20:00.924756+00:00",
   "git": {
-    "commit": "76a47a9",
-    "branch": "master"
+    "commit": "e552c75",
+    "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
   "machine": {
-    "platform": "Linux-7.3.10-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "platform": "Linux-7.3.11-300.fc45.x86_64-x86_64-with-glibc2.44",
     "processor": "",
     "python": "3.15.3",
     "cpus": 28
@@ -99,7 +99,7 @@
       "status": "MEASURED",
       "what": "MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default",
       "command": "python3 scripts/mnist_compare.py",
-      "last_line": "| batch=256 | PyTorch default | 618 | 93.56% | 0.4435 |"
+      "last_line": "| batch=256 | PyTorch default | 485 | 93.56% | 0.4435 |"
     },
     {
       "file": "cuda_matmul.txt",

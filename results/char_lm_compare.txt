@@ -1,4 +1,4 @@
-char_lm grads: 25602 numbers, 3905 bit-identical, worst 0.032 of tolerance
-char_lm train 20 losses: 20 numbers, 4 bit-identical, worst 0.031 of tolerance
-char_lm loss: blood 4.149004 -> 3.677404, torch 4.149003 -> 3.677403
+char_lm grads: 25602 numbers, 3837 bit-identical, worst 0.031 of tolerance
+char_lm train 20 losses: 20 numbers, 17 bit-identical, worst 0.012 of tolerance
+char_lm loss: blood 4.149003 -> 3.677403, torch 4.149003 -> 3.677403
 char_lm twin: PASS

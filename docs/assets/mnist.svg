@@ -5,28 +5,28 @@
 <text x="28" y="56" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">batch 64, Adam lr 1e-3, 60k train / 10k test, 2 epochs; lower is better. From results/mnist_compare.md.</text>
 <text x="178" y="100.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#111827">PyTorch default</text>
 <rect x="190" y="78" width="480" height="34" rx="6" fill="#f3f4f6"/>
-<rect x="190" y="78" width="461.7" height="34" rx="6" fill="#2563eb"/>
-<text x="659.7" y="100.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">1187 ms</text>
+<rect x="190" y="78" width="392.2" height="34" rx="6" fill="#2563eb"/>
+<text x="590.2" y="100.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">840 ms</text>
 <text x="178" y="148.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#111827">Blood parallel</text>
 <rect x="190" y="126" width="480" height="34" rx="6" fill="#f3f4f6"/>
-<rect x="190" y="126" width="361.0" height="34" rx="6" fill="#dc1f3a"/>
-<text x="559.0" y="148.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">928 ms</text>
+<rect x="190" y="126" width="224.1" height="34" rx="6" fill="#dc1f3a"/>
+<text x="422.1" y="148.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">480 ms</text>
 <text x="178" y="196.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#111827">Blood sequential</text>
 <rect x="190" y="174" width="480" height="34" rx="6" fill="#f3f4f6"/>
-<rect x="190" y="174" width="455.5" height="34" rx="6" fill="#dc1f3a"/>
-<text x="653.5" y="196.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">1171 ms</text>
+<rect x="190" y="174" width="316.6" height="34" rx="6" fill="#dc1f3a"/>
+<text x="514.6" y="196.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">678 ms</text>
 <text x="178" y="244.0" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#111827">PyTorch 1 thread</text>
 <rect x="190" y="222" width="480" height="34" rx="6" fill="#f3f4f6"/>
 <rect x="190" y="222" width="480.0" height="34" rx="6" fill="#64748b"/>
-<text x="678.0" y="244.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">1234 ms</text>
+<text x="678.0" y="244.0" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#111827">1028 ms</text>
 <line x1="190.0" y1="266" x2="190.0" y2="274" stroke="#e5e7eb" stroke-width="1"/>
 <text x="190.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">0</text>
 <line x1="310.0" y1="266" x2="310.0" y2="274" stroke="#e5e7eb" stroke-width="1"/>
-<text x="310.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">308</text>
+<text x="310.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">257</text>
 <line x1="430.0" y1="266" x2="430.0" y2="274" stroke="#e5e7eb" stroke-width="1"/>
-<text x="430.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">617</text>
+<text x="430.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">514</text>
 <line x1="550.0" y1="266" x2="550.0" y2="274" stroke="#e5e7eb" stroke-width="1"/>
-<text x="550.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">926</text>
+<text x="550.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">771</text>
 <line x1="670.0" y1="266" x2="670.0" y2="274" stroke="#e5e7eb" stroke-width="1"/>
-<text x="670.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">1234</text>
+<text x="670.0" y="288" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6b7280">1028</text>
 </svg>

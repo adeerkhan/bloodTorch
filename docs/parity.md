@@ -25,15 +25,15 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | F5 | Softmax and cross-entropy were scalar, in five copies | `done` | one 8-lane kernel, one thread: softmax 64x65 30.8 to 3.0 us (PyTorch 5.8), cross-entropy 30.5 to 4.1 us (PyTorch 6.4); worst of eight shapes 1.3x PyTorch |
 | F6 | Few rows times a very large matrix | `done` | 4x1024x1024: 576 to 195 us, PyTorch 127; 8x1024x1024: 648 to 332 us, PyTorch 223 (one thread) |
 | F7 | Small matmuls gain little from threads | `partial`: 64x784x128 still takes about 65 us, PyTorch 26 | below 0.8 million multiply-adds the threads cost more than they saved and are no longer used: 64x128x10 went from 19.7 to 4.5 us. The rest is start-up: the pool starts chunks about 1.3 us apart, and most run on this CPU's slower cores (19 us a chunk against 10) |
-| F8 | The looped transformer trains slower than PyTorch | `done` | plain arm, 200 steps, one thread: 3.7 to 1.6 s, PyTorch 2.4 s; looped arm 4.0 s, PyTorch 5.2 s. Attention forward 976 to 228 us (PyTorch 237), backward 1,459 to 675 us (PyTorch 424) |
+| F8 | The looped transformer trains slower than PyTorch | `done` | 2,000 steps, both engines at once, one thread each: plain arm 17.0 s, PyTorch 24.7 s; looped arm 45.3 s, PyTorch 59.5 s. Before: 32.5 s and 84.2 s. The old PyTorch figure (17.9 s) was labelled one thread but used 20. Attention forward 976 to 228 us (PyTorch 237), backward 1,459 to 675 us (PyTorch 424) |
 | F9 | Adam's update was written twice, one of them scalar | `done` | one shared 8-lane kernel; Llama step 84 to 10 us (22,752 weights, one thread) |
 | F10 | `1 - beta` was computed in `f32` | `done` | betas are `f64` now. Second moments were off by 1.3e-5 relative, now within 1e-6. Training did not drift because of it: after 100 steps the tiny Llama was 0.5x as far from a float64 run as PyTorch before, 0.6x after |
 | F11 | `backward_par` was only tested to 1e-5 | `done` | identical bits for loss and every gradient, seven batch sizes from 1 to 131 |
-| F12 | diffusion-digits' final loss differs from both references | `todo` | Blood 0.0278, NumPy 0.0445, Bend 0.0417; cause unknown |
-| F13 | The looped arm differs from one Bend-lab record | `todo` | 2.1453705 here and in PyTorch, 2.2999907 recorded; cause unknown |
+| F12 | diffusion-digits' final loss differed from both references | `done` | not a bug: one step's loss is mostly chance. Blood stays within 6e-6 of a `float64` run through step 298. Moving the starting weights by one rounding step makes the last loss anything from 0.012 to 0.063 in Blood (17 runs) and 0.027 to 0.070 in NumPy (18 runs). The mean over steps 2,000 to 2,998 agrees: 0.189 and 0.192. The first loss was 6.4e-6 off, now 1.3e-7 (F4) |
+| F13 | The looped arm differs from Bend-lab's records | `done` | 2.1453705 is right; Bend-lab's is a bug there, not a seed difference. Its `Repeat` goes back through the passes in forward order, so each pass's gradient uses another pass's activations. PyTorch with that order gives its seed 0 record exactly (2.2960918) and seed 1 within 3e-7. Seeds 2 and 12345 land 0.0015 and 0.008 away, less than one rounding step in the starting weights moves them |
 | F14 | `demos/flow2d.blood`'s header gave the wrong weight decay | `done` | the code was right: Bend-lab also runs 0. The 0.1 was the next field of its config, `1 - beta1` |
-| F15 | README text and table disagree on softmax and cross-entropy | `todo` | text 1.3-1.6x slower, table 3.8x and 4.8x |
-| F16 | Benchmark tables and charts predate F1 and F2 | `todo` | - |
+| F15 | README text and table disagreed on softmax and cross-entropy | `done` | both now come from `results/bench_compare.md`: 64x65 takes about half of PyTorch's one-thread time |
+| F16 | Benchmark tables and charts predated F1 to F8 | `done` | every CPU result under `results/` was measured again and the charts redrawn. The CUDA results are the older ones |
 
 ## BendTorch: training
 

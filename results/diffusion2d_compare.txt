@@ -1,10 +1,10 @@
-diffusion-2d, 4000 steps; blood wall 1.14s (train_ms from program: 1130)
+diffusion-2d, 4000 steps; blood wall 0.42s (train_ms from program: 420)
 data stats: blood [0.5, 0.25] [0.86602545, 0.4941236] numpy [0.5, 0.25, 0.866025, 0.494124] PASS
 first_loss: blood 152.9537000 numpy 152.9537048 bend 152.9536900 | delta 4.83e-06 (gate 1e-3)
-printed losses: 101 lines; max |delta| vs numpy at printed steps 1.809e-05
-final_loss: blood 0.0569131 numpy 0.0569123 bend 0.0649613 (reported)
-sample_mean x/y: blood [0.38496798, 0.028367816] numpy [0.3850017, 0.0283446] bend x 0.3850035 (reported)
-sample_std  x/y: blood [0.5992185, 0.4235056] numpy [0.5992251, 0.4235015] bend x 0.5992255 (reported)
-ddim_mean x/y:   blood [0.24792057, -0.20399429] numpy [0.2479608, -0.2040205] (reported)
-ddim_std x/y:    blood [0.37295654, 0.6574918] numpy [0.3729667, 0.6574883] (reported)
+printed losses: 101 lines; max |delta| vs numpy at printed steps 4.834e-06
+final_loss: blood 0.0569123 numpy 0.0569123 bend 0.0649613 (reported)
+sample_mean x/y: blood [0.385002, 0.028343929] numpy [0.3850017, 0.0283446] bend x 0.3850035 (reported)
+sample_std  x/y: blood [0.59922546, 0.42350155] numpy [0.5992251, 0.4235015] bend x 0.5992255 (reported)
+ddim_mean x/y:   blood [0.24796076, -0.20402102] numpy [0.2479608, -0.2040205] (reported)
+ddim_std x/y:    blood [0.37296665, 0.6574882] numpy [0.3729667, 0.6574883] (reported)
 diffusion-2d twin: PASS

@@ -124,27 +124,26 @@ He-normal init, 60k train / 10k test). Blood release build; PyTorch CPU.
 
 | Config | Run | Avg epoch | Test acc | Loss |
 |---|---|---:|---:|---:|
-| default (2 epochs) | Blood parallel (`PoolTasks`) | 928 ms | 96.51% | 0.1344 |
-| default (2 epochs) | Blood sequential | 1171 ms | 96.51% | 0.1344 |
-| default (2 epochs) | PyTorch 1 thread | 1234 ms | 96.80% | 0.1335 |
-| default (2 epochs) | PyTorch default (20t) | 1187 ms | 96.80% | 0.1335 |
-| wide h=512 (1 epoch) | Blood parallel | 2856 ms | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | Blood sequential | 4543 ms | 96.74% | 0.2280 |
-| wide h=512 (1 epoch) | PyTorch 1 thread | 3635 ms | 96.69% | 0.2266 |
-| wide h=512 (1 epoch) | PyTorch default | 2572 ms | 96.66% | 0.2265 |
-| batch=256 (1 epoch) | Blood parallel | 563 ms | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | Blood sequential | 948 ms | 93.43% | 0.4380 |
-| batch=256 (1 epoch) | PyTorch 1 thread | 875 ms | 93.56% | 0.4435 |
-| batch=256 (1 epoch) | PyTorch default | 618 ms | 93.56% | 0.4435 |
+| default (2 epochs) | Blood parallel (`PoolTasks`) | 480 ms | 96.52% | 0.1344 |
+| default (2 epochs) | Blood sequential | 678 ms | 96.52% | 0.1344 |
+| default (2 epochs) | PyTorch 1 thread | 1028 ms | 96.80% | 0.1335 |
+| default (2 epochs) | PyTorch default (20t) | 840 ms | 96.80% | 0.1335 |
+| wide h=512 (1 epoch) | Blood parallel | 1565 ms | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | Blood sequential | 2759 ms | 96.74% | 0.2282 |
+| wide h=512 (1 epoch) | PyTorch 1 thread | 2639 ms | 96.69% | 0.2266 |
+| wide h=512 (1 epoch) | PyTorch default | 1906 ms | 96.66% | 0.2265 |
+| batch=256 (1 epoch) | Blood parallel | 370 ms | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | Blood sequential | 649 ms | 93.44% | 0.4379 |
+| batch=256 (1 epoch) | PyTorch 1 thread | 694 ms | 93.56% | 0.4435 |
+| batch=256 (1 epoch) | PyTorch default | 485 ms | 93.56% | 0.4435 |
 
 Reading:
 
-- Blood parallel ≈ PyTorch 1-thread on the default model and faster on
-  batch=256; PyTorch's default 20-thread pool wins on the wide model (1318 vs
-  2285 ms) and default (629 vs 780 ms).
-- Blood sequential was faster than PyTorch 1-thread on the latest paired run
-  for default (842 vs 826 ms is effectively parity); earlier runs had Blood seq
-  slower. The small accuracy gap comes from RNG/init/shuffle order.
+- Blood parallel was the fastest run in all three configs of the latest paired run
+  (480 vs 840 ms for PyTorch's default threads on the default model). Earlier runs,
+  before the matmul and Adam fixes, had PyTorch's threads ahead on the wide model.
+- Blood sequential beat PyTorch 1-thread on default (678 vs 1028 ms) and batch=256,
+  and was 5% slower on the wide model. The small accuracy gap comes from RNG/init/shuffle order.
 - Phase split (MNIST default, parallel): gather ~25 ms, forward ~130 ms,
   backward ~425 ms, Adam ~125 ms per epoch. Backward is the next target
   (transposes, 4 temporary allocations per batch, and small-matmul overhead).
@@ -158,28 +157,26 @@ corrupted earlier measurements by 2-5×.
 
 | Shape | Blood 1t | Blood par (28t) | PyTorch 1t | PyTorch default (20t) | NumPy |
 |---|---:|---:|---:|---:|---:|
-| 64x784x128 | 0.179 ms (71.6 GF/s) | 0.138 ms (92.9) | 0.141 ms (91.4) | 0.029 ms (442.8) | 0.086 ms (148.7) |
-| 784x64x128 | 0.169 ms (76.1) | 0.147 ms (87.6) | 0.150 ms (85.8) | 0.030 ms (422.9) | 1.805 ms (7.1) |
-| 512³ | 3.458 ms (77.6) | 0.666 ms (402.8) | 3.301 ms (81.3) | 0.440 ms (610.1) | 5.292 ms (50.7) |
-| 1024³ | 29.781 ms (72.1) | 4.540 ms (473.0) | 24.897 ms (86.3) | 11.280 ms (190.4) | 6.034 ms (355.9) |
+| 64x784x128 | 0.164 ms (78.4 GF/s) | 0.100 ms (128.5) | 0.118 ms (108.6) | 0.035 ms (363.8) | 0.077 ms (166.9) |
+| 784x64x128 | 0.156 ms (82.6) | 0.094 ms (136.8) | 0.123 ms (104.6) | 0.034 ms (374.7) | 0.039 ms (332.9) |
+| 512³ | 3.085 ms (87.0) | 0.592 ms (453.2) | 2.618 ms (102.5) | 0.423 ms (635.1) | 4.633 ms (57.9) |
+| 1024³ | 26.171 ms (82.1) | 2.745 ms (782.4) | 21.882 ms (98.1) | 3.620 ms (593.3) | 6.889 ms (311.7) |
 
 | Kernel | Blood | PyTorch 1t | PyTorch default | NumPy |
 |---|---:|---:|---:|---:|
-| Elementwise add, 1M f32 | 0.353 ms | 0.408 ms | 0.043 ms | 0.404 ms |
-| cross_entropy, 64x65 | 0.0295 ms | 0.0078 ms | 0.0088 ms | — |
-| softmax, 64x65 | 0.0347 ms | 0.0072 ms | 0.0066 ms | — |
-| Adam step, 100,352 params | 0.049 ms | 0.263 ms | 0.169 ms | — |
+| Elementwise add, 1M f32 | 0.313 ms | 0.352 ms | 0.042 ms | 0.376 ms |
+| cross_entropy, 64x65 | 0.0034 ms | 0.0069 ms | 0.0151 ms | — |
+| softmax, 64x65 | 0.0031 ms | 0.0064 ms | 0.0096 ms | — |
+| Adam step, 100,352 params | 0.045 ms | 0.162 ms | 0.169 ms | — |
 
 Reading:
 
-- Single-thread matmul is within ~15–20% of PyTorch (and within ~10% of `2.6 ms`
-  vs `2.2 ms` on 512³); our elementwise add and Adam step beat PyTorch's
-  single-thread counterparts.
-- `PoolTasks` scales: 1024³ from 20.5 ms to 2.64 ms (7.8×) and **815 GFLOP/s,
-  slightly above PyTorch's default 20-thread 802 GFLOP/s** in the same run;
-  512³ scales to 507 GFLOP/s vs PyTorch default 757.
+- PyTorch's single-thread matmul is 1.2-1.4× as fast as Blood's; our elementwise
+  add, softmax, cross-entropy and Adam step beat PyTorch's single-thread versions.
+- `PoolTasks` scales: 1024³ from 26.2 ms to 2.75 ms (9.5×), 782 GFLOP/s against
+  593 for PyTorch's default threads in the same run; 512³ reaches 453 against 635.
 - PyTorch's 20-thread kernels are far better on tiny matmuls (64x784x128:
-  637 vs 108 GFLOP/s). Our `par_for_chunks_mut` dispatch overhead dominates at
+  364 vs 129 GFLOP/s). Our `par_for_chunks_mut` dispatch overhead dominates at
   this size; chunk size 1–2 rows is 3.5× slower than 4-row chunks (1.03 ms vs
   0.29 ms in the earlier CPU state).
 - Absolute timings drifted 2–3× between sessions on this laptop (CPU
@@ -195,16 +192,16 @@ bloodTorch reproduces the models directly from those files:
 - **MNIST MLP** (`demos/mnist_twin.blood`): mirrors BendTorch's `reference/test_mnist.py`:
   50 batches under SGD (lr 0.1), momentum (lr 0.05), Adam and AdamW (lr 0.001);
   batches of 37 under all four; batch 8191 under SGD; invalid args rejected; one
-  full epoch of 600 batches under SGD. All pass: loss errors are 0.000-0.070 of the
+  full epoch of 600 batches under SGD. All pass: loss errors are 0.000-0.003 of the
   shared tolerance and every test-hit count matches. Full epoch: Blood
   `train_loss=0.51486576`, `test_correct=9108/10000`; PyTorch identical.
 - **Two-layer Llama** (`demos/tiny_llama.blood`, Tiny Shakespeare vocab 65, width 32,
   4 query / 2 kv heads of 8, FF 64, T=16, B=2, RoPE, RMSNorm, SwiGLU, untied
   head, AdamW lr 3e-3 wd 0.01):
-  - grads (batch 0): 22,753 numbers, 4,171 bit-identical, worst **0.016** of
+  - grads (batch 0): 22,753 numbers, 4,193 bit-identical, worst **0.013** of
     tolerance against `reference/tiny_ref.py`;
-  - 20 AdamW steps: 22,772 numbers, 2,037 bit-identical, worst **0.802** of
-    tolerance vs PyTorch f32; worst **0.741** vs PyTorch float64 (same 2x-RMS rule
+  - 20 AdamW steps: 22,772 numbers, 5,266 bit-identical, worst **0.923** of
+    tolerance vs PyTorch f32; worst **0.862** vs PyTorch float64 (same 2x-RMS rule
     as BendTorch's `test_tiny.py`);
   - greedy generation after 100 steps, 64 chars from `"ROMEO:\nBut soft, wh"`:
     **64/64 ids** identical to `reference/tiny_ref.py generate` given Blood's weights;
@@ -242,15 +239,15 @@ noise and Euler sampling.
 | metric | bloodTorch | PyTorch twin (wd 0) | Bend-lab record |
 |---|---:|---:|---:|
 | first loss | 1.476769 | 1.476769 | 1.476769 |
-| final loss | 0.835961 | 0.835968 | 0.835969 |
-| last-100 mean | 0.885887 | 0.885885 | 0.885889 |
-| sample mean (x, y) | 0.048689, -0.048121 | 0.048660, -0.048118 | 0.048676, -0.048143 |
-| sample std (x, y) | 0.609662, 0.674812 | 0.609662, 0.674855 | 0.609646, 0.674825 |
+| final loss | 0.835964 | 0.835968 | 0.835969 |
+| last-100 mean | 0.885888 | 0.885885 | 0.885889 |
+| sample mean (x, y) | 0.048578, -0.048007 | 0.048660, -0.048118 | 0.048676, -0.048143 |
+| sample std (x, y) | 0.609672, 0.674914 | 0.609662, 0.674855 | 0.609646, 0.674825 |
 
 All seven gates pass against PyTorch and against the Bend-lab record (tolerances
 1e-3 first loss, 0.02 final/last-100, 0.05 sample stats); the full 6000-step curve
-differs from the record by max 0.0001. Blood ran train+sample in 2.63 s wall vs
-PyTorch's 3.83 s training loop (`results/flow2d_compare.txt`).
+differs from the record by max 0.0008. Blood ran train+sample in 1.98 s wall vs
+PyTorch's 4.67 s training loop (`results/flow2d_compare.txt`).
 
 Note: Bend-lab's `reference/compare_flow2d.py` uses PyTorch
 `weight_decay=0.1` even though the Bend example's `CAdamW` config has
@@ -271,9 +268,9 @@ and batches are generated once by `scripts/make_char_lm_data.py`; the PyTorch tw
 in `scripts/char_lm_compare.py` loads the same files and runs the same forward:
 
 - one forward+backward on batch 0: **25,602 numbers** (loss + 41 parameter
-  gradients), 3,905 bit-identical, worst **0.032** of the BendTorch tolerance;
-- 20 AdamW steps: 20 losses, worst **0.031** of tolerance; loss `4.149004 ->
-  3.677404` (Blood) vs `4.149003 -> 3.677403` (PyTorch).
+  gradients), 3,837 bit-identical, worst **0.031** of the BendTorch tolerance;
+- 20 AdamW steps: 20 losses, worst **0.012** of tolerance; loss `4.149003 ->
+  3.677403` (Blood) vs `4.149003 -> 3.677403` (PyTorch).
 
 ### 5.7 Bend-lab classical tasks
 
@@ -306,18 +303,19 @@ re-implements Bend-lab's NumPy twin and compares with Bend's recorded metrics
 | metric | bloodTorch | NumPy twin | Bend record |
 |---|---:|---:|---:|
 | data_mean | 0.307564735413 | 0.307564735413 | 0.30756474 |
-| first_loss | 1.0038879 | 1.0038943 | 1.0038943 |
-| final_loss (reported) | 0.0278064 | 0.0444931 | 0.0416787 |
-| sample_mean (reported) | 0.3571183 | 0.3807024 | 0.3845597 |
-| sample_std (reported) | 0.3463243 | 0.3594193 | 0.3549075 |
-| ddim_mean / ddim_std | 0.3884 / 0.3961 | 0.4057 / 0.4073 | — |
+| first_loss | 1.0038942 | 1.0038943 | 1.0038943 |
+| final_loss (reported) | 0.0130414 | 0.0444931 | 0.0416787 |
+| sample_mean (reported) | 0.3792137 | 0.3807024 | 0.3845597 |
+| sample_std (reported) | 0.3520005 | 0.3594193 | 0.3549075 |
+| ddim_mean / ddim_std | 0.4014 / 0.3936 | 0.4057 / 0.4073 | — |
 
-Gates pass: `data_mean` exact, first loss relative error 6.4e-6 against the 1e-4
-gate. Early printed losses stay within 1.16e-4 of the NumPy curve; the final loss
-and sample statistics drift because fp32 rounding (including Blood's 1-ulp float
-transcendentals) is amplified by Adam over 3000 steps — Bend's own run differs from
-NumPy by a similar amount; these are reported, not gated, matching Bend-lab.
-Blood's 3000 training steps take 9.0 s wall vs NumPy twin training 13-14 s.
+Gates pass: `data_mean` exact, first loss relative error 1.3e-7 against the 1e-4
+gate. Blood stays within 6e-6 of a `float64` run through step 298. After that every
+run goes its own way: moving the starting weights by one rounding step makes the
+final loss anything from 0.012 to 0.063 in Blood (17 runs) and 0.027 to 0.070 in
+NumPy (18 runs), so it is reported, not gated, matching Bend-lab. The mean loss over
+steps 2,000 to 2,998 agrees: 0.189 and 0.192.
+Blood's 3000 training steps take 8.7 s vs NumPy twin training 23.3 s.
 
 ### 5.9 CUDA in Blood: a real GPU path
 
@@ -346,9 +344,9 @@ than 28-thread `PoolTasks` CPU matmul. Nine CUDA tests pass. The system PyTorch 
 (embedding [8, 16], RMSNorm, single-head causal attention on 2 × 16 positions,
 projection, RMSNorm, head [16, 8], no residual, AdamW lr 0.01 wd 0, 200 steps on
 periodic 0..7). `scripts/periodic_compare.py` (`results/periodic_compare.txt`):
-first loss 2.3591437 matches Bend's record 2.3591437 and PyTorch 2.3591430;
-gradients worst 0.106 of the BendTorch tolerance; 200-step loss curve max absolute
-delta 3.5e-6; final loss 0.0021144 vs PyTorch 0.0021143; accuracy 1.0 in both.
+first loss 2.3591433 against Bend's record 2.3591437 and PyTorch 2.3591430;
+gradients worst 0.108 of the BendTorch tolerance; 200-step loss curve max absolute
+delta 3.3e-6; final loss 0.0021142 vs PyTorch 0.0021143; accuracy 1.0 in both.
 
 ### 5.10 Bend-lab looped transformer
 
@@ -362,22 +360,25 @@ arbitrary `seq_len` (all gradient-checked vs finite differences).
 
 | engine | arm | passes | train s | eval s | final loss | seen 1-8 | unseen 9-12 | hop 1 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Blood | plain | 1 | 32.50 | 1.28 | 2.0886402 | 16.50% | 18.55% | 20.31% |
-| PyTorch 1t | plain | 1 | 17.85 | 0.00 | 2.0886402 | 16.50% | 18.55% | 20.31% |
-| Blood | looped | 4 | 84.21 | 3.29 | 2.1453705 | 16.11% | 19.53% | 20.31% |
-| PyTorch 1t | looped | 4 | 47.42 | 0.00 | 2.1453705 | 16.11% | 19.53% | 20.31% |
+| Blood | plain | 1 | 16.95 | 0.49 | 2.0886405 | 16.50% | 18.55% | 20.31% |
+| PyTorch 1t | plain | 1 | 24.67 | 0.00 | 2.0886402 | 16.50% | 18.55% | 20.31% |
+| Blood | looped | 4 | 45.26 | 1.40 | 2.1453707 | 16.11% | 19.53% | 20.31% |
+| PyTorch 1t | looped | 4 | 59.48 | 0.00 | 2.1453705 | 16.11% | 19.53% | 20.31% |
 
 - Blood's first two non-zero losses match Bend-lab's REPORT exactly: `3.7129683`
   and `3.8758838` vs `3.712968` and `3.8758836`.
 - Gradients on batch 0: 43,777 numbers (loss + 40 parameter gradients), 1,873
   bit-identical, worst 0.104 of tolerance vs PyTorch; 20 AdamW steps worst 0.014.
-- Plain 2000-step final loss `2.0886402` matches Bend-lab's reported `2.0886405`,
+- Plain 2000-step final loss `2.0886405` matches Bend-lab's reported `2.0886405`,
   and the eval numbers match Bend-lab's REPORT (`16.5%`, `18.6%`, `20.3%`) and our
   PyTorch twin exactly.
-- Blood is ~1.8x slower than PyTorch 1-thread on this small model.
-- The looped arm matches our PyTorch twin bit for bit (2.1453705 / 16.11% /
-  19.53%), which differs from Bend-lab's single-run REPORT row (2.2999907 / 10.3%
-  / 10.7%); likely a seed or code-state difference in that recorded run.
+- Trained at the same time, one thread each, Blood takes 17.0 s against PyTorch's
+  24.7 s on the plain arm and 45.3 s against 59.5 s on the looped arm.
+- The looped arm matches our PyTorch twin (loss within 2e-7, same accuracies) but not
+  Bend-lab's REPORT row (2.2999907 / 10.3% / 10.7%). That row comes from a bug in
+  Bend-lab: its `Repeat` goes back through the passes in forward order, so with more
+  than one pass the gradients are wrong. PyTorch with the same mistake gives
+  Bend-lab's seed 0 loss exactly (2.2960918); see [parity.md](parity.md) F13.
 
 ### 5.11 More Bend-lab classical tasks
 
@@ -418,10 +419,10 @@ comparison (93.59% before fix, 94.10% after).
 ### 5.13 Kernel benchmarks, profiling and build flags
 
 - Latest paired kernel numbers are in `README.md` and `results/bench_compare.md`
-  (in the latest run Blood 1t was ~67-84 GFLOP/s and 28t ~102-585 GFLOP/s; earlier
+  (in the latest run Blood 1t was ~78-87 GFLOP/s and 28t ~129-782 GFLOP/s; earlier
   runs under different machine load measured Blood 1t ~95-105 and 28t up to ~808
-  GFLOP/s on 1024³; cross-entropy/softmax were ~1.3-1.6x slower than PyTorch 1t on
-  64x65 in the latest run, Adam is faster).
+  GFLOP/s on 1024³; cross-entropy, softmax and Adam are faster than PyTorch 1t in the
+  latest run).
 - `blood profile` works with the SIGPROF fallback (`tools/prof/build.sh`, set
   `PROF_DIR`). On the MNIST demo the top self-time functions were `demos.train`
   24.7%, `torch.matmul_f32_packed` 19.1%, `torch.accum_grad` 9.4%,
@@ -446,14 +447,14 @@ steps (lr 0.01, wd 0), ancestral DDPM and DDIM (every 4th rung, eta 0) sampling 
 | data_mean x / y | 0.5 / 0.25 | 0.5 / 0.25 | — |
 | data_std x / y | 0.86602545 / 0.4941236 | 0.866025 / 0.494124 | — |
 | first_loss | 152.9537000 | 152.9537048 | 152.9536900 |
-| final_loss | 0.0569131 | 0.0569123 | 0.0649613 |
-| sample_mean x / y | 0.38496798 / 0.028367816 | 0.3850017 / 0.0283446 | 0.3850035 / — |
-| sample_std x / y | 0.5992185 / 0.4235056 | 0.5992251 / 0.4235015 | 0.5992255 / — |
-| ddim_mean x / y | 0.24792057 / -0.20399429 | 0.2479608 / -0.2040205 | — |
-| ddim_std x / y | 0.37295654 / 0.6574918 | 0.3729667 / 0.6574883 | — |
+| final_loss | 0.0569123 | 0.0569123 | 0.0649613 |
+| sample_mean x / y | 0.385002 / 0.028343929 | 0.3850017 / 0.0283446 | 0.3850035 / — |
+| sample_std x / y | 0.59922546 / 0.42350155 | 0.5992251 / 0.4235015 | 0.5992255 / — |
+| ddim_mean x / y | 0.24796076 / -0.20402102 | 0.2479608 / -0.2040205 | — |
+| ddim_std x / y | 0.37296665 / 0.6574882 | 0.3729667 / 0.6574883 | — |
 
-Printed loss curve (101 lines) max delta vs NumPy 1.8e-5; first loss gate 1e-3
-passes at 4.8e-6; Blood trains and samples in ~1.1-1.2 s wall.
+Printed loss curve (101 lines) max delta vs NumPy 4.8e-6; first loss gate 1e-3
+passes at 4.8e-6; Blood trains and samples in 0.42 s wall.
 
 ### 5.15 CUDA streams, events and the vectorized double-buffered kernel
 
@@ -582,8 +583,8 @@ and `matmul64v` (double-buffered shared memory with `float4` loads for B).
 ## 8. Next tracks
 
 1. **Kernel quality**: close the single-thread matmul gap (PyTorch ~91-124 vs
-   Blood ~77-105 GFLOP/s depending on shape/load), speed up cross-entropy/softmax
-   (~1.3-1.6x slower than PyTorch 1t at 64x65 in the latest run), tune parallel
+   Blood ~77-105 GFLOP/s depending on shape/load), speed up GELU and the forward pass of tanh
+   (4-9x as long as PyTorch), tune parallel
    chunking for small shapes; PGO once `llvm-profdata` is available.
 2. **CUDA completeness**: streams and async copies, vectorized/double-buffered
    kernels, a GPU backend for the generic Tape, and a PyTorch GPU baseline once a
