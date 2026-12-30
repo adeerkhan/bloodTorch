@@ -34,6 +34,16 @@ priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Erro
             let stats = torch.BatchNorm { mean: pattern(4, 60), var: [0.5f32, 1.0f32, 2.0f32, 0.1f32] }
             t.batch_norm(x[0], x[1], x[2], mut stats, false)?
         }
+        "conv1d" => t.conv1d(x[0], x[1], .Some(x[2]), torch.Conv { stride: 2, pad: 2, dilation: 2 })?,
+        "conv1d groups" => t.conv1d(x[0], x[1], .Some(x[2]), torch.Conv { pad: 1, groups: 2 })?,
+        "conv1d depthwise" => t.conv1d(x[0], x[1], .Some(x[2]), torch.Conv { stride: 2, pad: 1, groups: 4 })?,
+        "conv2d" => t.conv2d(x[0], x[1], .Some(x[2]), torch.Conv { stride: 2, pad: 1 })?,
+        "conv2d plain" => t.conv2d(x[0], x[1], .None, torch.Conv {})?,
+        "conv2d depthwise" => t.conv2d(x[0], x[1], .None, torch.Conv { pad: 1, dilation: 2, groups: 2 })?,
+        "conv_transpose1d" => t.conv_transpose1d(x[0], x[1], .Some(x[2]), torch.Conv { stride: 3, pad: 1 }, 2)?,
+        "conv_transpose1d groups" => t.conv_transpose1d(x[0], x[1], .None, torch.Conv { stride: 2, dilation: 3, groups: 2 }, 1)?,
+        "conv_transpose1d depthwise" => t.conv_transpose1d(x[0], x[1], .None, torch.Conv { stride: 2, groups: 4 }, 0)?,
+        "max_pool2d" => t.max_pool2d(x[0], 2, 1)?,
         "tied" => {
             let h = t.embedding(x[0], [3, 0, 3])?
             let out = t.transpose(x[0])?
@@ -282,4 +292,101 @@ test "normalisation at the edges" {
     assert (try t.group_norm(wide, g, six, 2, 1e-5f32)) == .Err(torch.Error.ShapeMismatch)
     assert (try t.batch_norm(wide, six, six, mut stats, true)) == .Err(torch.Error.ShapeMismatch)
     assert (try t.group_norm(six, six, six, 2, 1e-5f32)) == .Err(torch.Error.BadShape)
+}
+
+test "convolutions and max pooling: gradients" {
+    // input, weight and bias shapes; no bias means none is passed
+    let cases: Vec<(str, Vec<u64>, Vec<u64>, u64)> = [
+        ("conv1d", [2, 5, 3], [3, 3, 2], 2), ("conv1d groups", [2, 4, 4], [2, 2, 6], 6), ("conv1d depthwise", [2, 5, 4], [3, 1, 4], 4),
+        ("conv2d", [2, 3, 4, 2], [3, 2, 2, 3], 3), ("conv2d plain", [2, 3, 3, 1], [2, 2, 1, 2], 0), ("conv2d depthwise", [1, 4, 3, 2], [2, 2, 1, 2], 0),
+        ("conv_transpose1d", [2, 3, 2], [3, 3, 2], 3), ("conv_transpose1d groups", [1, 3, 4], [2, 3, 4], 0),
+        ("conv_transpose1d depthwise", [2, 3, 4], [3, 1, 4], 0),
+    ]
+    for (layer, x, w, bias) in cases {
+        let data: Vec<Vec<f32>> = [pattern(torch.numel(x.view_of()), 0), pattern(torch.numel(w.view_of()), 60)]
+        let shapes: Vec<Vec<u64>> = [x.clone(), w.clone()]
+        if bias > 0 {
+            data.push(pattern(bias, 90))
+            shapes.push([bias])
+        }
+        provide { std.tasks.PoolTasks } { check_gradients(layer, data.view_of(), shapes.view_of())? }
+    }
+    // distinct numbers, so that a small step cannot change which one is largest
+    let apart: Vec<f32> = []
+    for i in 0..24u64 { apart.push((i * 7 % 24).to_f32() / 8.0f32) }
+    provide { std.tasks.PoolTasks } { check_gradients("max_pool2d", [apart], [[2, 2, 3, 2]])? }
+}
+
+test "convolutions: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let picture: Vec<f32> = []
+    for i in 1..13u64 { picture.push(i.to_f32()) }
+    let image = t.leaf(picture, [1, 3, 4, 1])?
+    let bias = t.leaf([0.25f32], [1])?
+    let square = t.leaf([1.0f32, -1.0f32, 2.0f32, 0.5f32], [2, 2, 1, 1])?
+    let y = t.conv2d(image, square, .Some(bias), torch.Conv { stride: 2, pad: 1 })?
+    assert t.shape_of(y).to_vec() == [1, 2, 3, 1]
+    assert near(t.value_of(y), [0.75f32, 5.75f32, 8.25f32, -0.25f32, 24.75f32, 32.25f32])
+    let x = t.leaf([1.0f32, 2.0f32, 3.0f32, -1.0f32], [1, 4, 1])?
+    let w = t.leaf([1.0f32, 0.5f32, -2.0f32], [3, 1, 1])?
+    let spread = t.conv1d(x, w, .None, torch.Conv { pad: 2, dilation: 2 })?
+    assert near(t.value_of(spread), [-5.5f32, 3.0f32, 2.5f32, 1.5f32])
+    let wide = t.conv_transpose1d(x, w, .Some(bias), torch.Conv { stride: 2, pad: 1 }, 1)?
+    assert t.shape_of(wide).to_vec() == [1, 8, 1]
+    assert near(t.value_of(wide), [0.75f32, 0.25f32, 1.25f32, -0.75f32, 1.75f32, -6.75f32, -0.25f32, 2.25f32])
+}
+
+test "dilated and depthwise convolutions of two images: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let pictures: Vec<f32> = []
+    for i in 1..37u64 { pictures.push(i.to_f32()) }
+    let x = t.leaf(pictures, [2, 3, 3, 2])?
+    let numbers: Vec<f32> = [1.0f32, 2.0f32, -1.0f32, 0.5f32, 0.25f32, -2.0f32, 3.0f32, 1.0f32]
+    let shared = t.leaf(numbers.clone(), [2, 2, 2, 1])?
+    let mixed = t.conv2d(x, shared, .None, torch.Conv { dilation: 2 })?
+    assert near(t.value_of(mixed), [47.25f32, 132.75f32])
+    let each = t.leaf(numbers, [2, 2, 1, 2])?
+    let apart = t.conv2d(x, each, .None, torch.Conv { pad: 1, dilation: 2, groups: 2 })?
+    assert t.shape_of(apart).to_vec() == [2, 3, 3, 2]
+    assert near(t.value_of(apart), [27.0f32, 10.0f32, 34.75f32, -4.0f32, 2.25f32, -20.0f32, 42.0f32, 18.0f32, 50.25f32, -3.0f32, 6.75f32, -24.0f32, -9.0f32, 5.0f32, -4.0f32, 22.0f32, 9.0f32, 20.0f32, 81.0f32, 28.0f32, 93.25f32, -22.0f32, 6.75f32, -56.0f32, 78.0f32, 45.0f32, 108.75f32, 24.0f32, 29.25f32, -24.0f32, -27.0f32, 14.0f32, -4.0f32, 67.0f32, 27.0f32, 56.0f32])
+}
+
+test "max pooling: ties, NaN and minus infinity" {
+    let t = torch.Tape.new()
+    let x = t.leaf([1.0f32, 1.0f32, 0.0f32, 1.0f32, NAN, 0.0f32], [1, 2, 3, 1])?
+    let y = t.max_pool2d(x, 2, 1)?
+    assert t.value_of(y)[0] != t.value_of(y)[0] && t.value_of(y)[1] != t.value_of(y)[1]
+    t.backward(y)?
+    assert t.grad_of(x).to_vec() == [0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32]
+    let tied = t.leaf([1.0f32, 1.0f32, 1.0f32, 1.0f32], [1, 2, 2, 1])?
+    let one = t.max_pool2d(tied, 2, 1)?
+    t.backward(one)?
+    assert t.value_of(one).to_vec() == [1.0f32] && t.grad_of(tied).to_vec() == [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let low = t.leaf([-INF, -INF, -INF, -INF], [1, 2, 2, 1])?
+    let least = t.max_pool2d(low, 2, 1)?
+    assert t.value_of(least).to_vec() == [-INF]
+}
+
+test "convolutions and pooling refuse what does not fit" {
+    let t = torch.Tape.new()
+    let x = t.leaf(pattern(24, 0), [2, 3, 4])?
+    let w = t.leaf(pattern(24, 0), [2, 4, 3])?
+    let bias = t.leaf(pattern(3, 0), [3])?
+    let four = t.leaf(pattern(4, 0), [4])?
+    assert (try t.conv1d(x, w, .Some(bias), torch.Conv {})) is .Ok(_)
+    for bad in [torch.Conv { stride: 0 }, torch.Conv { dilation: 0 }, torch.Conv { groups: 0 }] {
+        assert (try t.conv1d(x, w, .None, bad)) == .Err(torch.Error.BadConfig)
+    }
+    assert (try t.conv1d(x, w, .None, torch.Conv { dilation: 3 })) == .Err(torch.Error.BadShape)
+    assert (try t.conv1d(x, w, .None, torch.Conv { groups: 2 })) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.conv1d(x, w, .Some(four), torch.Conv {})) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.conv2d(x, w, .None, torch.Conv {})) == .Err(torch.Error.BadShape)
+    assert (try t.conv_transpose1d(x, w, .None, torch.Conv {}, 0)) == .Err(torch.Error.ShapeMismatch)
+    let back = t.leaf(pattern(24, 0), [2, 3, 4])?
+    assert (try t.conv_transpose1d(x, back, .None, torch.Conv { stride: 2 }, 2)) == .Err(torch.Error.BadConfig)
+    assert (try t.conv_transpose1d(x, back, .None, torch.Conv { pad: 2 }, 0)) == .Err(torch.Error.BadShape)
+    let image = t.leaf(pattern(24, 0), [1, 3, 4, 2])?
+    assert (try t.max_pool2d(image, 4, 1)) == .Err(torch.Error.BadShape)
+    assert (try t.max_pool2d(image, 2, 0)) == .Err(torch.Error.BadConfig)
+    assert (try t.max_pool2d(x, 2, 1)) == .Err(torch.Error.BadShape)
 }

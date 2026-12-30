@@ -1,0 +1,366 @@
+/// Convolutions and max pooling over channels-last tensors: `[images, height, width, channels]` in two
+/// dimensions, `[sequences, time, channels]` in one.
+///
+/// Each image's windows are copied into the rows of a matrix, so the work runs in the matmul kernels. The
+/// matrix holds one image at a time and is gathered again going back, so its size does not grow with the
+/// batch. PyTorch's weights `[out, in, height, width]` become `[height, width, in, out]` here.
+namespace torch
+
+/// How the window moves, the same along each axis. `groups` cuts the channels into runs that do not mix;
+/// as many groups as channels is a depthwise convolution.
+@derive(Copy)
+pub struct Conv {
+    pub stride: u64 = 1
+    pub pad: u64 = 0
+    pub dilation: u64 = 1
+    pub groups: u64 = 1
+}
+
+/// One convolution from `images` images of `height x width x wide_channels` to `rows x cols` window
+/// positions of `channels`. A transposed convolution runs the same one backward.
+priv struct ConvDims {
+    images: u64
+    height: u64
+    width: u64
+    wide_channels: u64
+    rows: u64
+    cols: u64
+    channels: u64
+    kernel_h: u64
+    kernel_w: u64
+    pad_h: u64
+    conv: Conv
+    has_bias: bool
+}
+
+/// Numbers in one window, over one group's channels.
+priv fn ConvDims.window(s: ConvDims) -> u64 { s.kernel_h * s.kernel_w * (s.wide_channels / s.conv.groups) }
+
+/// The cells that lie inside the image, as runs to copy: `(place in the window matrix, place in the image,
+/// length)`, for the first group. Another group's cells are a fixed distance further into the image.
+priv fn window_runs(s: ConvDims) -> Vec<(u64, u64, u64)> {
+    let part = s.wide_channels / s.conv.groups
+    let (stride, dilation) = (s.conv.stride, s.conv.dilation)
+    let joined = dilation == 1 && s.conv.groups == 1
+    let out: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    for row in 0..s.rows {
+        for col in 0..s.cols {
+            for ky in 0..s.kernel_h {
+                let y = row * stride + ky * dilation
+                let inside_y = y >= s.pad_h && y - s.pad_h < s.height
+                let open = false
+                for kx in 0..s.kernel_w {
+                    let x = col * stride + kx * dilation
+                    if inside_y && x >= s.conv.pad && x - s.conv.pad < s.width {
+                        if joined && open {
+                            out[out.len() - 1].2 += part
+                        } else {
+                            out.push((at, ((y - s.pad_h) * s.width + x - s.conv.pad) * s.wide_channels, part))
+                        }
+                        open = true
+                    }
+                    at += part
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Copy the windows of one image into the rows of `cells`. Cells outside the image are not written, so they
+/// stay 0 if `cells` starts at 0: every image and group fills the same ones.
+priv fn im2col(image: [f32], runs: [(u64, u64, u64)], shift: u64, mut cells: [f32]) {
+    for (to, from, n) in runs {
+        let src = image[from + shift..from + shift + n]
+        for i in 0..n { cells[to + i] = src[i] }
+    }
+}
+
+/// Add each window cell back to the place in the image it came from: the gradient of [[im2col]].
+priv fn col2im(cells: [f32], runs: [(u64, u64, u64)], shift: u64, mut image: [f32]) {
+    for (from, to, n) in runs {
+        let src = cells[from..from + n]
+        for i in 0..n { image[to + shift + i] += src[i] }
+    }
+}
+
+/// Several groups of one channel, with one output for each.
+priv fn ConvDims.depthwise(s: ConvDims) -> bool {
+    s.conv.groups > 1 && s.conv.groups == s.wide_channels && s.channels == s.wide_channels
+}
+
+/// `out += a * b`, element by element.
+@inline
+priv fn add_product(a: [f32], b: [f32], mut out: [f32])
+    requires a.len() == out.len() && b.len() == out.len() {
+    for i in 0..out.len() { out[i] += a[i] * b[i] }
+}
+
+@derive(Copy)
+priv enum Role { Output, Input, Weight }
+
+/// A depthwise convolution touches all channels of a cell in the same way, so it needs no window matrix:
+/// for every window cell, `y += x * w` over the channels. `out` is `y`, or `x` or `w` for their gradients
+/// (`x += y * w`, `w += x * y`), and the other two are given in the order x, w, y.
+priv fn depthwise(role: Role, first: [f32], second: [f32], mut out: [f32], s: ConvDims) {
+    let c = s.channels
+    let (size, places, window) = (s.height * s.width * c, s.rows * s.cols, s.window())
+    let runs = window_runs(s)
+    for i in 0..s.images {
+        for (to, from, _) in runs {
+            let (x, y, w) = (i * size + from, (i * places + to / window) * c, to % window * c)
+            match role {
+                .Output => add_product(first[x..x + c], second[w..w + c], mut out[y..y + c]),
+                .Input => add_product(first[w..w + c], second[y..y + c], mut out[x..x + c]),
+                .Weight => add_product(first[x..x + c], second[y..y + c], mut out[w..w + c]),
+            }
+        }
+    }
+}
+
+/// Columns `from..from + n` of `x[.., width]`.
+priv fn take_columns(x: [f32], width: u64, from: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(x.len() / width * n)
+    for r in 0..x.len() / width {
+        for v in x[r * width + from..r * width + from + n] { out.push(v) }
+    }
+    out
+}
+
+/// Add `x[.., n]` to columns `from..from + n` of `out[.., width]`.
+priv fn add_columns(x: [f32], n: u64, mut out: [f32], width: u64, from: u64) {
+    for r in 0..x.len() / n {
+        for i in 0..n { out[r * width + from + i] += x[r * n + i] }
+    }
+}
+
+/// `y = x * w`, from images to window positions.
+priv fn conv_apply(x: [f32], w: [f32], s: ConvDims, mut packed: Vec<f32>) -> Vec<f32>
+    requires x.len() == s.images * s.height * s.width * s.wide_channels && w.len() == s.window() * s.channels {
+    let (places, window, groups) = (s.rows * s.cols, s.window(), s.conv.groups)
+    let part = s.channels / groups
+    let size = s.height * s.width * s.wide_channels
+    let out = Vec.filled(s.images * places * s.channels, 0.0f32)
+    if s.depthwise() {
+        depthwise(.Output, x, w, mut out.view_of_mut(), s)
+        return out
+    }
+    let runs = window_runs(s)
+    let cells = Vec.filled(places * window, 0.0f32)
+    let y = Vec.filled(places * part, 0.0f32)
+    for g in 0..groups {
+        let wg = take_columns(w, s.channels, g * part, part)
+        for i in 0..s.images {
+            im2col(x[i * size..(i + 1) * size], runs.view_of(), g * (s.wide_channels / groups), mut cells.view_of_mut())
+            matmul_f32_scratch(cells.view_of(), wg.view_of(), mut y.view_of_mut(), places, window, part, mut packed)
+            add_columns(y.view_of(), part, mut out[i * places * s.channels..(i + 1) * places * s.channels], s.channels, g * part)
+        }
+    }
+    out
+}
+
+/// The gradient of [[conv_apply]]'s `x` when `y`'s is `g`; this is also the transposed convolution of `g`.
+priv fn conv_reverse(g: [f32], w: [f32], s: ConvDims, mut packed: Vec<f32>) -> Vec<f32>
+    requires g.len() == s.images * s.rows * s.cols * s.channels && w.len() == s.window() * s.channels {
+    let (places, window, groups) = (s.rows * s.cols, s.window(), s.conv.groups)
+    let part = s.channels / groups
+    let size = s.height * s.width * s.wide_channels
+    let out = Vec.filled(s.images * size, 0.0f32)
+    if s.depthwise() {
+        depthwise(.Input, w, g, mut out.view_of_mut(), s)
+        return out
+    }
+    let runs = window_runs(s)
+    let cells = Vec.filled(places * window, 0.0f32)
+    let wt = Vec.filled(part * window, 0.0f32)
+    for k in 0..groups {
+        transpose_f32(take_columns(w, s.channels, k * part, part).view_of(), mut wt.view_of_mut(), window, part)
+        for i in 0..s.images {
+            let gi = take_columns(g[i * places * s.channels..(i + 1) * places * s.channels], s.channels, k * part, part)
+            matmul_f32_scratch(gi.view_of(), wt.view_of(), mut cells.view_of_mut(), places, part, window, mut packed)
+            col2im(cells.view_of(), runs.view_of(), k * (s.wide_channels / groups), mut out[i * size..(i + 1) * size])
+        }
+    }
+    out
+}
+
+/// The gradient of [[conv_apply]]'s `w` when `y`'s is `g`.
+priv fn conv_weight_grad(x: [f32], g: [f32], s: ConvDims, mut packed: Vec<f32>) -> Vec<f32>
+    requires x.len() == s.images * s.height * s.width * s.wide_channels && g.len() == s.images * s.rows * s.cols * s.channels {
+    let (places, window, groups) = (s.rows * s.cols, s.window(), s.conv.groups)
+    let part = s.channels / groups
+    let size = s.height * s.width * s.wide_channels
+    let out = Vec.filled(window * s.channels, 0.0f32)
+    if s.depthwise() {
+        depthwise(.Weight, x, g, mut out.view_of_mut(), s)
+        return out
+    }
+    let runs = window_runs(s)
+    let cells = Vec.filled(places * window, 0.0f32)
+    let turned = Vec.filled(places * window, 0.0f32)
+    let dw = Vec.filled(window * part, 0.0f32)
+    for k in 0..groups {
+        for i in 0..s.images {
+            im2col(x[i * size..(i + 1) * size], runs.view_of(), k * (s.wide_channels / groups), mut cells.view_of_mut())
+            transpose_f32(cells.view_of(), mut turned.view_of_mut(), places, window)
+            let gi = take_columns(g[i * places * s.channels..(i + 1) * places * s.channels], s.channels, k * part, part)
+            matmul_f32_scratch(turned.view_of(), gi.view_of(), mut dw.view_of_mut(), window, places, part, mut packed)
+            add_columns(dw.view_of(), part, mut out.view_of_mut(), s.channels, k * part)
+        }
+    }
+    out
+}
+
+/// Window positions along an axis of `size` cells.
+priv fn positions(size: u64, kernel: u64, pad: u64, conv: Conv) -> u64 fails { Error } {
+    if kernel == 0 { fail Error.ZeroDim }
+    let reach = conv.dilation * (kernel - 1) + 1
+    if size == 0 || size + 2 * pad < reach { fail Error.BadShape }
+    (size + 2 * pad - reach) / conv.stride + 1
+}
+
+/// Checks what every convolution needs: known nodes of rank `rank`, sensible settings, and a bias of one
+/// number per output channel.
+priv fn check_conv(t: Tape, x: u64, w: u64, bias: Option<u64>, conv: Conv, rank: u64) -> () fails { Error } {
+    if x >= t.nodes.len() || w >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[x].shape.len() != rank || t.nodes[w].shape.len() != rank { fail Error.BadShape }
+    if t.nodes[x].value.len() == 0 || t.nodes[w].value.len() == 0 { fail Error.ZeroDim }
+    if conv.stride == 0 || conv.dilation == 0 || conv.groups == 0 { fail Error.BadConfig }
+    if bias is .Some(b) {
+        if b >= t.nodes.len() { fail Error.BadShape }
+    }
+}
+
+priv fn push_conv(mut t: Tape, op: Op, x: u64, w: u64, bias: Option<u64>, move s: ConvDims, move shape: Vec<u64>) -> u64 fails { Error } {
+    if bias is .Some(b) {
+        if t.nodes[b].value.len() != shape[shape.len() - 1] { fail Error.ShapeMismatch }
+    }
+    let (input, weight) = (t.nodes[x].value.view_of(), t.nodes[w].value.view_of())
+    let out = if op == .Conv { conv_apply(input, weight, s, mut t.packed) } else { conv_reverse(input, weight, s, mut t.packed) }
+    if bias is .Some(b) {
+        let n = t.nodes[b].value.len()
+        for r in 0..out.len() / n { add_assign(mut out[r * n..(r + 1) * n], t.nodes[b].value.view_of()) }
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op, a: x, b: w, c: bias ?? 0, value: out, shape, conv: .Some(s) })
+    id
+}
+
+/// PyTorch's `conv2d`: `x[images, height, width, in]` with `w[kernel_h, kernel_w, in / groups, out]` and an
+/// optional `bias[out]` gives `[images, height', width', out]`.
+pub fn Tape.conv2d(mut t: Tape, x: u64, w: u64, bias: Option<u64>, conv: Conv) -> u64 fails { Error } {
+    check_conv(t, x, w, bias, conv, 4)?
+    let (xs, ws) = (t.nodes[x].shape.clone(), t.nodes[w].shape.clone())
+    if ws[2] * conv.groups != xs[3] || ws[3] % conv.groups != 0 { fail Error.ShapeMismatch }
+    let rows = positions(xs[1], ws[0], conv.pad, conv)?
+    let cols = positions(xs[2], ws[1], conv.pad, conv)?
+    let s = ConvDims {
+        images: xs[0], height: xs[1], width: xs[2], wide_channels: xs[3], rows, cols, channels: ws[3],
+        kernel_h: ws[0], kernel_w: ws[1], pad_h: conv.pad, conv, has_bias: bias is .Some(_),
+    }
+    push_conv(mut t, .Conv, x, w, bias, move s, [xs[0], rows, cols, ws[3]])?
+}
+
+/// PyTorch's `conv1d`: `x[sequences, time, in]` with `w[kernel, in / groups, out]` and an optional
+/// `bias[out]` gives `[sequences, time', out]`.
+pub fn Tape.conv1d(mut t: Tape, x: u64, w: u64, bias: Option<u64>, conv: Conv) -> u64 fails { Error } {
+    check_conv(t, x, w, bias, conv, 3)?
+    let (xs, ws) = (t.nodes[x].shape.clone(), t.nodes[w].shape.clone())
+    if ws[1] * conv.groups != xs[2] || ws[2] % conv.groups != 0 { fail Error.ShapeMismatch }
+    let cols = positions(xs[1], ws[0], conv.pad, conv)?
+    let s = ConvDims {
+        images: xs[0], height: 1, width: xs[1], wide_channels: xs[2], rows: 1, cols, channels: ws[2],
+        kernel_h: 1, kernel_w: ws[0], pad_h: 0, conv, has_bias: bias is .Some(_),
+    }
+    push_conv(mut t, .Conv, x, w, bias, move s, [xs[0], cols, ws[2]])?
+}
+
+/// PyTorch's `conv_transpose1d`: each step of `x[sequences, time, in]` adds a scaled copy of the kernel
+/// `w[kernel, out / groups, in]` to the output, `stride` cells after the last. `pad` cells are cut from each
+/// end, and `extra` cells (PyTorch's `output_padding`) are kept past the far one.
+pub fn Tape.conv_transpose1d(mut t: Tape, x: u64, w: u64, bias: Option<u64>, conv: Conv, extra: u64) -> u64 fails { Error } {
+    check_conv(t, x, w, bias, conv, 3)?
+    let (xs, ws) = (t.nodes[x].shape.clone(), t.nodes[w].shape.clone())
+    if ws[2] != xs[2] || xs[2] % conv.groups != 0 { fail Error.ShapeMismatch }
+    if extra >= std.num.max(conv.stride, conv.dilation) { fail Error.BadConfig }
+    let full = (xs[1] - 1) * conv.stride + conv.dilation * (ws[0] - 1) + 1 + extra
+    if full <= 2 * conv.pad { fail Error.BadShape }
+    let (width, out) = (full - 2 * conv.pad, ws[1] * conv.groups)
+    let s = ConvDims {
+        images: xs[0], height: 1, width, wide_channels: out, rows: 1, cols: xs[1], channels: xs[2],
+        kernel_h: 1, kernel_w: ws[0], pad_h: 0, conv, has_bias: bias is .Some(_),
+    }
+    push_conv(mut t, .ConvTranspose, x, w, bias, move s, [xs[0], width, out])?
+}
+
+priv fn conv_backward(mut t: Tape, idx: u64, s: ConvDims) {
+    let (x, w) = (t.nodes[idx].a, t.nodes[idx].b)
+    let transposed = t.nodes[idx].op == .ConvTranspose
+    if !t.nodes[x].constant {
+        let (g, weight) = (t.nodes[idx].grad.view_of(), t.nodes[w].value.view_of())
+        let dx = if transposed { conv_apply(g, weight, s, mut t.packed) } else { conv_reverse(g, weight, s, mut t.packed) }
+        accum_grad(mut t, x, dx)
+    }
+    if !t.nodes[w].constant {
+        let (input, g) = (t.nodes[x].value.view_of(), t.nodes[idx].grad.view_of())
+        let dw = if transposed { conv_weight_grad(g, input, s, mut t.packed) } else { conv_weight_grad(input, g, s, mut t.packed) }
+        accum_grad(mut t, w, dw)
+    }
+    if s.has_bias {
+        // One number per output cell adds up here, thousands for each image, so the sums are f64.
+        let bias = t.nodes[idx].c
+        let n = t.nodes[bias].value.len()
+        let sums = Vec.filled(n, 0.0f64)
+        for r in 0..t.nodes[idx].grad.len() / n {
+            let row = t.nodes[idx].grad[r * n..(r + 1) * n]
+            for k in 0..n { sums[k] += row[k].to_f64() }
+        }
+        let db = Vec.with_capacity(n)
+        for v in sums { db.push(v.to_f32()) }
+        accum_grad(mut t, bias, db)
+    }
+}
+
+/// The largest number of each `kernel x kernel` window, channel by channel, over `x[images, height, width,
+/// channels]`. Of equal numbers the first in reading order wins and takes the gradient; NaN beats any number.
+pub fn Tape.max_pool2d(mut t: Tape, x: u64, kernel: u64, stride: u64) -> u64 fails { Error } {
+    if x >= t.nodes.len() || t.nodes[x].shape.len() != 4 { fail Error.BadShape }
+    if kernel == 0 || stride == 0 { fail Error.BadConfig }
+    let s = t.nodes[x].shape.clone()
+    let (images, height, width, c) = (s[0], s[1], s[2], s[3])
+    if t.nodes[x].value.len() == 0 { fail Error.ZeroDim }
+    if kernel > height || kernel > width { fail Error.BadShape }
+    let (rows, cols) = ((height - kernel) / stride + 1, (width - kernel) / stride + 1)
+    let xv = t.nodes[x].value.view_of()
+    let from = Vec.filled(images * rows * cols * c, 0u64)
+    let out = Vec.filled(from.len(), 0.0f32)
+    for p in 0..images * rows * cols {
+        let (col, row, image) = (p % cols, p / cols % rows, p / cols / rows)
+        let corner = ((image * height + row * stride) * width + col * stride) * c
+        for k in 0..c {
+            from[p * c + k] = corner + k
+            out[p * c + k] = xv[corner + k]
+        }
+        for cell in 1..kernel * kernel {
+            let at = corner + (cell / kernel * width + cell % kernel) * c
+            for k in 0..c {
+                let v = xv[at + k]
+                if v > out[p * c + k] || v != v {
+                    out[p * c + k] = v
+                    from[p * c + k] = at + k
+                }
+            }
+        }
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .MaxPool, a: x, value: out, shape: [images, rows, cols, c], targets: from })
+    id
+}
+
+priv fn max_pool_backward(mut t: Tape, idx: u64) {
+    let x = t.nodes[idx].a
+    let dx = Vec.filled(t.nodes[x].value.len(), 0.0f32)
+    for i in 0..t.nodes[idx].targets.len() { dx[t.nodes[idx].targets[i]] += t.nodes[idx].grad[i] }
+    accum_grad(mut t, x, dx)
+}

@@ -33,6 +33,9 @@ pub enum Op {
     Dropout
     Reshape
     Norm
+    Conv
+    ConvTranspose
+    MaxPool
 }
 
 pub struct Node {
@@ -52,6 +55,7 @@ pub struct Node {
     pub saved: Vec<f32> = []
     pub saved2: Vec<f32> = []
     pub saved_dims: Vec<u64> = []
+    conv: Option<ConvDims> = .None
 }
 
 pub struct Tape {
@@ -1083,6 +1087,14 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
         }
         .Norm => {
             norm_backward(mut t, idx)
+            true
+        }
+        .Conv | .ConvTranspose => {
+            if t.nodes[idx].conv.clone() is .Some(s) { conv_backward(mut t, idx, s) }
+            true
+        }
+        .MaxPool => {
+            max_pool_backward(mut t, idx)
             true
         }
         .Matmul => false,

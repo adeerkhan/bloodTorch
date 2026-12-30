@@ -314,8 +314,10 @@ def conv(c):
             cases2.append((pick(1, 3), pick(max(1, d * (kh - 1) + 1 - 2 * p), 9), pick(max(1, d * (kw - 1) + 1 - 2 * p), 9),
                            pick(1, 2), pick(1, 3), pick(1, 3), kh, kw, p, pick(1, 3), d))
         for bias in (True, False):
+            # Weights keep outputs near 1, as initialisation does. With larger ones the sums cancel so much that
+            # float32 PyTorch is up to 5.7 tolerances from float64, and Blood is as far.
             def params(*shape):
-                w = torch.randn(*shape, generator=g) * 0.5
+                w = torch.randn(*shape, generator=g) / np.prod(shape[:-1]) ** 0.5
                 return [w, torch.randn(shape[-1], generator=g)] if bias else [w]
 
             for n, t, gr, ci, co, k, p, s, d in cases1:
@@ -323,7 +325,7 @@ def conv(c):
                       [torch.randn(n, t, gr * ci, generator=g), *params(k, ci, gr * co)],
                       lambda x, w, b=None: last(F.conv1d(first(x).contiguous(), w.permute(2, 1, 0).contiguous(), b, s, p, d, gr)), ints=[s, p, d, gr], g=g)
             for n, t, gr, ci, co, k, p, s, d, op in cases_t:
-                x, w = torch.randn(n, t, gr * ci, generator=g), torch.randn(k, co, gr * ci, generator=g) * 0.5
+                x, w = torch.randn(n, t, gr * ci, generator=g), torch.randn(k, co, gr * ci, generator=g) / (k * ci) ** 0.5
                 c.add(f"conv_transpose1d {seed} n{n} t{t} g{gr} {ci}>{co} k{k} p{p} s{s} d{d} o{op} bias {bias}", "conv_transpose1d",
                       [x, w, torch.randn(gr * co, generator=g)] if bias else [x, w],
                       lambda x, w, b=None: last(F.conv_transpose1d(first(x).contiguous(), w.permute(2, 1, 0).contiguous(), b, s, p, op, gr, d)),
@@ -332,6 +334,22 @@ def conv(c):
                 c.add(f"conv2d {seed} n{n} {h}x{w_} g{gr} {ci}>{co} k{kh}x{kw} p{p} s{s} d{d} bias {bias}", "conv2d",
                       [torch.randn(n, h, w_, gr * ci, generator=g), *params(kh, kw, ci, gr * co)],
                       lambda x, w, b=None: last(F.conv2d(first(x).contiguous(), w.permute(3, 2, 0, 1).contiguous(), b, s, p, d, gr)), ints=[s, p, d, gr], g=g)
+
+        # The window matrix itself, against PyTorch's own unfold and fold: x's windows times w, and back.
+        for n, h, w_, ci, co, k, p, s in ((2, 5, 4, 3, 2, 3, 1, 1), (1, 7, 6, 2, 5, 2, 0, 2)):
+            def by_unfold(x, w):
+                cells = F.unfold(first(x), k, padding=p, stride=s).reshape(n, ci, k, k, -1).permute(0, 4, 2, 3, 1)
+                return (cells.reshape(n, -1, k * k * ci) @ w.reshape(-1, co)).reshape(n, (h + 2 * p - k) // s + 1, -1, co)
+
+            c.add(f"conv2d {seed} by unfold k{k} p{p} s{s}", "conv2d", [torch.randn(n, h, w_, ci, generator=g), torch.randn(k, k, ci, co, generator=g) / k / ci ** 0.5],
+                  by_unfold, ints=[s, p, 1, 1], g=g)
+
+        def by_fold(x, w):
+            cells = (x @ w.reshape(-1, 3).T).reshape(2, 4, 3, 1, 2).permute(0, 4, 2, 3, 1).reshape(2, 6, 4)
+            return F.fold(cells, (7, 1), (3, 1), padding=(1, 0), stride=(2, 1))[..., 0].movedim(1, -1)
+
+        c.add(f"conv_transpose1d {seed} by fold", "conv_transpose1d", [torch.randn(2, 4, 3, generator=g), torch.randn(3, 2, 3, generator=g)],
+              by_fold, ints=[2, 1, 1, 1, 0], g=g)
 
         def pool(k, s):
             return lambda x: last(F.max_pool2d(first(x).contiguous(), k, s))

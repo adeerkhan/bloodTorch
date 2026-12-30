@@ -58,6 +58,12 @@ priv fn read_case(bytes: [u8], mut at: u64) -> Case fails { std.Malformed } {
     case
 }
 
+priv fn bias(x: [u64]) -> Option<u64> { if x.len() > 2 { .Some(x[2]) } else { .None } }
+
+priv fn movement(c: Case) -> torch.Conv {
+    torch.Conv { stride: c.ints[0], pad: c.ints[1], dilation: c.ints[2], groups: c.ints[3] }
+}
+
 /// The layer's output from the inputs `x`. Results that are not on the tape go to `extra`.
 priv fn forward(mut t: torch.Tape, c: Case, x: [u64], mut extra: Vec<Vec<f32>>) -> u64 fails { torch.Error } {
     match c.op {
@@ -105,6 +111,10 @@ priv fn forward(mut t: torch.Tape, c: Case, x: [u64], mut extra: Vec<Vec<f32>>) 
             extra.push(stats.var)
             y
         }
+        "conv1d" => t.conv1d(x[0], x[1], bias(x), movement(c))?,
+        "conv2d" => t.conv2d(x[0], x[1], bias(x), movement(c))?,
+        "conv_transpose1d" => t.conv_transpose1d(x[0], x[1], bias(x), movement(c), c.ints[4])?,
+        "max_pool2d" => t.max_pool2d(x[0], c.ints[0], c.ints[1])?,
         "rope" => t.rope(x[0], c.ints[0], c.ints[1], c.ints[2], c.nums[0])?,
         _ => fail torch.Error.BadConfig,
     }

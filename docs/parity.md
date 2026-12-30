@@ -59,8 +59,8 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | L5 | Dropout with a reproducible mask | `done` | `scripts/layers_compare.py act`: the mask BendTorch defines, output and gradient bit for bit |
 | L6 | GroupNorm, InstanceNorm | `done` | `scripts/layers_compare.py norm`; InstanceNorm is `Tape.group_norm` with one channel per group, and is also compared with `F.instance_norm` |
 | L7 | BatchNorm | `done` | `scripts/layers_compare.py norm`: training and evaluation, output, gradients and running statistics |
-| L8 | Conv2d with and without bias, im2col, col2im, MaxPool2d | `todo` | |
-| L9 | Conv1d, ConvTranspose1d with and without bias | `todo` | |
+| L8 | Conv2d with and without bias, im2col, col2im, MaxPool2d | `done` | `scripts/layers_compare.py conv`: also stride, padding, dilation and groups, and the window matrix against `F.unfold` and `F.fold`; `torch/conv.blood` |
+| L9 | Conv1d, ConvTranspose1d with and without bias | `done` | `scripts/layers_compare.py conv`: groups, stride, padding, dilation and output padding |
 | L10 | Full attention | `todo` | |
 | L11 | Grouped-query attention | `partial`: only inside `torch/llama.blood`, not in the Tape | `scripts/tiny_twin_compare.py` |
 | L12 | 2D RoPE | `todo` | |

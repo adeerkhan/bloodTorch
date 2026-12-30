@@ -468,13 +468,22 @@ pub fn matmul_bt_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
     }
 }
 
-/// Copy the transpose: `out[n, m] = a[m, n]^T`.
+/// Copy the transpose: `out[n, m] = a[m, n]^T`. Works in 8 x 8 blocks: a whole row at a time would write
+/// each number to another cache line, and for 1024 rows all of them to the same few places in the cache.
 pub fn transpose_f32(a: [f32], mut out: [f32], m: u64, n: u64)
     requires a.len() == m * n && out.len() == m * n {
-    for i in 0..m {
-        for j in 0..n {
-            out[j * m + i] = a[i * n + j]
+    let top: u64 = 0
+    while top < m {
+        let bottom = std.num.min(top + 8, m)
+        let left: u64 = 0
+        while left < n {
+            let right = std.num.min(left + 8, n)
+            for i in top..bottom {
+                for j in left..right { out[j * m + i] = a[i * n + j] }
+            }
+            left = right
         }
+        top = bottom
     }
 }
 
