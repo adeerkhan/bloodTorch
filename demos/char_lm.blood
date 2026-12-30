@@ -3,7 +3,8 @@
 /// `mul`, `add`, `cross_entropy`) and a PyTorch twin.
 ///
 ///   grads                   loss and every gradient on batch 0
-///   train <steps>         train with AdamW, printing each step's loss bits
+///   train <steps> [save]  train with AdamW, printing each step's loss bits, and write a checkpoint
+///   resume <file> <steps> [save]   take <steps> more steps from a checkpoint
 ///
 /// Architecture: vocab 65, d=32, 2 heads (hd=16), T=16, B=4, FF=64, 2 layers,
 /// pre-LN, GELU, untied embedding/head, mean cross-entropy. AdamW lr=1e-3, wd=0.01.
@@ -208,10 +209,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.
     if init_bytes.len() != 25_601u64 * 4u64 { fail std.Malformed { at: 0 } }
     if batch_bytes.len() != STEPS * BATCH_BYTES { fail std.Malformed { at: 0 } }
     let lm = CharLm.from_init_bytes(init_bytes.view_of())?
-    let params = lm.params.clone()
-    let opt = torch.Adam.new(LR)
-    opt.wd = WD
-    opt.prepare(lm.tape, params.view_of())
+    let tr = torch.Trainer.new(torch.Adam { lr: LR, wd: WD }, lm.tape)?
 
     if mode == "grads" {
         let (x, y) = load_batch(batch_bytes.view_of(), 0u64)
@@ -225,18 +223,19 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.
         }
         return 0
     }
-    if mode == "train" {
-        let steps = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 10u64 } else { 10u64 }
-        if steps > STEPS { fail std.Malformed { at: 0 } }
-        for step in 0..steps {
-            let (x, y) = load_batch(batch_bytes.view_of(), step)
+    if mode == "train" || mode == "resume" {
+        // Where the number of steps stands among the arguments.
+        let at: u64 = if mode == "train" { 1 } else { 2 }
+        if args.len() <= at { fail std.Malformed { at: 0 } }
+        if mode == "resume" { tr.load_bytes(mut lm.tape, std.sys.Fs.read(args[1])?.view_of())? }
+        let last = tr.steps + (std.num.parse_u64(args[at]) ?? fail std.Malformed { at: 0 })
+        if last > STEPS { fail std.Malformed { at: 0 } }
+        while tr.steps < last {
+            let (x, y) = load_batch(batch_bytes.view_of(), tr.steps)
             let loss = lm.loss(x.view_of(), y.view_of())?
-            let lv = lm.tape.value_of(loss)[0]
-            print_loss(lv)?
-            lm.tape.backward(loss)?
-            opt.step(mut lm.tape, params.view_of())
-            lm.tape.reset()
+            print_loss(tr.step(mut lm.tape, loss)?)?
         }
+        if args.len() > at + 1 { std.sys.Fs.write(args[at + 1], tr.to_bytes(lm.tape)?)? }
         return 0
     }
     fail std.Malformed { at: 0 }

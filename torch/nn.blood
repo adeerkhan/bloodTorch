@@ -6,7 +6,12 @@ pub struct Adam {
     pub beta1: f64 = 0.9
     pub beta2: f64 = 0.999
     pub eps: f32 = 1e-8f32
+    /// Weight decay.
     pub wd: f32 = 0.0f32
+    /// Shrink the weights by `lr * wd` directly, as PyTorch's `AdamW` does. When false, add
+    /// `wd * weight` to the gradient, as its `Adam` does (L2).
+    pub decoupled: bool = true
+    /// `beta1^t` and `beta2^t` after `t` steps.
     pub b1t: f64 = 1.0
     pub b2t: f64 = 1.0
     pub m: Vec<Vec<f32>> = []
@@ -31,35 +36,64 @@ pub fn Adam.new(lr: f32) -> Adam {
     Adam { lr }
 }
 
-/// Allocate first and second moment buffers matching `params`.
-pub fn Adam.prepare(mut opt: Adam, t: Tape, params: [u64]) {
-    opt.m = []
-    opt.v = []
-    opt.b1t = 1.0
-    opt.b2t = 1.0
-    for pid in params {
-        let n = t.nodes[pid].value.len()
-        opt.m.push(Vec.filled(n, 0.0f32))
-        opt.v.push(Vec.filled(n, 0.0f32))
+/// Whether `x` is a number from 0 up, but not infinite. NaN is not.
+priv fn zero_or_more(x: f32) -> bool { x >= 0.0f32 && x < std.f32.INFINITY }
+
+impl Optimizer for Adam {
+    fn check(opt: Adam, count: u64) fails { Error } {
+        let numbers = zero_or_more(opt.lr) && zero_or_more(opt.eps) && zero_or_more(opt.wd)
+        // A beta of 1 makes the bias correction `1 - beta^t` zero, and the step divides by it.
+        let betas = opt.beta1 >= 0.0 && opt.beta1 < 1.0 && opt.beta2 >= 0.0 && opt.beta2 < 1.0
+        if !numbers || !betas || opt.m.len() != count || opt.v.len() != count { fail Error.BadConfig }
+    }
+
+    fn prepare(mut opt: Adam, t: Tape, params: [u64]) {
+        opt.m = zeros_like(t, params)
+        opt.v = zeros_like(t, params)
+        opt.b1t = 1.0
+        opt.b2t = 1.0
+    }
+
+    /// Updates the parameters and both moments in place, with no allocation.
+    fn step(mut opt: Adam, mut t: Tape, params: [u64]) fails { Error } {
+        opt.check(params.len())?
+        opt.b1t *= opt.beta1
+        opt.b2t *= opt.beta2
+        let wd = if opt.decoupled { opt.wd } else { 0.0f32 }
+        let c = adam_constants(opt.beta1, opt.beta2, 1.0f64 - opt.b1t, 1.0f64 - opt.b2t, opt.lr, opt.eps, wd)
+        if !opt.decoupled { c.l2 = opt.wd }
+        for k in 0..params.len() {
+            let pid = params[k]
+            adam_update(
+                mut t.nodes[pid].value.view_of_mut(),
+                t.nodes[pid].grad.view_of(),
+                mut opt.m[k].view_of_mut(),
+                mut opt.v[k].view_of_mut(),
+                c,
+            )
+        }
+    }
+
+    fn write_state(opt: Adam, mut out: std.bytes.Bytes) {
+        for m in opt.m { write_floats(mut out, m.view_of()) }
+        for v in opt.v { write_floats(mut out, v.view_of()) }
+        out.push_u64_le(opt.b1t.to_bits())
+        out.push_u64_le(opt.b2t.to_bits())
+    }
+
+    fn read_state(mut opt: Adam, bytes: [u8], mut at: u64) {
+        for m in mut opt.m { read_floats(bytes, mut at, mut m.view_of_mut()) }
+        for v in mut opt.v { read_floats(bytes, mut at, mut v.view_of_mut()) }
+        opt.b1t = std.f64.from_bits(read_u64(bytes, mut at))
+        opt.b2t = std.f64.from_bits(read_u64(bytes, mut at))
     }
 }
 
-/// One Adam update over the parameter leaves in `params`. Updates the parameter
-/// and both moment buffers in place (no per-step allocations).
-pub fn Adam.step(mut opt: Adam, mut t: Tape, params: [u64]) {
-    opt.b1t *= opt.beta1
-    opt.b2t *= opt.beta2
-    let c = adam_constants(opt.beta1, opt.beta2, 1.0f64 - opt.b1t, 1.0f64 - opt.b2t, opt.lr, opt.eps, opt.wd)
-    for k in 0..params.len() {
-        let pid = params[k]
-        adam_update(
-            mut t.nodes[pid].value.view_of_mut(),
-            t.nodes[pid].grad.view_of(),
-            mut opt.m[k].view_of_mut(),
-            mut opt.v[k].view_of_mut(),
-            c,
-        )
-    }
+/// One zeroed buffer per parameter.
+priv fn zeros_like(t: Tape, params: [u64]) -> Vec<Vec<f32>> {
+    let out = Vec.with_capacity(params.len())
+    for id in params { out.push(Vec.filled(t.nodes[id].value.len(), 0.0f32)) }
+    out
 }
 
 /// The constants of one AdamW step. They are worked out in `f64`, as PyTorch does: in `f32`,
@@ -74,7 +108,10 @@ priv struct AdamStep {
     inv2: f32
     lr: f32
     eps: f32
+    /// What is left of a weight after decoupled decay.
     keep: f32
+    /// The part of a weight added to its gradient (L2 decay).
+    l2: f32 = 0.0f32
 }
 
 /// `bc1` and `bc2` are the bias corrections `1 - beta1^t` and `1 - beta2^t`.
@@ -92,7 +129,7 @@ priv fn adam_constants(beta1: f64, beta2: f64, bc1: f64, bc2: f64, lr: f32, eps:
     }
 }
 
-/// One AdamW step on weights `x` with gradient `g` and moments `m` and `v`. The tail does the
+/// One Adam step on weights `x` with gradient `g` and moments `m` and `v`. The tail does the
 /// arithmetic of the 8-lane loop, so a weight's bits do not depend on its position.
 priv fn adam_update(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], c: AdamStep)
     requires g.len() == x.len() && m.len() == x.len() && v.len() == x.len() {
@@ -110,23 +147,26 @@ priv fn adam_update(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], c: AdamS
     let lr = std.simd.f32x8.splat(c.lr)
     let eps = std.simd.f32x8.splat(c.eps)
     let keep = std.simd.f32x8.splat(c.keep)
+    let l2 = std.simd.f32x8.splat(c.l2)
     let j: u64 = 0
     while j < w {
-        let gx = std.simd.f32x8.load_slice(g, j)
+        let xi = std.simd.f32x8.load_slice(x, j)
+        let gx = std.simd.f32x8.fma(l2, xi, std.simd.f32x8.load_slice(g, j))
         let mi = std.simd.f32x8.fma(om1, gx, std.simd.f32x8.load_slice(m, j) * b1)
         let vi = std.simd.f32x8.fma(om2, gx * gx, std.simd.f32x8.load_slice(v, j) * b2)
         mi = std.simd.f32x8.select(std.simd.f32x8.abs(mi) < m_min, zero, mi)
         vi = std.simd.f32x8.select(vi < v_min, zero, vi)
         let denom = std.simd.f32x8.sqrt(vi * inv2) + eps
-        let next = std.simd.f32x8.load_slice(x, j) * keep - mi * inv1 * lr / denom
+        let next = xi * keep - mi * inv1 * lr / denom
         mi.store_slice(mut m, j)
         vi.store_slice(mut v, j)
         next.store_slice(mut x, j)
         j += 8
     }
     while j < n {
-        let mi = zero_below(std.f32.fma(c.om1, g[j], m[j] * c.b1), ADAM_M_MIN)
-        let vi = zero_below(std.f32.fma(c.om2, g[j] * g[j], v[j] * c.b2), ADAM_V_MIN)
+        let gj = std.f32.fma(c.l2, x[j], g[j])
+        let mi = zero_below(std.f32.fma(c.om1, gj, m[j] * c.b1), ADAM_M_MIN)
+        let vi = zero_below(std.f32.fma(c.om2, gj * gj, v[j] * c.b2), ADAM_V_MIN)
         m[j] = mi
         v[j] = vi
         x[j] = x[j] * c.keep - mi * c.inv1 * c.lr / (std.f32.sqrt(vi * c.inv2) + c.eps)
@@ -156,29 +196,40 @@ pub fn SGD.with_momentum(lr: f32, momentum: f32) -> SGD {
     SGD { lr, momentum }
 }
 
-/// Allocate velocity buffers matching `params` when momentum is non-zero.
-pub fn SGD.prepare(mut opt: SGD, t: Tape, params: [u64]) {
-    opt.velocity = []
-    for pid in params {
-        let n = t.nodes[pid].value.len()
-        opt.velocity.push(Vec.filled(n, 0.0f32))
+impl Optimizer for SGD {
+    fn check(opt: SGD, count: u64) fails { Error } {
+        if !zero_or_more(opt.lr) || !zero_or_more(opt.momentum) { fail Error.BadConfig }
+        if opt.momentum != 0.0f32 && opt.velocity.len() != count { fail Error.BadConfig }
     }
-}
 
-/// One SGD update over the parameter leaves in `params`. A velocity smaller than `ADAM_M_MIN` is
-/// stored as zero, for the reason given there.
-pub fn SGD.step(mut opt: SGD, mut t: Tape, params: [u64]) {
-    for k in 0..params.len() {
-        let pid = params[k]
-        let g = t.nodes[pid].grad.view_of()
-        let cur = t.nodes[pid].value.view_of_mut()
-        if opt.momentum == 0.0f32 {
-            sub_scaled(mut cur, g, opt.lr)
-        } else {
-            let v = opt.velocity[k].view_of_mut()
-            decay_and_add(mut v, g, opt.momentum)
-            sub_scaled(mut cur, v, opt.lr)
+    /// Without momentum there is no state to allocate.
+    fn prepare(mut opt: SGD, t: Tape, params: [u64]) {
+        opt.velocity = if opt.momentum == 0.0f32 { [] } else { zeros_like(t, params) }
+    }
+
+    /// A velocity smaller than `ADAM_M_MIN` is stored as zero, for the reason given there.
+    fn step(mut opt: SGD, mut t: Tape, params: [u64]) fails { Error } {
+        opt.check(params.len())?
+        for k in 0..params.len() {
+            let pid = params[k]
+            let g = t.nodes[pid].grad.view_of()
+            let cur = t.nodes[pid].value.view_of_mut()
+            if opt.momentum == 0.0f32 {
+                add_scaled(mut cur, g, -opt.lr)
+            } else {
+                let v = opt.velocity[k].view_of_mut()
+                decay_and_add(mut v, g, opt.momentum)
+                add_scaled(mut cur, v, -opt.lr)
+            }
         }
+    }
+
+    fn write_state(opt: SGD, mut out: std.bytes.Bytes) {
+        for v in opt.velocity { write_floats(mut out, v.view_of()) }
+    }
+
+    fn read_state(mut opt: SGD, bytes: [u8], mut at: u64) {
+        for v in mut opt.velocity { read_floats(bytes, mut at, mut v.view_of_mut()) }
     }
 }
 
@@ -203,20 +254,20 @@ priv fn decay_and_add(mut v: [f32], g: [f32], momentum: f32)
     }
 }
 
-/// `x -= scale * d`.
-priv fn sub_scaled(mut x: [f32], d: [f32], scale: f32)
+/// `x += scale * d`.
+priv fn add_scaled(mut x: [f32], d: [f32], scale: f32)
     requires d.len() == x.len() {
     let n = x.len()
     let w = (n / 8) * 8
     let s = std.simd.f32x8.splat(scale)
     let j: u64 = 0
     while j < w {
-        let next = std.simd.f32x8.load_slice(x, j) - s * std.simd.f32x8.load_slice(d, j)
+        let next = std.simd.f32x8.load_slice(x, j) + s * std.simd.f32x8.load_slice(d, j)
         next.store_slice(mut x, j)
         j += 8
     }
     while j < n {
-        x[j] = x[j] - scale * d[j]
+        x[j] = x[j] + scale * d[j]
         j += 1
     }
 }

@@ -375,22 +375,14 @@ priv fn print_bits_line(name: str, vals: [f32]) needs { std.sys.Stdio } fails { 
 pub fn run_train(steps: u64, passes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, torch.Error } {
     let train_bytes = std.sys.Fs.read("data/bendtorch/looped/train.bin")?
     let lm = model_for_run()?
-    let params = lm.params.clone()
-    let opt = torch.Adam.new(LR)
-    opt.wd = WD
-    opt.beta1 = BETA1
-    opt.beta2 = BETA2
-    opt.eps = ADAM_EPS
-    opt.prepare(lm.tape, params.view_of())
+    let opt = torch.Adam { lr: LR, beta1: BETA1, beta2: BETA2, eps: ADAM_EPS, wd: WD }
+    let tr = torch.Trainer.new(opt, lm.tape)?
     let prev: f32 = 0.0f32
     for step in 0..steps {
         print_loss_value("loss", prev)?
         let (x, y) = load_batch(train_bytes.view_of(), step)
         let loss = lm.loss(passes, x.view_of(), y.view_of())?
-        prev = lm.tape.value_of(loss)[0]
-        lm.tape.backward(loss)?
-        opt.step(mut lm.tape, params.view_of())
-        lm.tape.reset()
+        prev = tr.step(mut lm.tape, loss)?
     }
     print_loss_value("final_loss", prev)?
     save_params_if_requested(lm)?

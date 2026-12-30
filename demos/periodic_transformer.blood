@@ -101,16 +101,11 @@ pub fn run_train() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.
         x.push(i % V)
         y.push((i + 1u64) % V)
     }
-    let opt = torch.Adam.new(0.01f32)
-    opt.wd = 0.0f32
-    opt.prepare(lm.tape, lm.params.view_of())
+    let tr = torch.Trainer.new(torch.Adam.new(0.01f32), lm.tape)?
     for _ in 0..200u64 {
         let loss = lm.loss(x.view_of(), y.view_of())?
-        let lv = lm.tape.value_of(loss)[0]
+        let lv = tr.step(mut lm.tape, loss)?
         std.sys.Stdio.write_out("loss: ${lv}\n")?
-        lm.tape.backward(loss)?
-        opt.step(mut lm.tape, lm.params.view_of())
-        lm.tape.reset()
     }
     // Final forward for final_loss and accuracy.
     let loss = lm.loss(x.view_of(), y.view_of())?

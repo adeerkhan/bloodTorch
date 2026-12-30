@@ -83,7 +83,7 @@ pub fn bench_adam_100k(mut b: std.perf.Bencher) -> u64 {
     opt.prepare(tape, params.view_of())
     let acc: u64 = 0
     while b.step() {
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of()) ?? return 0
         acc = acc.wrapping_add(tape.value_of(pid)[0].to_bits().to_u64())
     }
     acc

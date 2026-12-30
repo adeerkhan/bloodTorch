@@ -15,8 +15,9 @@ test "Adam step moves a parameter against its gradient" {
     assert close_nn(tape.grad_of(w)[0], 1.0f32, 1e-6f32)
     assert close_nn(tape.grad_of(w)[1], 1.5f32, 1e-6f32)
     let opt = torch.Adam.new(0.1f32)
-    opt.prepare(tape, tape.params.view_of())
-    opt.step(mut tape, tape.params.view_of())
+    let params = tape.params.clone()
+    opt.prepare(tape, params.view_of())
+    opt.step(mut tape, params.view_of())?
     // First Adam step moves each weight by about lr regardless of grad scale.
     assert tape.value_of(w)[0] < 1.0f32
     assert tape.value_of(w)[1] < -2.0f32
@@ -45,7 +46,7 @@ test "Adam moments settle at zero once a weight stops getting gradient" {
     let b2t: f32 = 1.0
     for s in 0..1000 {
         tape.nodes[w].grad = if s == 0 { grad.clone() } else { Vec.filled(n, 0.0f32) }
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of())?
         b1t *= 0.9f32
         b2t *= 0.999f32
         for j in 0..n {
@@ -85,7 +86,7 @@ test "both Adam updates drop only moments below the limits and keep NaN" {
         opt.m[0] = Vec.filled(n, m)
         opt.v[0] = Vec.filled(n, v)
         tape.nodes[w].grad = Vec.filled(n, 0.0f32)
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of())?
         for j in 0..n {
             assert (opt.m[0][j] != 0.0f32) == keep_m
             assert (opt.v[0][j] != 0.0f32) == keep_v
@@ -101,7 +102,7 @@ test "both Adam updates drop only moments below the limits and keep NaN" {
     let opt = torch.Adam.new(0.001f32)
     opt.prepare(tape, params.view_of())
     tape.nodes[w].grad = Vec.filled(n, nan)
-    opt.step(mut tape, params.view_of())
+    opt.step(mut tape, params.view_of())?
     for x in tape.value_of(w) { assert x != x }
 }
 
@@ -128,7 +129,7 @@ test "both Adam updates follow a float64 run, moments included" {
     for _ in 0..50 {
         let grad = torch.init_normal_vec(mut rng, n, 0.3f32)
         tape.nodes[w].grad = grad.clone()
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of())?
         b1t *= 0.9f64
         b2t *= 0.999f64
         for j in 0..n { llama.p[0].grad[j] = grad[j] }
@@ -157,6 +158,40 @@ priv fn repeat_to(xs: [f32], n: u64) -> Vec<f32> {
     out
 }
 
+test "Adam with L2 decay follows a float64 run and leaves the gradient alone" {
+    let n: u64 = 11
+    let rng = std.rand.seeded(6)
+    let start = torch.init_normal_vec(mut rng, n, 1.0f32)
+    let tape = torch.Tape.new()
+    let w = tape.param(start.clone(), [n])?
+    let params: Vec<u64> = [w]
+    let opt = torch.Adam { lr: 0.003f32, wd: 0.1f32, decoupled: false }
+    opt.prepare(tape, params.view_of())
+    let x: Vec<f64> = Vec.with_capacity(n)
+    for s in start { x.push(s.to_f64()) }
+    let m = Vec.filled(n, 0.0f64)
+    let v = Vec.filled(n, 0.0f64)
+    for t in 1..=50u64 {
+        let grad = torch.init_normal_vec(mut rng, n, 0.3f32)
+        tape.nodes[w].grad = grad.clone()
+        opt.step(mut tape, params.view_of())?
+        assert tape.nodes[w].grad == grad
+        for j in 0..n {
+            let g = grad[j].to_f64() + 0.1f32.to_f64() * x[j]
+            m[j] = 0.9f64 * m[j] + 0.1f64 * g
+            v[j] = 0.999f64 * v[j] + 0.001f64 * g * g
+            let mean = m[j] / (1.0f64 - std.f64.pow(0.9f64, t.to_f64()))
+            let square = v[j] / (1.0f64 - std.f64.pow(0.999f64, t.to_f64()))
+            x[j] = x[j] - 0.003f32.to_f64() * mean / (std.f64.sqrt(square) + 1e-8f64)
+        }
+    }
+    for j in 0..n {
+        assert (opt.v[0][j].to_f64() - v[j]).abs() <= 1e-6f64 + 1e-5f64 * v[j]
+        assert (opt.m[0][j].to_f64() - m[j]).abs() <= 1e-6f64
+        assert (tape.value_of(w)[j].to_f64() - x[j]).abs() <= 1e-6f64 + 1e-5f64 * x[j].abs()
+    }
+}
+
 test "Adam gives equal weights equal bits wherever they sit" {
     let n: u64 = 11
     let tape = torch.Tape.new()
@@ -169,7 +204,7 @@ test "Adam gives equal weights equal bits wherever they sit" {
     opt.prepare(tape, params.view_of())
     for _ in 0..200 {
         tape.nodes[w].grad = repeat_to(torch.init_normal_vec(mut rng, 3, 0.3f32).view_of(), n)
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of())?
         for j in 3..n {
             assert tape.value_of(w)[j].to_bits() == tape.value_of(w)[j % 3].to_bits()
             assert opt.v[0][j].to_bits() == opt.v[0][j % 3].to_bits()
@@ -192,7 +227,7 @@ test "SGD gives the bits of the plain formula and its velocity settles at zero" 
         for s in 0..1100 {
             let grad = if s < 20 { torch.init_normal_vec(mut rng, n, 0.3f32) } else { Vec.filled(n, 0.0f32) }
             tape.nodes[w].grad = grad.clone()
-            opt.step(mut tape, params.view_of())
+            opt.step(mut tape, params.view_of())?
             for j in 0..n {
                 v[j] = momentum * v[j] + grad[j]
                 want[j] = want[j] - 0.05f32 * v[j]
@@ -227,11 +262,11 @@ test "SGD drops only a velocity below the limit and keeps NaN" {
         opt.prepare(tape, params.view_of())
         opt.velocity[0] = Vec.filled(n, v)
         tape.nodes[w].grad = Vec.filled(n, 0.0f32)
-        opt.step(mut tape, params.view_of())
+        opt.step(mut tape, params.view_of())?
         for j in 0..n { assert (opt.velocity[0][j] != 0.0f32) == keep }
     }
     tape.nodes[w].grad = Vec.filled(n, std.f32.from_bits(0x7fc00000u32))
-    opt.step(mut tape, params.view_of())
+    opt.step(mut tape, params.view_of())?
     for x in tape.value_of(w) { assert x != x }
 }
 
@@ -264,7 +299,7 @@ test "a tiny MLP learns a two-cluster task with Adam" {
         if epoch == 0 { first_loss = lv }
         last_loss = lv
         tape.backward(loss)?
-        adam.step(mut tape, params.view_of())
+        adam.step(mut tape, params.view_of())?
         tape.reset()
     }
     assert last_loss < first_loss

@@ -1,0 +1,402 @@
+/// Tests of `Trainer`: one step, accumulation, clipping, schedules, refusals and checkpoints.
+namespace torch.tests
+
+/// A 3-5-2 classifier whose weights depend only on `seed`, and a batch of eight rows for it.
+priv struct Tiny {
+    tape: torch.Tape
+    x: Vec<f32>
+    y: Vec<u64>
+}
+
+priv fn Tiny.new(seed: u64) -> Tiny fails { torch.Error } {
+    let rng = std.rand.seeded(seed)
+    let tape = torch.Tape.new()
+    let _ = tape.linear_params(mut rng, 3, 5)?
+    let _ = tape.linear_params(mut rng, 5, 2)?
+    let x = torch.init_normal_vec(mut rng, 24, 1.0f32)
+    let y: Vec<u64> = Vec.with_capacity(8)
+    for _ in 0..8u64 { y.push(rng.below(2)) }
+    Tiny { tape, x, y }
+}
+
+/// The loss node of rows `from..to`.
+priv fn Tiny.loss(mut net: Tiny, from: u64, to: u64) -> u64 fails { torch.Error } {
+    let p = net.tape.params.clone()
+    let x = net.tape.leaf(net.x[from * 3..to * 3].to_vec(), [to - from, 3])?
+    let h = net.tape.linear(x, p[0], p[1])?
+    let a = net.tape.relu(h)?
+    let logits = net.tape.linear(a, p[2], p[3])?
+    net.tape.cross_entropy(logits, net.y[from..to])?
+}
+
+/// Every parameter's bits, in creation order.
+priv fn weight_bits(tape: torch.Tape) -> Vec<u32> {
+    let out = Vec.new()
+    for id in tape.params {
+        for v in tape.value_of(id) { out.push(v.to_bits()) }
+    }
+    out
+}
+
+priv fn adamw(lr: f32, wd: f32) -> torch.Adam {
+    let opt = torch.Adam.new(lr)
+    opt.wd = wd
+    opt
+}
+
+test "a training step does what the hand-written loop does, bit for bit" {
+    let a = Tiny.new(3)?
+    let b = Tiny.new(3)?
+    let tr = torch.Trainer.new(adamw(0.01f32, 0.1f32), a.tape)?
+    let opt = adamw(0.01f32, 0.1f32)
+    let params = b.tape.params.clone()
+    opt.prepare(b.tape, params.view_of())
+    for step in 0..5u64 {
+        let la = a.loss(0, 8)?
+        let got = tr.step(mut a.tape, la)?
+        let lb = b.loss(0, 8)?
+        let want = b.tape.value_of(lb)[0]
+        b.tape.backward(lb)?
+        opt.step(mut b.tape, params.view_of())?
+        b.tape.reset()
+        assert got.to_bits() == want.to_bits()
+        assert weight_bits(a.tape) == weight_bits(b.tape)
+        assert tr.steps == step + 1
+        assert a.tape.nodes.len() == 4
+    }
+}
+
+test "accumulating one batch and flushing is a plain step" {
+    let a = Tiny.new(4)?
+    let b = Tiny.new(4)?
+    let ta = torch.Trainer.new(torch.SGD.with_momentum(0.1f32, 0.9f32), a.tape)?
+    let tb = torch.Trainer.new(torch.SGD.with_momentum(0.1f32, 0.9f32), b.tape)?
+    for _ in 0..3u64 {
+        let la = a.loss(0, 8)?
+        let va = ta.step(mut a.tape, la)?
+        let lb = b.loss(0, 8)?
+        let vb = tb.accumulate(mut b.tape, lb, 1)?
+        tb.flush(mut b.tape)?
+        assert va.to_bits() == vb.to_bits()
+    }
+    assert weight_bits(a.tape) == weight_bits(b.tape)
+}
+
+test "four small batches add up to the gradient of the whole batch" {
+    let a = Tiny.new(5)?
+    let b = Tiny.new(5)?
+    let tr = torch.Trainer.new(torch.SGD.new(0.1f32), a.tape)?
+    let before = weight_bits(a.tape)
+    let mean: f64 = 0.0
+    for part in 0..4u64 {
+        let l = a.loss(part * 2, part * 2 + 2)?
+        mean += tr.accumulate(mut a.tape, l, 4)?.to_f64() / 4.0
+        assert weight_bits(a.tape) == before
+        assert tr.steps == 0
+        // The small batch's graph is gone, so memory does not grow with the number of parts.
+        assert a.tape.nodes.len() == 4
+    }
+    let whole = b.loss(0, 8)?
+    assert (mean - b.tape.value_of(whole)[0].to_f64()).abs() < 1e-6
+    b.tape.backward(whole)?
+    for k in 0..4u64 {
+        let want = b.tape.grad_of(b.tape.params[k])
+        for j in 0..want.len() { assert (tr.sums[k][j] - want[j]).abs() <= 1e-6f32 + 1e-5f32 * want[j].abs() }
+    }
+    tr.flush(mut a.tape)?
+    assert tr.steps == 1
+    assert tr.sums.len() == 0
+    assert weight_bits(a.tape) != before
+}
+
+test "steps taken in the wrong order are refused" {
+    let net = Tiny.new(6)?
+    let tr = torch.Trainer.new(torch.SGD.new(0.1f32), net.tape)?
+    let before = weight_bits(net.tape)
+    assert (try tr.flush(mut net.tape)) == .Err(torch.Error.NoGradient)
+    let l = net.loss(0, 4)?
+    assert (try tr.accumulate(mut net.tape, l, 0)) == .Err(torch.Error.ZeroDim)
+    let _ = tr.accumulate(mut net.tape, l, 2)?
+    let l2 = net.loss(4, 8)?
+    assert (try tr.step(mut net.tape, l2)) == .Err(torch.Error.PendingGradient)
+    assert (try tr.to_bytes(net.tape)) is .Err(torch.Error.PendingGradient)
+    assert (try tr.accumulate(mut net.tape, 999, 2)) == .Err(torch.Error.BadShape)
+    // A weight matrix is not a loss.
+    assert (try tr.accumulate(mut net.tape, 0, 2)) == .Err(torch.Error.BadShape)
+    assert weight_bits(net.tape) == before
+    // None of the refusals above disturbed the gradient that was waiting.
+    let _ = tr.accumulate(mut net.tape, l2, 2)?
+    tr.flush(mut net.tape)?
+    let whole = Tiny.new(6)?
+    let tw = torch.Trainer.new(torch.SGD.new(0.1f32), whole.tape)?
+    let lw = whole.loss(0, 8)?
+    let _ = tw.step(mut whole.tape, lw)?
+    for id in whole.tape.params {
+        let want = whole.tape.value_of(id)
+        let got = net.tape.value_of(id)
+        for j in 0..want.len() { assert (got[j] - want[j]).abs() <= 1e-6f32 + 1e-5f32 * want[j].abs() }
+    }
+}
+
+priv const NAN: f32 = std.f32.NAN
+priv const NAN64: f64 = std.f64.NAN
+
+/// Adam settings as (lr, beta1, beta2, eps, wd) and whether PyTorch takes them. PyTorch lets an
+/// infinite rate through; bloodTorch does not.
+priv const ADAM_SETTINGS: [((f32, f64, f64, f32, f32), bool); 17] = [
+    ((0.01f32, 0.9, 0.999, 1e-8f32, 0.0f32), true),
+    ((0.0f32, 0.0, 0.0, 1e-8f32, 0.1f32), true),
+    ((0.01f32, 1.0, 0.999, 1e-8f32, 0.0f32), false),
+    ((0.01f32, 0.9, 1.0, 1e-8f32, 0.0f32), false),
+    ((0.01f32, 1.5, 0.999, 1e-8f32, 0.0f32), false),
+    ((0.01f32, -0.1, 0.999, 1e-8f32, 0.0f32), false),
+    ((0.01f32, 0.9, -0.1, 1e-8f32, 0.0f32), false),
+    ((0.01f32, NAN64, 0.999, 1e-8f32, 0.0f32), false),
+    ((0.01f32, 0.9, NAN64, 1e-8f32, 0.0f32), false),
+    ((-0.01f32, 0.9, 0.999, 1e-8f32, 0.0f32), false),
+    ((NAN, 0.9, 0.999, 1e-8f32, 0.0f32), false),
+    ((std.f32.INFINITY, 0.9, 0.999, 1e-8f32, 0.0f32), false),
+    ((0.01f32, 0.9, 0.999, -1e-8f32, 0.0f32), false),
+    ((0.01f32, 0.9, 0.999, NAN, 0.0f32), false),
+    ((0.01f32, 0.9, 0.999, 1e-8f32, -0.1f32), false),
+    ((0.01f32, 0.9, 0.999, 1e-8f32, NAN), false),
+    ((0.01f32, 0.9, 0.999, std.f32.INFINITY, 0.0f32), false),
+]
+
+test "impossible Adam settings are refused before anything changes" {
+    for ((lr, beta1, beta2, eps, wd), fine) in ADAM_SETTINGS {
+        let net = Tiny.new(7)?
+        let tr = torch.Trainer.new(torch.Adam.new(0.01f32), net.tape)?
+        let before = weight_bits(net.tape)
+        tr.opt.lr = lr
+        tr.opt.beta1 = beta1
+        tr.opt.beta2 = beta2
+        tr.opt.eps = eps
+        tr.opt.wd = wd
+        let l = net.loss(0, 8)?
+        if fine {
+            let _ = tr.step(mut net.tape, l)?
+            continue
+        }
+        assert (try tr.step(mut net.tape, l)) == .Err(torch.Error.BadConfig)
+        assert (try torch.Trainer.new(tr.opt.clone(), net.tape)) is .Err(torch.Error.BadConfig)
+        assert weight_bits(net.tape) == before
+        assert tr.opt.b1t == 1.0
+        assert tr.steps == 0
+        // Put right, the same trainer goes on as if the bad step had never been asked for.
+        tr.opt = torch.Adam { lr: 0.01f32, m: tr.opt.m.clone(), v: tr.opt.v.clone() }
+        let l2 = net.loss(0, 8)?
+        let _ = tr.step(mut net.tape, l2)?
+        let clean = Tiny.new(7)?
+        let tc = torch.Trainer.new(torch.Adam.new(0.01f32), clean.tape)?
+        let lc = clean.loss(0, 8)?
+        let _ = tc.step(mut clean.tape, lc)?
+        assert weight_bits(net.tape) == weight_bits(clean.tape)
+    }
+}
+
+test "SGD refuses bad settings, and momentum it has no buffers for" {
+    let net = Tiny.new(8)?
+    for (lr, momentum) in [(-0.1f32, 0.0f32), (NAN, 0.0f32), (0.1f32, -0.9f32), (0.1f32, NAN)] {
+        assert (try torch.Trainer.new(torch.SGD.with_momentum(lr, momentum), net.tape)) is .Err(torch.Error.BadConfig)
+    }
+    let tr = torch.Trainer.new(torch.SGD.new(0.1f32), net.tape)?
+    // Plain SGD keeps no second copy of the weights.
+    assert tr.opt.velocity.len() == 0
+    let before = weight_bits(net.tape)
+    tr.opt.momentum = 0.9f32
+    let l = net.loss(0, 8)?
+    assert (try tr.step(mut net.tape, l)) == .Err(torch.Error.BadConfig)
+    assert weight_bits(net.tape) == before
+    // Used by hand without `prepare`, both optimizers refuse instead of reading past their buffers.
+    let params = net.tape.params.clone()
+    net.tape.backward(l)?
+    let adam = torch.Adam.new(0.1f32)
+    assert (try adam.step(mut net.tape, params.view_of())) == .Err(torch.Error.BadConfig)
+    let sgd = torch.SGD.with_momentum(0.1f32, 0.9f32)
+    assert (try sgd.step(mut net.tape, params.view_of())) == .Err(torch.Error.BadConfig)
+}
+
+/// Gradients of two parameters, the limit, and the norm and coefficient that
+/// `torch.nn.utils.clip_grad_norm_` gives (coefficient 1 when the norm is within the limit).
+test "clipping scales every gradient by one factor when the global norm is too large" {
+    let tape = torch.Tape.new()
+    let a = tape.param(Vec.filled(9, 0.0f32), [9])?
+    let b = tape.param([0.0f32], [1])?
+    let params: Vec<u64> = [a, b]
+    for (limit, scale) in [(1.0f32, 0.2f32), (2.5f32, 0.5f32), (5.0f32, 1.0f32), (6.0f32, 1.0f32), (0.0f32, 0.0f32)] {
+        // Nine ones have norm 3; with 4 in the other parameter the global norm is 5.
+        tape.nodes[a].grad = Vec.filled(9, -1.0f32)
+        tape.nodes[b].grad = [4.0f32]
+        assert torch.clip_grad_norm(mut tape, params.view_of(), limit) == 5.0f32
+        for g in tape.grad_of(a) { assert (g + scale).abs() <= 1e-6f32 }
+        assert (tape.grad_of(b)[0] - 4.0f32 * scale).abs() <= 1e-6f32
+        if limit > 5.0f32 { assert tape.grad_of(b)[0] == 4.0f32 }
+    }
+    // Squares of 1e30 do not fit in an f32; the norm still does.
+    tape.nodes[a].grad = Vec.filled(9, 1e30f32)
+    tape.nodes[b].grad = [0.0f32]
+    assert (torch.clip_grad_norm(mut tape, params.view_of(), 1.0f32) / 3e30f32 - 1.0f32).abs() < 1e-6f32
+    for g in tape.grad_of(a) { assert (g - 1.0f32 / 3.0f32).abs() < 1e-6f32 }
+    // One NaN reaches every gradient, as in PyTorch, and the caller sees it in the norm.
+    tape.nodes[b].grad = [NAN]
+    let norm = torch.clip_grad_norm(mut tape, params.view_of(), 1.0f32)
+    assert norm != norm
+    for g in tape.grad_of(a) { assert g != g }
+}
+
+test "a trainer clips the summed gradient, not each small batch" {
+    let a = Tiny.new(9)?
+    let b = Tiny.new(9)?
+    let tr = torch.Trainer.new(torch.SGD.new(0.1f32), a.tape)?
+    tr.max_norm = .Some(0.05f32)
+    let params = b.tape.params.clone()
+    let opt = torch.SGD.new(0.1f32)
+    let sums: Vec<Vec<f32>> = []
+    for part in 0..2u64 {
+        let la = a.loss(part * 4, part * 4 + 4)?
+        let _ = tr.accumulate(mut a.tape, la, 2)?
+        let lb = b.loss(part * 4, part * 4 + 4)?
+        let half = b.tape.scale(lb, 0.5f32)?
+        b.tape.backward(half)?
+        for k in 0..4u64 {
+            let g = b.tape.grad_of(params[k])
+            if part == 0 { sums.push(g.to_vec()) } else { for j in 0..g.len() { sums[k][j] += g[j] } }
+        }
+        b.tape.reset()
+    }
+    for k in 0..4u64 { b.tape.nodes[params[k]].grad = sums[k].clone() }
+    let norm = torch.clip_grad_norm(mut b.tape, params.view_of(), 0.05f32)
+    opt.step(mut b.tape, params.view_of())?
+    tr.flush(mut a.tape)?
+    assert norm > 0.05f32
+    assert tr.grad_norm.to_bits() == norm.to_bits()
+    assert weight_bits(a.tape) == weight_bits(b.tape)
+    tr.max_norm = .Some(NAN)
+    let l = a.loss(0, 8)?
+    assert (try tr.step(mut a.tape, l)) == .Err(torch.Error.BadConfig)
+}
+
+test "the learning rate warms up, follows a half cosine and stays at the floor" {
+    // Five warm-up steps, then a cosine from 0.01 to 0.001 that ends at step 25.
+    for (step, want) in [(0u64, 0.002f32), (3u64, 0.008f32), (4u64, 0.01f32), (5u64, 0.01f32), (15u64, 0.0055f32), (25u64, 0.001f32), (1000u64, 0.001f32)] {
+        assert (torch.warmup_cosine(step, 5, 25, 0.01f32, 0.001f32) - want).abs() < 1e-9f32
+    }
+    // A quarter of the way down: 0.001 + 0.009 * (1 + cos(pi / 4)) / 2.
+    assert (torch.warmup_cosine(10, 5, 25, 0.01f32, 0.001f32) - 0.008681981f32).abs() < 1e-8f32
+    // No warm-up starts at the peak; equal peak and floor hold the rate still.
+    assert torch.warmup_cosine(0, 0, 10, 0.01f32, 0.0f32) == 0.01f32
+    for step in 5..40u64 { assert torch.warmup_cosine(step, 5, 25, 0.01f32, 0.01f32) == 0.01f32 }
+    // A run no longer than its warm-up has no cosine to follow and must not divide by zero.
+    assert torch.warmup_cosine(3, 3, 3, 0.01f32, 0.001f32) == 0.01f32
+    assert torch.warmup_cosine(4, 3, 3, 0.01f32, 0.001f32) == 0.001f32
+}
+
+test "norm gains start at one, biases at zero, weights by fan-in" {
+    let rng = std.rand.seeded(11)
+    let tape = torch.Tape.new()
+    let (gain, shift) = tape.norm_params(7)?
+    assert tape.value_of(gain).to_vec() == Vec.filled(7, 1.0f32)
+    assert tape.value_of(shift).to_vec() == Vec.filled(7, 0.0f32)
+    let (w, b) = tape.linear_params(mut rng, 400, 250)?
+    assert tape.shape_of(w).to_vec() == [400, 250]
+    assert tape.value_of(b).to_vec() == Vec.filled(250, 0.0f32)
+    assert tape.params.view_of() == [gain, shift, w, b]
+    // 100,000 draws: the spread is known to about 0.2%. PyTorch's own rules give bound 1/sqrt(400)
+    // for `nn.Linear`, and deviation gain/sqrt(400) for `kaiming_normal_`.
+    let normal = torch.init_fan_in_normal(mut rng, 400, 250, 2.0f32.sqrt())
+    for (xs, spread, most) in [(tape.value_of(w), 0.05f64 / 3.0f64.sqrt(), 0.05f64), (normal.view_of(), 0.05f64 * 2.0f64.sqrt(), 0.5f64)] {
+        assert xs.len() == 100_000
+        let sum: f64 = 0.0
+        let squares: f64 = 0.0
+        let top: f64 = 0.0
+        for x in xs {
+            sum += x.to_f64()
+            squares += x.to_f64() * x.to_f64()
+            top = std.num.max(top, x.to_f64().abs())
+        }
+        assert (sum / 1e5).abs() < spread * 0.015
+        assert ((squares / 1e5).sqrt() / spread - 1.0).abs() < 0.01
+        assert top <= most
+        assert top > 0.99 * 0.05
+    }
+}
+
+test "a resumed run gives the bits of an unbroken one" {
+    for with_momentum in [false, true] {
+        let a = Tiny.new(12)?
+        let b = Tiny.new(12)?
+        let sgd = if with_momentum { torch.SGD.with_momentum(0.1f32, 0.9f32) } else { torch.SGD.new(0.1f32) }
+        resume_check(mut a, mut b, sgd.clone(), sgd.clone(), sgd)?
+    }
+    let a = Tiny.new(13)?
+    let b = Tiny.new(13)?
+    resume_check(mut a, mut b, adamw(0.01f32, 0.1f32), adamw(0.01f32, 0.1f32), adamw(0.01f32, 0.1f32))?
+}
+
+/// Seven steps on `a`; five on `b`, then a checkpoint into a model with other weights and two more.
+/// The three optimizers are copies of one.
+priv fn resume_check<O: torch.Optimizer>(mut a: Tiny, mut b: Tiny, move oa: O, move ob: O, move oc: O) fails { torch.Error } {
+    let ta = torch.Trainer.new(oa, a.tape)?
+    for _ in 0..7u64 {
+        let l = a.loss(0, 8)?
+        let _ = ta.step(mut a.tape, l)?
+    }
+    let tb = torch.Trainer.new(ob, b.tape)?
+    for _ in 0..5u64 {
+        let l = b.loss(0, 8)?
+        let _ = tb.step(mut b.tape, l)?
+    }
+    let saved = tb.to_bytes(b.tape)?
+    let c = Tiny.new(99)?
+    c.x = b.x.clone()
+    c.y = b.y.clone()
+    let tc = torch.Trainer.new(oc, c.tape)?
+    tc.load_bytes(mut c.tape, saved.view_of())?
+    assert tc.steps == 5
+    for _ in 0..2u64 {
+        let l = c.loss(0, 8)?
+        let _ = tc.step(mut c.tape, l)?
+    }
+    assert weight_bits(a.tape) == weight_bits(c.tape)
+    assert ta.to_bytes(a.tape)? == tc.to_bytes(c.tape)?
+}
+
+test "a damaged or foreign checkpoint is refused and changes nothing" {
+    let net = Tiny.new(14)?
+    let tr = torch.Trainer.new(adamw(0.01f32, 0.0f32), net.tape)?
+    for _ in 0..2u64 {
+        let l = net.loss(0, 8)?
+        let _ = tr.step(mut net.tape, l)?
+    }
+    let good = tr.to_bytes(net.tape)?
+    let l = net.loss(0, 8)?
+    let _ = tr.step(mut net.tape, l)?
+    let now = tr.to_bytes(net.tape)?
+    // Every shorter file, every single damaged byte, and one byte too many.
+    for n in 0..good.len() {
+        assert (try tr.load_bytes(mut net.tape, good[0..n])) == .Err(torch.Error.BadCheckpoint)
+        let bad = good.clone()
+        bad[n] = bad[n] ^ 64u8
+        assert (try tr.load_bytes(mut net.tape, bad.view_of())) == .Err(torch.Error.BadCheckpoint)
+    }
+    let long = good.clone()
+    long.push(0u8)
+    assert (try tr.load_bytes(mut net.tape, long.view_of())) == .Err(torch.Error.BadCheckpoint)
+    assert tr.to_bytes(net.tape)? == now
+    // A model of the same size whose weights are the other way round, and the same model under
+    // another optimizer.
+    let other = torch.Tape.new()
+    let _ = other.param(Vec.filled(15, 0.0f32), [5, 3])?
+    let _ = other.param(Vec.filled(5, 0.0f32), [5])?
+    let _ = other.param(Vec.filled(10, 0.0f32), [2, 5])?
+    let _ = other.param(Vec.filled(2, 0.0f32), [2])?
+    let to = torch.Trainer.new(adamw(0.01f32, 0.0f32), other)?
+    assert to.to_bytes(other)?.len() == good.len()
+    assert (try to.load_bytes(mut other, good.view_of())) == .Err(torch.Error.BadCheckpoint)
+    let sgd = torch.Trainer.new(torch.SGD.with_momentum(0.1f32, 0.9f32), net.tape)?
+    assert (try sgd.load_bytes(mut net.tape, good.view_of())) == .Err(torch.Error.BadCheckpoint)
+    // The good file still loads.
+    tr.load_bytes(mut net.tape, good.view_of())?
+    assert tr.to_bytes(net.tape)? == good
+}

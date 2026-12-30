@@ -208,10 +208,7 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
         w2 = tape.param(torch.init_normal_vec(mut rng, hidden * classes, scale2), [hidden, classes])?
         b2 = tape.param(Vec.filled(classes, 0.0f32), [classes])?
     }
-    let params = tape.params.clone()
-    let adam = torch.Adam.new(cfg.lr)
-    adam.wd = cfg.wd
-    adam.prepare(tape, params.view_of())
+    let tr = torch.Trainer.new(torch.Adam { lr: cfg.lr, wd: cfg.wd }, tape)?
     for epoch in 0..cfg.epochs {
         let ph_gather: u64 = 0
         let ph_forward: u64 = 0
@@ -249,10 +246,10 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
             seen += b
             let tp2 = std.perf.now_ns()
             if cfg.parallel { tape.backward_par(loss)? } else { tape.backward(loss)? }
+            tr.collect(mut tape)
             let tp3 = std.perf.now_ns()
-            adam.step(mut tape, params.view_of())
+            tr.flush(mut tape)?
             let tp4 = std.perf.now_ns()
-            tape.reset()
             ph_gather += tp1 - tp0
             ph_forward += tp2 - tp1
             ph_backward += tp3 - tp2

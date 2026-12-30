@@ -119,10 +119,7 @@ priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys
     let b2 = tape.param(Vec.filled(HIDDEN, 0.0f32), [HIDDEN])?
     let w3 = tape.param(make_w(HIDDEN, OUT_DIM, 3u64), [HIDDEN, OUT_DIM])?
     let b3 = tape.param(Vec.filled(OUT_DIM, 0.0f32), [OUT_DIM])?
-    let params = tape.params.clone()
-    let opt = torch.Adam.new(0.003f32)
-    opt.wd = 0.0f32
-    opt.prepare(tape, params.view_of())
+    let tr = torch.Trainer.new(torch.Adam.new(0.003f32), tape)?
     std.sys.Stdio.write_out("hidden: 128\nsteps: $steps_req\neuler: 32\n")?
 
     let last_loss: f32 = 0.0f32
@@ -152,12 +149,8 @@ priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys
         let a2 = tape.silu(h2)?
         let out = tape.linear(a2, w3, b3)?
         let loss = tape.mse(out, tgt.view_of())?
-        let lv = tape.value_of(loss)[0]
-        last_loss = lv
-        std.sys.Stdio.write_out("loss: ${lv}\n")?
-        tape.backward(loss)?
-        opt.step(mut tape, params.view_of())
-        tape.reset()
+        last_loss = tr.step(mut tape, loss)?
+        std.sys.Stdio.write_out("loss: ${last_loss}\n")?
     }
     std.sys.Stdio.write_out("final_loss: ${last_loss}\n")?
 

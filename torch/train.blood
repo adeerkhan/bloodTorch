@@ -1,0 +1,239 @@
+/// Training for any model on a `Tape` with any `Optimizer`: whole steps, gradient accumulation,
+/// clipping, learning-rate schedules and checkpoints.
+namespace torch
+
+/// What `Trainer` asks of an optimizer. `Adam` and `SGD` in `nn.blood` implement it.
+pub trait Optimizer {
+    /// Fails with `BadConfig` when a setting is out of range, or when the state was not made for
+    /// `count` parameters.
+    fn check(opt: Self, count: u64) fails { Error }
+    /// Allocate zeroed state for the parameter leaves `params`, forgetting earlier steps.
+    fn prepare(mut opt: Self, t: Tape, params: [u64])
+    /// One update from the gradients on the tape. A failed `check` leaves everything as it was.
+    fn step(mut opt: Self, mut t: Tape, params: [u64]) fails { Error }
+    /// Write the state in a fixed order, and read it back from `bytes[at..]` into state of the same
+    /// sizes.
+    fn write_state(opt: Self, mut out: std.bytes.Bytes)
+    fn read_state(mut opt: Self, bytes: [u8], mut at: u64)
+}
+
+/// Trains the parameters of one tape. The caller builds the loss, so any model works:
+///
+///     let tr = torch.Trainer.new(torch.Adam.new(0.001f32), tape)?
+///     let loss = model.loss(mut tape, batch)?
+///     let value = tr.step(mut tape, loss)?
+///
+/// `tr.opt.lr` may change between steps, for example to `warmup_cosine(tr.steps, ..)`.
+pub struct Trainer<O: Optimizer> {
+    pub opt: O
+    /// The tape's parameters, in creation order.
+    pub params: Vec<u64>
+    /// Scale the gradient down when its global norm is above this.
+    pub max_norm: Option<f32> = .None
+    /// The global norm of the last step's gradient before clipping. Only measured with `max_norm`.
+    pub grad_norm: f32 = 0.0f32
+    /// Optimizer steps taken.
+    pub steps: u64 = 0
+    /// The gradient added up since the last optimizer step, one entry per parameter; empty when
+    /// nothing waits.
+    pub sums: Vec<Vec<f32>> = []
+}
+
+/// A trainer for every parameter `t` has now, starting from fresh optimizer state.
+pub fn Trainer.new<O: Optimizer>(move opt: O, t: Tape) -> Trainer<O> fails { Error } {
+    let params = t.params.clone()
+    opt.prepare(t, params.view_of())
+    opt.check(params.len())?
+    Trainer { opt, params }
+}
+
+/// Backward from the scalar node `loss`, one optimizer step, and a reset of the tape. Returns the
+/// loss.
+pub fn Trainer.step<O: Optimizer>(mut tr: Trainer<O>, mut t: Tape, loss: u64) -> f32 fails { Error } {
+    if tr.sums.len() > 0 { fail Error.PendingGradient }
+    tr.check()?
+    let value = tr.accumulate(mut t, loss, 1)?
+    tr.flush(mut t)?
+    value
+}
+
+/// Backward from `loss / parts`, add the gradient to what waits, and reset the tape. After `parts`
+/// equal batches the sum is the gradient of their mean loss. Returns the undivided loss.
+pub fn Trainer.accumulate<O: Optimizer>(mut tr: Trainer<O>, mut t: Tape, loss: u64, parts: u64) -> f32 fails { Error } {
+    if parts == 0 { fail Error.ZeroDim }
+    if loss >= t.nodes.len() || t.nodes[loss].value.len() != 1 { fail Error.BadShape }
+    let value = t.value_of(loss)[0]
+    let root = if parts == 1 { loss } else { t.scale(loss, 1.0f32 / parts.to_f32())? }
+    t.backward(root)?
+    tr.collect(mut t)
+    value
+}
+
+/// Take over the gradient a backward pass left on the tape, adding it to what waits, and reset the
+/// tape. `accumulate` does this itself; call it after `Tape.backward_par`.
+pub fn Trainer.collect<O: Optimizer>(mut tr: Trainer<O>, mut t: Tape) {
+    let first = tr.sums.len() == 0
+    for k in 0..tr.params.len() {
+        let g = std.mem.take(mut t.nodes[tr.params[k]].grad)
+        if first { tr.sums.push(g) } else { add_assign(mut tr.sums[k].view_of_mut(), g.view_of()) }
+    }
+    t.reset()
+}
+
+/// One optimizer step with the gradient that waits, clipped first if `max_norm` is set.
+pub fn Trainer.flush<O: Optimizer>(mut tr: Trainer<O>, mut t: Tape) fails { Error } {
+    if tr.sums.len() == 0 { fail Error.NoGradient }
+    tr.check()?
+    let sums = std.mem.take(mut tr.sums)
+    for k in 0..tr.params.len() { t.nodes[tr.params[k]].grad = std.mem.take(mut sums[k]) }
+    if tr.max_norm is .Some(limit) { tr.grad_norm = clip_grad_norm(mut t, tr.params.view_of(), limit) }
+    tr.opt.step(mut t, tr.params.view_of())?
+    tr.steps += 1
+    t.reset()
+}
+
+priv fn Trainer.check<O: Optimizer>(tr: Trainer<O>) fails { Error } {
+    if tr.max_norm is .Some(limit) {
+        // Written so that NaN fails too.
+        if !(limit >= 0.0f32) { fail Error.BadConfig }
+    }
+    tr.opt.check(tr.params.len())?
+}
+
+/// Scale the gradients of `params` by one factor so that their global norm is at most `limit`, and
+/// return the norm from before. The factor is PyTorch's: `limit / (norm + 1e-6)`, or 1 if that is
+/// larger.
+pub fn clip_grad_norm(mut t: Tape, params: [u64], limit: f32) -> f32 {
+    let squares: f64 = 0.0
+    for id in params { squares += sum_squares(t.nodes[id].grad.view_of()) }
+    let norm = squares.sqrt()
+    let factor = limit.to_f64() / (norm + 1e-6)
+    if factor >= 1.0 { return norm.to_f32() }
+    let f = factor.to_f32()
+    for id in params {
+        for g in mut t.nodes[id].grad { g *= f }
+    }
+    norm.to_f32()
+}
+
+/// The sum of squares in `f64`, where the square of any `f32` fits. Four running totals take a
+/// quarter of the time of one, where every addition waits for the last.
+priv fn sum_squares(xs: [f32]) -> f64 {
+    let sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let whole = (xs.len() / 4) * 4
+    let i: u64 = 0
+    while i < whole {
+        for k in 0..4u64 { sums[k] += xs[i + k].to_f64() * xs[i + k].to_f64() }
+        i += 4
+    }
+    while i < xs.len() {
+        sums[0] += xs[i].to_f64() * xs[i].to_f64()
+        i += 1
+    }
+    sums[0] + sums[1] + sums[2] + sums[3]
+}
+
+/// The learning rate of step `step`, counted from 0: `warmup` steps that climb in a straight line to
+/// `peak`, then half a cosine that reaches `floor` at step `total` and stays there.
+pub fn warmup_cosine(step: u64, warmup: u64, total: u64, peak: f32, floor: f32) -> f32 {
+    if step < warmup { return (peak.to_f64() * (step + 1).to_f64() / warmup.to_f64()).to_f32() }
+    let span = if total > warmup { total - warmup } else { 1 }
+    let done = std.num.min(step - warmup, span).to_f64() / span.to_f64()
+    let share = 0.5 * (1.0 + std.f64.cos(std.f64.PI * done))
+    (floor.to_f64() + (peak.to_f64() - floor.to_f64()) * share).to_f32()
+}
+
+/// `BTCK` and the layout's version, in the first eight bytes of a checkpoint.
+priv const CHECKPOINT_MAGIC: u64 = 0x0000_0001_4b43_5442
+
+/// What must match between a checkpoint and the model it is loaded into: every parameter's shape.
+priv fn Trainer.header<O: Optimizer>(tr: Trainer<O>, t: Tape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(CHECKPOINT_MAGIC)
+    out.push_u64_le(tr.params.len())
+    for id in tr.params {
+        out.push_u32_le(t.nodes[id].shape.len().to_u32())
+        for d in t.nodes[id].shape { out.push_u64_le(d) }
+    }
+    out
+}
+
+/// Everything a new process needs to go on with the same bits: the header, the number of steps, the
+/// parameters, the optimizer's state, and a CRC-32 of it all. Settings such as the learning rate are
+/// not in it. `std.sys.Fs.write` replaces a file in one go, so a crash cannot leave half of one.
+pub fn Trainer.to_bytes<O: Optimizer>(tr: Trainer<O>, t: Tape) -> Vec<u8> fails { Error } {
+    if tr.sums.len() > 0 { fail Error.PendingGradient }
+    let out = tr.header(t)
+    out.push_u64_le(tr.steps)
+    for id in tr.params { write_floats(mut out, t.value_of(id)) }
+    tr.opt.write_state(mut out)
+    out.push_u32_le(std.hash.crc32(out.view_of()))
+    out.into_vec()
+}
+
+/// Load what `to_bytes` wrote, for the same model and kind of optimizer. A file that is damaged or
+/// made for something else fails with `BadCheckpoint` and changes nothing.
+pub fn Trainer.load_bytes<O: Optimizer>(mut tr: Trainer<O>, mut t: Tape, bytes: [u8]) fails { Error } {
+    if tr.sums.len() > 0 { fail Error.PendingGradient }
+    let own = tr.header(t)
+    let head = own.len()
+    // This trainer's own checkpoint is as long as any it can load. Plain SGD, momentum and Adam keep
+    // different amounts of state, so this also refuses a file from another kind of optimizer.
+    if bytes.len() != tr.to_bytes(t)?.len() { fail Error.BadCheckpoint }
+    let body = bytes[0..bytes.len() - 4]
+    if std.bytes.load_u32_le(bytes, body.len()) != std.hash.crc32(body) { fail Error.BadCheckpoint }
+    if body[0..head] != own.view_of() { fail Error.BadCheckpoint }
+    let at = head
+    tr.steps = read_u64(body, mut at)
+    for id in tr.params { read_floats(body, mut at, mut t.nodes[id].value.view_of_mut()) }
+    tr.opt.read_state(body, mut at)
+}
+
+/// The next word of a checkpoint whose length was already checked, moving `at` past it.
+priv fn read_u64(bytes: [u8], mut at: u64) -> u64 {
+    let v = std.bytes.load_u64_le(bytes, at)
+    at += 8
+    v
+}
+
+priv fn read_floats(bytes: [u8], mut at: u64, mut out: [f32]) {
+    for x in mut out {
+        x = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+        at += 4
+    }
+}
+
+priv fn write_floats(mut out: std.bytes.Bytes, xs: [f32]) {
+    out.reserve(xs.len() * 4)
+    for x in xs { out.push_u32_le(x.to_bits()) }
+}
+
+/// `n_in * n_out` draws from `U(-1/sqrt(n_in), 1/sqrt(n_in))`, the range PyTorch's `nn.Linear`
+/// starts its weights in.
+pub fn init_fan_in_uniform(mut rng: std.rand.Rng, n_in: u64, n_out: u64) -> Vec<f32> {
+    let bound = 1.0f32 / n_in.to_f32().sqrt()
+    let out = Vec.with_capacity(n_in * n_out)
+    for _ in 0..n_in * n_out { out.push(rng.range_f32(-bound, bound)) }
+    out
+}
+
+/// `n_in * n_out` normal draws with deviation `gain / sqrt(n_in)`: PyTorch's `kaiming_normal_`, where
+/// a layer before a ReLU takes a gain of `sqrt(2)`.
+pub fn init_fan_in_normal(mut rng: std.rand.Rng, n_in: u64, n_out: u64, gain: f32) -> Vec<f32> {
+    init_normal_vec(mut rng, n_in * n_out, gain / n_in.to_f32().sqrt())
+}
+
+/// New parameters for `Tape.linear`: a `[n_in, n_out]` weight from `init_fan_in_uniform` and a zero
+/// bias.
+pub fn Tape.linear_params(mut t: Tape, mut rng: std.rand.Rng, n_in: u64, n_out: u64) -> (u64, u64) fails { Error } {
+    let w = t.param(init_fan_in_uniform(mut rng, n_in, n_out), [n_in, n_out])?
+    let b = t.param(Vec.filled(n_out, 0.0f32), [n_out])?
+    (w, b)
+}
+
+/// New parameters for `Tape.layer_norm`: a gain of ones and a shift of zeros.
+pub fn Tape.norm_params(mut t: Tape, n: u64) -> (u64, u64) fails { Error } {
+    let gain = t.param(Vec.filled(n, 1.0f32), [n])?
+    let shift = t.param(Vec.filled(n, 0.0f32), [n])?
+    (gain, shift)
+}

@@ -17,6 +17,14 @@ pub enum Error {
     BadTarget
     /// A required dimension is zero.
     ZeroDim
+    /// An optimizer setting is out of range, or its state was made for other parameters.
+    BadConfig
+    /// `Trainer.flush` was called with no gradient waiting.
+    NoGradient
+    /// A gradient is waiting for `Trainer.flush`, so a whole step or a checkpoint must not start.
+    PendingGradient
+    /// A checkpoint is damaged, or belongs to another model or kind of optimizer.
+    BadCheckpoint
 }
 
 /// A dense row-major tensor of `f32` values. `data.len()` equals the product of `shape`.

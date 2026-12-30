@@ -153,7 +153,7 @@ priv fn test_hits(
     correct
 }
 
-priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+priv fn train<O: torch.Optimizer>(cfg: Config, move opt: O) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
     let w1_src = load_floats(std.path.join(cfg.data, "init.bin"), 101_770u64)?
     // init.bin layout: w1 [128, 784], b1 [128], w2 [10, 128], b2 [10].
     let w1_raw = w1_src[0u64..100_352u64]
@@ -176,13 +176,7 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let b1 = tape.param(b1_data, [128])?
     let w2 = tape.param(w2_t, [128, 10])?
     let b2 = tape.param(b2_data, [10])?
-    let params = tape.params.clone()
-    let sgd = torch.SGD.new(cfg.lr)
-    if cfg.opt == "momentum" { sgd.momentum = 0.9f32 }
-    sgd.prepare(tape, params.view_of())
-    let adam = torch.Adam.new(cfg.lr)
-    if cfg.opt == "adamw" { adam.wd = 0.01f32 }
-    adam.prepare(tape, params.view_of())
+    let tr = torch.Trainer.new(opt, tape)?
     let batch = cfg.batch
     let total_batches = (train_n + batch - 1u64) / batch
     let nb = std.num.min(cfg.batches, total_batches)
@@ -200,15 +194,7 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
             let a = tape.relu(h)?
             let logits = tape.linear(a, w2, b2)?
             let loss = tape.cross_entropy(logits, tb.view_of())?
-            let lv = tape.value_of(loss)[0]
-            total += lv
-            tape.backward(loss)?
-            if cfg.opt == "sgd" || cfg.opt == "momentum" {
-                sgd.step(mut tape, params.view_of())
-            } else {
-                adam.step(mut tape, params.view_of())
-            }
-            tape.reset()
+            total += tr.step(mut tape, loss)?
         }
         let ms = (std.perf.now_ns() - t0) / 1_000_000u64
         let secs = ms.to_f32() / 1000.0f32
@@ -223,7 +209,12 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
     provide { std.sys.Host } {
         let cfg = parse_args(std.os.args().view_of())?
-        train(cfg)?
+        match cfg.opt {
+            "adam" => train(cfg, torch.Adam.new(cfg.lr))?,
+            "adamw" => train(cfg, torch.Adam { lr: cfg.lr, wd: 0.01f32 })?,
+            "momentum" => train(cfg, torch.SGD.with_momentum(cfg.lr, 0.9f32))?,
+            _ => train(cfg, torch.SGD.new(cfg.lr))?,
+        }
     }
     0
 }

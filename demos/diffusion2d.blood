@@ -162,9 +162,7 @@ pub fn run(steps: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, to
     std.sys.Stdio.write_out("data_std: ${ds_x} ${ds_y}\n")?
 
     let lm = Model.new()?
-    let opt = torch.Adam.new(LR)
-    opt.wd = 0.0f32
-    opt.prepare(lm.tape, lm.params.view_of())
+    let tr = torch.Trainer.new(torch.Adam.new(LR), lm.tape)?
     let last_loss: f32 = 0.0f32
     let t_train = std.perf.now_ns()
     for s in 0..steps {
@@ -175,14 +173,10 @@ pub fn run(steps: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, to
         let noise = torch.noise_of(s, N * D)
         let inp = build_input(t, a, b, x0.view_of(), noise.view_of())
         let loss_id = forward_loss(mut lm, inp.view_of(), noise.view_of())?
-        let lv = lm.tape.value_of(loss_id)[0]
-        last_loss = lv
+        last_loss = tr.step(mut lm.tape, loss_id)?
         if should_print(s, steps) {
-            std.sys.Stdio.write_out("loss: ${lv}\n")?
+            std.sys.Stdio.write_out("loss: ${last_loss}\n")?
         }
-        lm.tape.backward(loss_id)?
-        opt.step(mut lm.tape, lm.params.view_of())
-        lm.tape.reset()
     }
     let train_ms = (std.perf.now_ns() - t_train) / 1_000_000u64
     std.sys.Stdio.write_out("final_loss: ${last_loss}\n")?

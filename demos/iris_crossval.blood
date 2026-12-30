@@ -172,15 +172,12 @@ priv fn fold_accuracy(mut tape: torch.Tape, x: [f32], y: [u64], folds: [u64], fo
     }
     let w = tape.param(Vec.filled(DIM * CLASSES, 0.0f32), [DIM, CLASSES])?
     let b = tape.param(Vec.filled(CLASSES, 0.0f32), [CLASSES])?
-    let params: Vec<u64> = [w, b]
-    let sgd = torch.SGD.new(0.5f32)
+    let tr = torch.Trainer.new(torch.SGD.new(0.5f32), tape)?
     for _ in 0..60u64 {
         let xid = tape.leaf(xt.clone(), [train_n, DIM])?
         let logits = tape.linear(xid, w, b)?
         let loss = tape.cross_entropy(logits, yt.view_of())?
-        tape.backward(loss)?
-        sgd.step(mut tape, params.view_of())
-        tape.reset()
+        let _ = tr.step(mut tape, loss)?
     }
     // Evaluate on the test rows.
     let xid = tape.leaf(xs.clone(), [test_n, DIM])?

@@ -53,188 +53,50 @@ priv fn standardise(mut xs: Vec<f32>, rows: u64, cols: u64) {
     }
 }
 
-priv fn softmax_row(vals: [f32]) -> Vec<f32> {
-    let out = Vec.with_capacity(vals.len())
-    let mx = vals[0]
-    for v in vals {
-        if v > mx { mx = v }
-    }
-    let sum: f32 = 0.0f32
-    for v in vals {
-        let e = std.f32.exp(v - mx)
-        out.push(e)
-        sum += e
-    }
-    let inv = 1.0f32 / sum
-    let ov = out.view_of_mut()
-    for elem in mut ov { elem *= inv }
-    out
+/// The logits and the loss node for all 150 rows.
+priv fn forward(mut tape: torch.Tape, xs: [f32], ys: [u64]) -> (u64, u64) fails { torch.Error } {
+    let p = tape.params.clone()
+    let x = tape.leaf(xs.to_vec(), [N, IN_DIM])?
+    let z = tape.linear(x, p[0], p[1])?
+    let h = tape.relu(z)?
+    let logits = tape.linear(h, p[2], p[3])?
+    (logits, tape.cross_entropy(logits, ys)?)
 }
 
-priv fn forward(hidden_out: [f32], w2: [f32], b2: [f32]) -> Vec<f32> {
-    let logits = Vec.filled(N * CLASSES, 0.0f32)
-    let lv = logits.view_of_mut()
-    for r in 0..N {
-        for c in 0..CLASSES {
-            let acc: f32 = b2[c]
-            for h in 0..HIDDEN { acc += hidden_out[r * HIDDEN + h] * w2[h * CLASSES + c] }
-            lv[r * CLASSES + c] = acc
-        }
+/// A `[rows, cols]` weight of `cell` values and a zero bias.
+priv fn add_layer(mut tape: torch.Tape, rows: u64, cols: u64) fails { torch.Error } {
+    let w = Vec.with_capacity(rows * cols)
+    for i in 0..rows {
+        for j in 0..cols { w.push(cell(i, j)) }
     }
-    logits
+    let _ = tape.param(w, [rows, cols])?
+    let _ = tape.param(Vec.filled(cols, 0.0f32), [cols])?
 }
 
-priv fn loss_of(logits: [f32], labels: [u64]) -> f32 {
-    let total: f32 = 0.0f32
-    for r in 0..N {
-        let row = logits[r * CLASSES .. (r + 1u64) * CLASSES]
-        let mx = row[0]
-        for v in row {
-            if v > mx { mx = v }
-        }
-        let sum: f32 = 0.0f32
-        for v in row { sum += std.f32.exp(v - mx) }
-        let logp = (row[labels[r]] - mx) - std.f32.ln(sum)
-        total += -logp
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let (xs, ys) = load_iris()?
+    standardise(mut xs, N, IN_DIM)
+    let tape = torch.Tape.new()
+    add_layer(mut tape, IN_DIM, HIDDEN)?
+    add_layer(mut tape, HIDDEN, CLASSES)?
+    let tr = torch.Trainer.new(torch.SGD.new(0.5f32), tape)?
+    let loss_before: f32 = 0.0f32
+    for step in 0..400u64 {
+        let (_, loss) = forward(mut tape, xs.view_of(), ys.view_of())?
+        let value = tr.step(mut tape, loss)?
+        if step == 0 { loss_before = value }
     }
-    total / N.to_f32()
-}
-
-priv fn load_state(xs: [f32], labels: [u64], w1: [f32], b1: [f32], w2: [f32], b2: [f32]) -> Vec<f32> {
-    // returns logits [N, 3]
-    let z1 = Vec.filled(N * HIDDEN, 0.0f32)
-    let zv = z1.view_of_mut()
-    for r in 0..N {
-        for h in 0..HIDDEN {
-            let acc: f32 = b1[h]
-            for j in 0..IN_DIM { acc += xs[r * IN_DIM + j] * w1[j * HIDDEN + h] }
-            zv[r * HIDDEN + h] = acc
-        }
-    }
-    let h = Vec.filled(N * HIDDEN, 0.0f32)
-    let hv = h.view_of_mut()
-    for i in 0..N * HIDDEN { hv[i] = if zv[i] > 0.0f32 { zv[i] } else { 0.0f32 } }
-    forward(hv, w2, b2)
-}
-
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let (xs0, ys) = load_iris()?
-    standardise(mut xs0, N, IN_DIM)
-    let xs = xs0.view_of()
-    let ys_v = ys.view_of()
-    let w1 = Vec.filled(IN_DIM * HIDDEN, 0.0f32)
-    for i in 0..IN_DIM {
-        for j in 0..HIDDEN {
-            let w1v = w1.view_of_mut()
-            w1v[i * HIDDEN + j] = cell(i, j)
-        }
-    }
-    let b1 = Vec.filled(HIDDEN, 0.0f32)
-    let w2 = Vec.filled(HIDDEN * CLASSES, 0.0f32)
-    for i in 0..HIDDEN {
-        for j in 0..CLASSES {
-            let w2v = w2.view_of_mut()
-            w2v[i * CLASSES + j] = cell(i, j)
-        }
-    }
-    let b2 = Vec.filled(CLASSES, 0.0f32)
-
-    let initial_logits = load_state(xs, ys_v, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
-    let loss_before = loss_of(initial_logits.view_of(), ys_v)
-    let lr = 0.5f32
-    for _ in 0..400u64 {
-        // forward
-        let z1 = Vec.filled(N * HIDDEN, 0.0f32)
-        let zv = z1.view_of_mut()
-        for r in 0..N {
-            for h in 0..HIDDEN {
-                let acc: f32 = b1[h]
-                for j in 0..IN_DIM { acc += xs[r * IN_DIM + j] * w1[j * HIDDEN + h] }
-                zv[r * HIDDEN + h] = acc
-            }
-        }
-        let h = Vec.filled(N * HIDDEN, 0.0f32)
-        let hv = h.view_of_mut()
-        for i in 0..N * HIDDEN { hv[i] = if zv[i] > 0.0f32 { zv[i] } else { 0.0f32 } }
-        let logits = forward(hv, w2.view_of(), b2.view_of())
-        let lv = logits.view_of()
-        // dlogits = (softmax - onehot) / N
-        let dlogits = Vec.filled(N * CLASSES, 0.0f32)
-        let dlv = dlogits.view_of_mut()
-        let inv_n = 1.0f32 / N.to_f32()
-        for r in 0..N {
-            let probs = softmax_row(lv[r * CLASSES .. (r + 1u64) * CLASSES])
-            for c in 0..CLASSES {
-                let one: f32 = if c == ys_v[r] { 1.0f32 } else { 0.0f32 }
-                dlv[r * CLASSES + c] = (probs.view_of()[c] - one) * inv_n
-            }
-        }
-        // dW2 = h^T dlogits, db2 = colsum dlogits, dh = dlogits W2^T
-        let dw2 = Vec.filled(HIDDEN * CLASSES, 0.0f32)
-        let dw2v = dw2.view_of_mut()
-        let db2 = Vec.filled(CLASSES, 0.0f32)
-        let db2v = db2.view_of_mut()
-        for hh in 0..HIDDEN {
-            for c in 0..CLASSES {
-                let acc: f32 = 0.0f32
-                for r in 0..N { acc += hv[r * HIDDEN + hh] * dlv[r * CLASSES + c] }
-                dw2v[hh * CLASSES + c] = acc
-            }
-        }
-        for r in 0..N {
-            for c in 0..CLASSES { db2v[c] += dlv[r * CLASSES + c] }
-        }
-        let dh = Vec.filled(N * HIDDEN, 0.0f32)
-        let dhv = dh.view_of_mut()
-        for r in 0..N {
-            for hh in 0..HIDDEN {
-                let acc: f32 = 0.0f32
-                for c in 0..CLASSES { acc += dlv[r * CLASSES + c] * w2.view_of()[hh * CLASSES + c] }
-                dhv[r * HIDDEN + hh] = acc
-            }
-        }
-        let dz = Vec.filled(N * HIDDEN, 0.0f32)
-        let dzv = dz.view_of_mut()
-        for i in 0..N * HIDDEN { dzv[i] = if zv[i] > 0.0f32 { dhv[i] } else { 0.0f32 } }
-        // dW1 = x^T dz, db1 = colsum dz
-        let dw1 = Vec.filled(IN_DIM * HIDDEN, 0.0f32)
-        let dw1v = dw1.view_of_mut()
-        for j in 0..IN_DIM {
-            for hh in 0..HIDDEN {
-                let acc: f32 = 0.0f32
-                for r in 0..N { acc += xs[r * IN_DIM + j] * dzv[r * HIDDEN + hh] }
-                dw1v[j * HIDDEN + hh] = acc
-            }
-        }
-        let db1 = Vec.filled(HIDDEN, 0.0f32)
-        let db1v = db1.view_of_mut()
-        for r in 0..N {
-            for hh in 0..HIDDEN { db1v[hh] += dzv[r * HIDDEN + hh] }
-        }
-        let w1m = w1.view_of_mut()
-        for i in 0..w1m.len() { w1m[i] -= lr * dw1v[i] }
-        let b1m = b1.view_of_mut()
-        for i in 0..b1m.len() { b1m[i] -= lr * db1v[i] }
-        let w2m = w2.view_of_mut()
-        for i in 0..w2m.len() { w2m[i] -= lr * dw2v[i] }
-        let b2m = b2.view_of_mut()
-        for i in 0..b2m.len() { b2m[i] -= lr * db2v[i] }
-    }
-    let final_logits = load_state(xs, ys_v, w1.view_of(), b1.view_of(), w2.view_of(), b2.view_of())
-    let loss_after = loss_of(final_logits.view_of(), ys_v)
-    let flv = final_logits.view_of()
+    let (logits, loss) = forward(mut tape, xs.view_of(), ys.view_of())?
+    let loss_after = tape.value_of(loss)[0]
+    let lv = tape.value_of(logits)
     let correct: u64 = 0
     for r in 0..N {
+        let row = lv[r * CLASSES..(r + 1) * CLASSES]
         let best: u64 = 0
-        let bestv = flv[r * CLASSES]
         for c in 1..CLASSES {
-            let v = flv[r * CLASSES + c]
-            if v > bestv {
-                bestv = v
-                best = c
-            }
+            if row[c] > row[best] { best = c }
         }
-        if best == ys_v[r] { correct += 1 }
+        if best == ys[r] { correct += 1 }
     }
     let acc = correct.to_f32() / N.to_f32()
     std.sys.Stdio.write_out("loss before: ${loss_before}\n")?
@@ -243,7 +105,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, 
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
     provide { std.sys.Host } {
         run()?
     }
