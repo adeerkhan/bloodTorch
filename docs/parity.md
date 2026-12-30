@@ -20,7 +20,7 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 |---|---|---|---|
 | F1 | Matmul was scalar below 16 columns or 4 rows | `done` | 64x128x10: 38.9 to 3.7 us; 1x1024x1024: 3846 to 101 us (one thread) |
 | F2 | Adam slowed down over 30x once moments went subnormal | `done` | MNIST epochs 2-6: 715 to 507 ms (all threads) |
-| F3 | SGD with momentum slows down the same way, and its loop is scalar | `todo` | about 0.1 ms to 5 ms or more per step, 100,352 weights |
+| F3 | SGD with momentum slowed down the same way, and its loop was scalar | `done` | 100,352 weights, one thread: 172 to 24 us per step; after 1,000 steps without gradient 8,646 to 21 us; same bits otherwise |
 | F4 | `Tensor.sum` and `Tensor.mean` add in one running `f32` | `todo` | the method, emulated in NumPy, gives 1,087,937 for ten million 0.1s |
 | F5 | Softmax and cross-entropy are scalar, in three copies | `todo` | 64x65: 0.0347 and 0.0295 ms; PyTorch 0.0072 and 0.0078 (one thread) |
 | F6 | Few rows times a very large matrix | `todo` | 4x1024x1024: 678 us; PyTorch 146 (one thread) |

@@ -105,6 +105,64 @@ test "both Adam updates drop only moments below the limits and keep NaN" {
     for x in tape.value_of(w) { assert x != x }
 }
 
+test "SGD gives the bits of the plain formula and its velocity settles at zero" {
+    // 11 weights: eight in the SIMD loop and three in the scalar tail.
+    let n: u64 = 11
+    for momentum in [0.0f32, 0.9f32] {
+        let rng = std.rand.seeded(11)
+        let tape = torch.Tape.new()
+        let want = torch.init_normal_vec(mut rng, n, 1.0f32)
+        let w = tape.param(want.clone(), [n])?
+        let params: Vec<u64> = [w]
+        let opt = torch.SGD.with_momentum(0.05f32, momentum)
+        opt.prepare(tape, params.view_of())
+        let v = Vec.filled(n, 0.0f32)
+        for s in 0..1100 {
+            let grad = if s < 20 { torch.init_normal_vec(mut rng, n, 0.3f32) } else { Vec.filled(n, 0.0f32) }
+            tape.nodes[w].grad = grad.clone()
+            opt.step(mut tape, params.view_of())
+            for j in 0..n {
+                v[j] = momentum * v[j] + grad[j]
+                want[j] = want[j] - 0.05f32 * v[j]
+                assert tape.value_of(w)[j].to_bits() == want[j].to_bits()
+            }
+        }
+        if momentum != 0.0f32 {
+            for j in 0..n {
+                assert v[j] != 0.0f32
+                assert opt.velocity[0][j] == 0.0f32
+            }
+        }
+    }
+}
+
+/// Velocity before a step without gradient, and whether it must survive momentum 0.9.
+priv const VELOCITY_CASES: [(f32, bool); 5] = [
+    (2e-30f32, true),
+    (-2e-30f32, true),
+    (1e-30f32, false),
+    (-1e-30f32, false),
+    (1e-40f32, false),
+]
+
+test "SGD drops only a velocity below the limit and keeps NaN" {
+    let n: u64 = 11
+    let tape = torch.Tape.new()
+    let w = tape.param(Vec.filled(n, 1.0f32), [n])?
+    let params: Vec<u64> = [w]
+    let opt = torch.SGD.with_momentum(0.05f32, 0.9f32)
+    for (v, keep) in VELOCITY_CASES {
+        opt.prepare(tape, params.view_of())
+        opt.velocity[0] = Vec.filled(n, v)
+        tape.nodes[w].grad = Vec.filled(n, 0.0f32)
+        opt.step(mut tape, params.view_of())
+        for j in 0..n { assert (opt.velocity[0][j] != 0.0f32) == keep }
+    }
+    tape.nodes[w].grad = Vec.filled(n, std.f32.from_bits(0x7fc00000u32))
+    opt.step(mut tape, params.view_of())
+    for x in tape.value_of(w) { assert x != x }
+}
+
 test "a tiny MLP learns a two-cluster task with Adam" {
     let tape = torch.Tape.new()
     let rng = std.rand.seeded(7)

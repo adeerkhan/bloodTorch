@@ -134,22 +134,58 @@ pub fn SGD.prepare(mut opt: SGD, t: Tape, params: [u64]) {
     }
 }
 
+/// One SGD update over the parameter leaves in `params`. A velocity smaller than `ADAM_M_MIN` is
+/// stored as zero, for the reason given there.
 pub fn SGD.step(mut opt: SGD, mut t: Tape, params: [u64]) {
     for k in 0..params.len() {
         let pid = params[k]
-        let n = t.nodes[pid].value.len()
-        let j: u64 = 0
-        while j < n {
-            let g = t.nodes[pid].grad[j]
-            let cur = t.nodes[pid].value[j]
-            if opt.momentum == 0.0f32 {
-                t.nodes[pid].value[j] = cur - opt.lr * g
-            } else {
-                let v = opt.momentum * opt.velocity[k][j] + g
-                opt.velocity[k][j] = v
-                t.nodes[pid].value[j] = cur - opt.lr * v
-            }
-            j += 1
+        let g = t.nodes[pid].grad.view_of()
+        let cur = t.nodes[pid].value.view_of_mut()
+        if opt.momentum == 0.0f32 {
+            sub_scaled(mut cur, g, opt.lr)
+        } else {
+            let v = opt.velocity[k].view_of_mut()
+            decay_and_add(mut v, g, opt.momentum)
+            sub_scaled(mut cur, v, opt.lr)
         }
+    }
+}
+
+/// `v = momentum * v + g`, dropping results closer to zero than `ADAM_M_MIN`.
+priv fn decay_and_add(mut v: [f32], g: [f32], momentum: f32)
+    requires g.len() == v.len() {
+    let n = v.len()
+    let w = (n / 8) * 8
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let limit = std.simd.f32x8.splat(ADAM_M_MIN)
+    let mu = std.simd.f32x8.splat(momentum)
+    let j: u64 = 0
+    while j < w {
+        let next = mu * std.simd.f32x8.load_slice(v, j) + std.simd.f32x8.load_slice(g, j)
+        next = std.simd.f32x8.select(std.simd.f32x8.abs(next) < limit, zero, next)
+        next.store_slice(mut v, j)
+        j += 8
+    }
+    while j < n {
+        v[j] = zero_below(momentum * v[j] + g[j], ADAM_M_MIN)
+        j += 1
+    }
+}
+
+/// `x -= scale * d`.
+priv fn sub_scaled(mut x: [f32], d: [f32], scale: f32)
+    requires d.len() == x.len() {
+    let n = x.len()
+    let w = (n / 8) * 8
+    let s = std.simd.f32x8.splat(scale)
+    let j: u64 = 0
+    while j < w {
+        let next = std.simd.f32x8.load_slice(x, j) - s * std.simd.f32x8.load_slice(d, j)
+        next.store_slice(mut x, j)
+        j += 8
+    }
+    while j < n {
+        x[j] = x[j] - scale * d[j]
+        j += 1
     }
 }
