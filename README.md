@@ -45,7 +45,7 @@ different set of trade-offs from the Python + C++/CUDA stack:
   matching or beating PyTorch's default threaded CPU matmul in paired runs.
 - **Transparent kernels, fast inner loop.** The Tape/tensor core is ~2.3k lines of
   Blood including the Llama twin and random/schedule helpers; `blood check` and
-  `blood test` run in about a second warm; 31 tests include finite-difference
+  `blood test` run in about a second warm; 33 tests include finite-difference
   gradient checks for every op, parallel-backward parity, CUDA kernel checks and a
   GPU-vs-CPU MLP step check.
 - **It reaches the metal directly.** Blood's `extern service` FFI binds the CUDA
@@ -77,7 +77,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 31 tests (20 torch + 9 cuda + 2 cuda_demo)
+blood test                                         # 33 tests (22 torch + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -365,7 +365,8 @@ one process leaves OpenMP pools spinning on this machine):
 | Adam step, 100,352 params | 0.049 ms | 0.263 ms | 0.169 ms |
 
 What the kernels do: `f32x8` FMA matmul with a 4×16 register tile, `a` row slices,
-B packed into contiguous 16-column panels, and `jt`-outer loop order; matmul is
+B packed into contiguous 16-column panels (the last one zero-padded, so narrow and ragged
+shapes stay on the SIMD path), and `jt`-outer loop order; fewer than 4 rows skip packing; matmul is
 split across `PoolTasks` row chunks for the parallel path.
 
 ## Status and next
@@ -376,7 +377,7 @@ Embedding, Transpose, RowBias, Attention for any seq_len), Adam/AdamW/SGD+moment
 MNIST/MLP/tiny-Llama/flow-2d/char-LM/diffusion-digits/diffusion-2d/classical/
 looped-transformer demos, BendTorch and Bend-lab twins passing, CUDA driver API +
 NVRTC + cuBLAS + DeviceTensor + streams + double-buffered `matmul64v` + full GPU
-MNIST training from Blood, benchmarks and report generator, 31 tests, clean lint.
+MNIST training from Blood, benchmarks and report generator, 33 tests, clean lint.
 
 Next tracks:
 1. **Kernel quality**: our packed `matmul_f32_packed` inner loop is now branch-free

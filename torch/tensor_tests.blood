@@ -102,6 +102,63 @@ test "matmul_par matches matmul" {
     }
 }
 
+/// `n` values in `[-1, 1)` with no repeating pattern, so a swapped row or column shows.
+priv fn noise_vec(seed: u64, n: u64) -> Vec<f32> {
+    let r = std.rand.seeded(seed)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.range_f32(-1.0f32, 1.0f32)) }
+    out
+}
+
+/// The definition every matmul path must reproduce to the bit: one fused multiply-add per `p`.
+priv fn matmul_ref(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            let acc: f32 = 0.0
+            for p in 0..k { acc = std.f32.fma(a[i * k + p], b[p * n + j], acc) }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+test "matmul is bit-exact on every leftover row and column count" {
+    // One reused buffer, largest shapes first, so stale panel values would show as wrong bits.
+    let scratch: Vec<f32> = []
+    for n in [33u64, 31, 17, 16, 15, 10, 9, 8, 7, 1] {
+        for k in [17u64, 5, 4, 3, 1] {
+            for m in [9u64, 8, 7, 6, 5, 4, 3, 2, 1] {
+                let a = noise_vec(m * 100 + k, m * k)
+                let b = noise_vec(n * 100 + k + 7, k * n)
+                let want = matmul_ref(a.view_of(), b.view_of(), m, k, n)
+                let got = Vec.filled(m * n, 7.0f32)
+                torch.matmul_f32_scratch(a.view_of(), b.view_of(), mut got.view_of_mut(), m, k, n, mut scratch)
+                assert got == want
+                let fresh = Vec.filled(m * n, 7.0f32)
+                torch.matmul_f32(a.view_of(), b.view_of(), mut fresh.view_of_mut(), m, k, n)
+                assert fresh == want
+            }
+        }
+    }
+}
+
+test "matmul_par gives the same bits as matmul for every chunk size" {
+    let k: u64 = 9
+    for (m, n) in [(1u64, 40u64), (3, 10), (7, 10), (10, 23), (13, 16)] {
+        let a = noise_vec(m, m * k)
+        let b = noise_vec(n, k * n)
+        let want = matmul_ref(a.view_of(), b.view_of(), m, k, n)
+        for chunk in 1..m + 2 {
+            let got = Vec.filled(m * n, 7.0f32)
+            provide { std.tasks.PoolTasks } {
+                torch.matmul_f32_par(a.view_of(), b.view_of(), mut got.view_of_mut(), m, k, n, chunk)
+            }
+            assert got == want
+        }
+    }
+}
+
 test "transpose and matmul_bt" {
     let a = torch.Tensor.from_data([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], [2, 3])?
     let t = a.transpose()?

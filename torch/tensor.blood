@@ -208,40 +208,32 @@ pub fn dot_f32(x: [f32], y: [f32]) -> f32 {
     s
 }
 
-/// Pack `b[k, n]` into contiguous 16-column panels `[n / 16][k][16]`.
+/// Rows below which `matmul` reads `b` in place: packing `b` costs more than it saves when
+/// only a few rows reuse the panels.
+priv const DIRECT_ROWS: u64 = 4
+
+/// Length of the packed form of `b[k, n]`: `ceil(n / 16)` panels of `k` rows by 16 columns.
 @overflow(wrap)
+pub fn packed_len(k: u64, n: u64) -> u64 { (n + 15u64) / 16u64 * k * 16u64 }
+
+/// Pack `b[k, n]` into contiguous 16-column panels `[ceil(n / 16)][k][16]`. The last panel is
+/// padded with zeros when `n` is not a multiple of 16.
 pub fn pack_b_panels(b: [f32], k: u64, n: u64) -> Vec<f32>
     requires b.len() == k * n {
-    let full_tiles = n / 16u64
-    let packed = Vec.filled(full_tiles * k * 16u64, 0.0f32)
-    let pv = packed.view_of_mut()
-    for jt in 0..full_tiles {
-        let j = jt * 16u64
-        let base = jt * k * 16u64
-        for p in 0..k {
-            let src = p * n + j
-            let dst = base + p * 16u64
-            let v0 = std.simd.f32x8.load_slice(b, src)
-            let v1 = std.simd.f32x8.load_slice(b, src + 8)
-            std.simd.f32x8.store_slice(v0, mut pv, dst)
-            std.simd.f32x8.store_slice(v1, mut pv, dst + 8)
-        }
-    }
+    let packed: Vec<f32> = []
+    pack_b_panels_into(b, k, n, mut packed)
     packed
 }
 
-/// Pack `b[k, n]` into `out` (reusing its storage when the size matches), so repeated
-/// calls do not allocate.
+/// Pack `b[k, n]` into `out` (reusing its storage when it is large enough), so repeated
+/// calls do not allocate. See [[pack_b_panels]] for the layout.
 @overflow(wrap)
 pub fn pack_b_panels_into(b: [f32], k: u64, n: u64, mut out: Vec<f32>)
     requires b.len() == k * n {
-    let full_tiles = n / 16u64
-    let need = full_tiles * k * 16u64
-    if out.len() < need {
-        out.reserve(need - out.len())
-        while out.len() < need { out.push(0.0f32) }
-    }
+    let need = packed_len(k, n)
+    if out.len() < need { out = Vec.filled(need, 0.0f32) }
     let pv = out.view_of_mut()
+    let full_tiles = n / 16u64
     for jt in 0..full_tiles {
         let j = jt * 16u64
         let base = jt * k * 16u64
@@ -254,32 +246,56 @@ pub fn pack_b_panels_into(b: [f32], k: u64, n: u64, mut out: Vec<f32>)
             std.simd.f32x8.store_slice(v1, mut pv, dst + 8)
         }
     }
+    let rest = n % 16u64
+    if rest > 0 {
+        let j = full_tiles * 16u64
+        let base = full_tiles * k * 16u64
+        for p in 0..k {
+            // Padding never reaches `c`, but leftovers in a reused buffer could be slow subnormals.
+            for q in 0..16u64 {
+                pv[base + p * 16u64 + q] = if q < rest { b[p * n + j + q] } else { 0.0f32 }
+            }
+        }
+    }
 }
 
-/// Multiply using pre-packed 16-column panels of `b` (see [[pack_b_panels]]); `b` is
-/// still read for the columns past the last full 16-wide tile.
+/// Store the first `cols` of 16 lanes at `c[at..]`.
+@inline(always)
 @overflow(wrap)
-pub fn matmul_f32_packed(
-    a: [f32],
-    b: [f32],
-    packed: [f32],
-    mut c: [f32],
-    m: u64,
-    k: u64,
-    n: u64,
-) requires a.len() == m * k && b.len() == k * n && c.len() == m * n &&
-    packed.len() >= (n / 16u64) * k * 16u64 {
-    for idx in 0..m * n { c[idx] = 0.0f32 }
-    let full_tiles = n / 16u64
-    for jt in 0..full_tiles {
+priv fn store_tile_row(lo: simd<f32, 8>, hi: simd<f32, 8>, mut c: [f32], at: u64, cols: u64) {
+    if cols == 16u64 {
+        std.simd.f32x8.store_slice(lo, mut c, at)
+        std.simd.f32x8.store_slice(hi, mut c, at + 8)
+    } else {
+        let tmp: [f32; 16] = [0.0f32; 16]
+        std.simd.f32x8.store_slice(lo, mut tmp, 0)
+        std.simd.f32x8.store_slice(hi, mut tmp, 8)
+        for q in 0..cols { c[at + q] = tmp[q] }
+    }
+}
+
+/// Multiply using pre-packed 16-column panels of `b` (see [[pack_b_panels]]).
+///
+/// One 4x16 kernel covers every shape: a short last panel is zero-padded and only its real
+/// columns are stored, and a short last row block repeats its last row and stores each row once.
+/// Every element is the same chain of fused multiply-adds over `k`, so a row's bits do not
+/// depend on how rows are split into blocks or chunks.
+@overflow(wrap)
+pub fn matmul_f32_packed(a: [f32], packed: [f32], mut c: [f32], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && c.len() == m * n && packed.len() >= packed_len(k, n) {
+    let tiles = (n + 15u64) / 16u64
+    for jt in 0..tiles {
         let j = jt * 16u64
+        let cols = if n - j < 16u64 { n - j } else { 16u64 }
         let panel = packed[jt * k * 16u64 .. (jt + 1u64) * k * 16u64]
         let i: u64 = 0
-        while m - i >= 4 {
-            let o0 = (i + 0) * k
-            let o1 = (i + 1) * k
-            let o2 = (i + 2) * k
-            let o3 = (i + 3) * k
+        while i < m {
+            let live = if m - i < 4u64 { m - i } else { 4u64 }
+            let last = i + live - 1u64
+            let o0 = i * k
+            let o1 = (if live > 1u64 { i + 1u64 } else { last }) * k
+            let o2 = (if live > 2u64 { i + 2u64 } else { last }) * k
+            let o3 = last * k
             let a0s = a[o0 .. o0 + k]
             let a1s = a[o1 .. o1 + k]
             let a2s = a[o2 .. o2 + k]
@@ -313,52 +329,83 @@ pub fn matmul_f32_packed(
                 p += 1
                 off += 16
             }
-            std.simd.f32x8.store_slice(acc00, mut c, (i + 0) * n + j)
-            std.simd.f32x8.store_slice(acc01, mut c, (i + 0) * n + j + 8)
-            std.simd.f32x8.store_slice(acc10, mut c, (i + 1) * n + j)
-            std.simd.f32x8.store_slice(acc11, mut c, (i + 1) * n + j + 8)
-            std.simd.f32x8.store_slice(acc20, mut c, (i + 2) * n + j)
-            std.simd.f32x8.store_slice(acc21, mut c, (i + 2) * n + j + 8)
-            std.simd.f32x8.store_slice(acc30, mut c, (i + 3) * n + j)
-            std.simd.f32x8.store_slice(acc31, mut c, (i + 3) * n + j + 8)
+            store_tile_row(acc00, acc01, mut c, i * n + j, cols)
+            if live > 1u64 { store_tile_row(acc10, acc11, mut c, (i + 1u64) * n + j, cols) }
+            if live > 2u64 { store_tile_row(acc20, acc21, mut c, (i + 2u64) * n + j, cols) }
+            if live > 3u64 { store_tile_row(acc30, acc31, mut c, (i + 3u64) * n + j, cols) }
             i += 4
-        }
-    }
-    // Remaining columns for the full row tiles.
-    let full_cols = full_tiles * 16u64
-    let i_full = m - (m % 4u64)
-    for ii in 0..i_full {
-        for j in full_cols..n {
-            let p: u64 = 0
-            let acc: f32 = 0.0
-            while p < k {
-                acc += a[ii * k + p] * b[p * n + j]
-                p += 1
-            }
-            c[ii * n + j] = acc
-        }
-    }
-    // Remaining rows across every column.
-    for ii in i_full..m {
-        let j: u64 = 0
-        while j < n {
-            let p: u64 = 0
-            let acc: f32 = 0.0
-            while p < k {
-                acc += a[ii * k + p] * b[p * n + j]
-                p += 1
-            }
-            c[ii * n + j] = acc
-            j += 1
         }
     }
 }
 
-/// `c[m, n] = a[m, k] * b[k, n]`, row-major: packs `b` and runs [[matmul_f32_packed]].
+/// `cr[n] = ar[k] * b[k, n]` without packing: accumulates scaled rows of `b`, four at a time.
+@overflow(wrap)
+priv fn row_times_matrix(ar: [f32], b: [f32], mut cr: [f32], k: u64, n: u64)
+    requires ar.len() == k && b.len() == k * n && cr.len() == n {
+    let w = n / 8u64 * 8u64
+    for j in 0..n { cr[j] = 0.0f32 }
+    let p: u64 = 0
+    while k - p >= 4 {
+        let b0 = b[p * n .. p * n + n]
+        let b1 = b[(p + 1u64) * n .. (p + 1u64) * n + n]
+        let b2 = b[(p + 2u64) * n .. (p + 2u64) * n + n]
+        let b3 = b[(p + 3u64) * n .. (p + 3u64) * n + n]
+        let v0 = std.simd.f32x8.splat(ar[p])
+        let v1 = std.simd.f32x8.splat(ar[p + 1u64])
+        let v2 = std.simd.f32x8.splat(ar[p + 2u64])
+        let v3 = std.simd.f32x8.splat(ar[p + 3u64])
+        let j: u64 = 0
+        while j < w {
+            let acc = std.simd.f32x8.load_slice(cr, j)
+            acc = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(b0, j), acc)
+            acc = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(b1, j), acc)
+            acc = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(b2, j), acc)
+            acc = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(b3, j), acc)
+            std.simd.f32x8.store_slice(acc, mut cr, j)
+            j += 8
+        }
+        while j < n {
+            let acc = std.f32.fma(ar[p], b0[j], cr[j])
+            acc = std.f32.fma(ar[p + 1u64], b1[j], acc)
+            acc = std.f32.fma(ar[p + 2u64], b2[j], acc)
+            cr[j] = std.f32.fma(ar[p + 3u64], b3[j], acc)
+            j += 1
+        }
+        p += 4
+    }
+    while p < k {
+        let br = b[p * n .. p * n + n]
+        let v = std.simd.f32x8.splat(ar[p])
+        let j: u64 = 0
+        while j < w {
+            let acc = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(br, j), std.simd.f32x8.load_slice(cr, j))
+            std.simd.f32x8.store_slice(acc, mut cr, j)
+            j += 8
+        }
+        while j < n {
+            cr[j] = std.f32.fma(ar[p], br[j], cr[j])
+            j += 1
+        }
+        p += 1
+    }
+}
+
+/// Multiply reading `b` in place. Gives the same bits as [[matmul_f32_packed]]; faster when `m`
+/// is very small.
+@overflow(wrap)
+priv fn matmul_f32_direct(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    for i in 0..m {
+        row_times_matrix(a[i * k .. i * k + k], b, mut c[i * n .. i * n + n], k, n)
+    }
+}
+
+/// `c[m, n] = a[m, k] * b[k, n]`, row-major: packs `b` and runs [[matmul_f32_packed]], or reads
+/// `b` in place when `m` is very small.
 pub fn matmul_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64)
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
-    let packed = pack_b_panels(b, k, n)
-    matmul_f32_packed(a, b, packed.view_of(), mut c, m, k, n)
+    let packed: Vec<f32> = []
+    matmul_f32_scratch(a, b, mut c, m, k, n, mut packed)
 }
 
 /// `c[m, n] = a[m, k] * b[n, k]^T`: rows of `a` dotted with rows of `b`.
@@ -432,8 +479,12 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
 /// Like [[matmul_f32]], but packs `b` into `scratch` (reused storage).
 pub fn matmul_f32_scratch(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64, mut scratch: Vec<f32>)
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    if m < DIRECT_ROWS {
+        matmul_f32_direct(a, b, mut c, m, k, n)
+        return
+    }
     pack_b_panels_into(b, k, n, mut scratch)
-    matmul_f32_packed(a, b, scratch.view_of(), mut c, m, k, n)
+    matmul_f32_packed(a, scratch.view_of(), mut c, m, k, n)
 }
 
 /// `c[m, n] = a[m, k] * b[k, n]` with output rows split into `chunk_rows`-row chunks
@@ -449,6 +500,10 @@ pub fn matmul_f32_par_scratch(
     mut scratch: Vec<f32>,
 ) needs { std.tasks.Tasks }
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n && chunk_rows > 0 {
+    if m < DIRECT_ROWS {
+        matmul_f32_direct(a, b, mut c, m, k, n)
+        return
+    }
     pack_b_panels_into(b, k, n, mut scratch)
     let packed_v = scratch.view_of()
     let chunk_elems = chunk_rows * n
@@ -457,7 +512,6 @@ pub fn matmul_f32_par_scratch(
         let rows = part.len() / n
         matmul_f32_packed(
             a[row0 * k .. (row0 + rows) * k],
-            b,
             packed_v,
             mut part,
             rows,
@@ -472,22 +526,8 @@ pub fn matmul_f32_par_scratch(
 pub fn matmul_f32_par(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64, chunk_rows: u64)
     needs { std.tasks.Tasks }
     requires a.len() == m * k && b.len() == k * n && c.len() == m * n && chunk_rows > 0 {
-    let packed = pack_b_panels(b, k, n)
-    let packed_v = packed.view_of()
-    let chunk_elems = chunk_rows * n
-    std.tasks.par_for_chunks_mut<f32>(mut c, chunk_elems, { chunk: u64, mut part: [f32] =>
-        let row0 = chunk * chunk_rows
-        let rows = part.len() / n
-        matmul_f32_packed(
-            a[row0 * k .. (row0 + rows) * k],
-            b,
-            packed_v,
-            mut part,
-            rows,
-            k,
-            n,
-        )
-    })
+    let packed: Vec<f32> = []
+    matmul_f32_par_scratch(a, b, mut c, m, k, n, chunk_rows, mut packed)
 }
 
 /// `matmul` with output rows split across `std.tasks.Tasks` workers.
