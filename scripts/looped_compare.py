@@ -10,7 +10,8 @@ against the Blood binary, using BendTorch's tolerance |x - torch| <= 1e-6 + 1e-5
 
 With --full it also runs 2000 steps in Blood for passes=1 and passes=4, evaluates on
 Bend-lab's eval-all.bin (12 hops x 16 steps x 8 puzzles) and prints the same
-metrics as Bend-lab's results/looped-transformer/REPORT.md.
+metrics as Bend-lab's results/looped-transformer/REPORT.md. Blood and PyTorch train at
+the same time, one thread each on its own core, so other programs slow both alike.
 """
 import argparse
 import os
@@ -19,11 +20,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+torch.set_num_threads(1)
 
 ROOT = Path(__file__).resolve().parent.parent
 ATOL, RTOL = 1e-6, 1e-5
@@ -193,12 +197,18 @@ def parse_train_losses(text):
     return losses[1:]
 
 
+def pin(which):
+    """Keep this thread on one core. Neighbouring CPU numbers often share a core, so skip one."""
+    cpus = sorted(os.sched_getaffinity(0))
+    os.sched_setaffinity(0, {cpus[min(2 * which + 2, len(cpus) - 1)]})
+
+
 def run_full(binary, passes, steps, tmp):
     params_path = str(Path(tmp) / f"params_p{passes}.bin")
     env = dict(os.environ, LOOP_SAVE=params_path, LOOP_LOAD="")
     t0 = time.perf_counter()
     out = subprocess.run([binary, "train", str(steps), str(passes)], capture_output=True,
-                          text=True, check=True, env=env).stdout
+                          text=True, check=True, env=env, preexec_fn=lambda: pin(0)).stdout
     train_secs = time.perf_counter() - t0
     losses = parse_train_losses(out)
     env_eval = dict(os.environ, LOOP_LOAD=params_path, LOOP_SAVE="")
@@ -310,11 +320,13 @@ def main():
             print("| engine | arm | passes | train s | eval s | final loss | seen 1-8 | unseen 9-12 | hop 1 |")
             print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
             for label, passes in (("plain", 1), ("looped", 4)):
-                r = run_full(binary, passes, args.steps, tmp)
+                with ThreadPoolExecutor(2) as pool:
+                    blood = pool.submit(run_full, binary, passes, args.steps, tmp)
+                    twin = pool.submit(lambda: (pin(1), torch_full(passes, args.steps))[1])
+                    r, tr = blood.result(), twin.result()
                 print(f"| Blood | {label} | {passes} | {r['train_secs']:.2f} | {r['eval_secs']:.2f} | "
                       f"{r['final_loss']:.7f} | {r['seen'] * 100:.2f}% | {r['unseen'] * 100:.2f}% | "
                       f"{r['hop1'] * 100:.2f}% |")
-                tr = torch_full(passes, args.steps)
                 print(f"| PyTorch 1t | {label} | {passes} | {tr['train_secs']:.2f} | 0.00 | "
                       f"{tr['final_loss']:.7f} | {tr['seen'] * 100:.2f}% | {tr['unseen'] * 100:.2f}% | "
                       f"{tr['hop1'] * 100:.2f}% |")
