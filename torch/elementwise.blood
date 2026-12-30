@@ -1,0 +1,215 @@
+/// Add, subtract, multiply and divide, element by element, forward and backward. The shapes may differ as
+/// PyTorch allows: lined up at the last axis, each pair of sizes must be equal, or one of them 1 or missing.
+namespace torch
+
+priv fn same_dims(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The shape of `a` and `b` together.
+priv fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let rank = std.num.max(a.len(), b.len())
+    let out = Vec.with_capacity(rank)
+    for i in 0..rank {
+        let x = if i + a.len() < rank { 1u64 } else { a[i + a.len() - rank] }
+        let y = if i + b.len() < rank { 1u64 } else { b[i + b.len() - rank] }
+        if x != y && x != 1 && y != 1 { fail Error.ShapeMismatch }
+        out.push(if x == 1 { y } else { x })
+    }
+    out
+}
+
+/// Every place reached by walking `axes`, given as (size, step) with the slowest first.
+priv fn offsets(axes: [(u64, u64)]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for (size, step) in axes {
+        let next = Vec.with_capacity(out.len() * size)
+        for at in out {
+            for i in 0..size { next.push(at + i * step) }
+        }
+        out = next
+    }
+    out
+}
+
+/// Runs are worked through this many numbers at a time, so that a number spread over a whole tensor is
+/// spread over a short buffer that stays in the cache.
+priv const PIECE: u64 = 1024
+
+/// One operand of a broadcast. The result is made in runs of `row` numbers; run `r` reads the operand from
+/// `starts[r]` on, or, if `single`, uses the one number there throughout.
+priv struct Side {
+    row: u64
+    single: bool
+    starts: Vec<u64>
+}
+
+/// How `x` and `y` line up along a result of shape `wide`. Neighbouring axes that both sides walk without a
+/// jump count as one, so equal shapes make a single run.
+priv fn line_up(x: [u64], y: [u64], wide: [u64]) -> (Side, Side)
+    requires x.len() <= wide.len() && y.len() <= wide.len() {
+    // (size, step in x, step in y), from the last axis to the first
+    let axes: Vec<(u64, u64, u64)> = []
+    let (x_step, y_step) = (1u64, 1u64)
+    for back in 1..wide.len() + 1 {
+        let size = wide[wide.len() - back]
+        let n = if back <= x.len() { x[x.len() - back] } else { 1u64 }
+        let m = if back <= y.len() { y[y.len() - back] } else { 1u64 }
+        let (dx, dy) = (if n == 1 { 0u64 } else { x_step }, if m == 1 { 0u64 } else { y_step })
+        let top = axes.len()
+        if size != 1 {
+            if top > 0 && dx == axes[top - 1].0 * axes[top - 1].1 && dy == axes[top - 1].0 * axes[top - 1].2 {
+                axes[top - 1].0 *= size
+            } else {
+                axes.push((size, dx, dy))
+            }
+        }
+        x_step *= n
+        y_step *= m
+    }
+    if axes.len() == 0 { axes.push((1, 0, 0)) }
+    let (row, dx, dy) = axes[0]
+    let xs: Vec<(u64, u64)> = []
+    let ys: Vec<(u64, u64)> = []
+    for i in 1..axes.len() {
+        let (size, step, other) = axes[axes.len() - i]
+        xs.push((size, step))
+        ys.push((size, other))
+    }
+    (Side { row, single: dx == 0, starts: offsets(xs.view_of()) }, Side { row, single: dy == 0, starts: offsets(ys.view_of()) })
+}
+
+/// Room for a piece made of a single number; empty if this side has none.
+priv fn Side.room(s: Side) -> Vec<f32> { Vec.filled(if s.single { std.num.min(s.row, PIECE) } else { 0 }, 0.0f32) }
+
+/// `out = x op y` for equal lengths.
+priv fn combine(op: Op, x: [f32], y: [f32], mut out: [f32])
+    requires x.len() == out.len() && y.len() == out.len() {
+    match op {
+        .Add => add_into(x, y, mut out),
+        .Sub => sub_into(x, y, mut out),
+        .Mul => mul_into(x, y, mut out),
+        _ => {
+            for i in 0..out.len() { out[i] = x[i] / y[i] }
+        }
+    }
+}
+
+priv fn push_binary(mut t: Tape, op: Op, a: u64, b: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || b >= t.nodes.len() { fail Error.BadShape }
+    let (x, y) = (t.nodes[a].value.view_of(), t.nodes[b].value.view_of())
+    let shape = broadcast_shape(t.nodes[a].shape.view_of(), t.nodes[b].shape.view_of())?
+    let (left, right) = line_up(t.nodes[a].shape.view_of(), t.nodes[b].shape.view_of(), shape.view_of())
+    let value = Vec.filled(numel(shape.view_of()), 0.0f32)
+    let (row, one, two) = (left.row, left.room(), right.room())
+    if value.len() > 0 {
+        for r in 0..left.starts.len() {
+            let (i, j) = (left.starts[r], right.starts[r])
+            for v in mut one { v = x[i] }
+            for v in mut two { v = y[j] }
+            for piece in 0..(row + PIECE - 1) / PIECE {
+                let at = piece * PIECE
+                let end = std.num.min(at + PIECE, row)
+                let xr = if left.single { one[0..end - at] } else { x[i + at..i + end] }
+                let yr = if right.single { two[0..end - at] } else { y[j + at..j + end] }
+                combine(op, xr, yr, mut value[r * row + at..r * row + end])
+            }
+        }
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op, a, b, value, shape })
+    id
+}
+
+/// `a + b`, with PyTorch's broadcasting.
+pub fn Tape.add(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } { push_binary(mut t, .Add, a, b)? }
+
+/// `a - b`, with PyTorch's broadcasting.
+pub fn Tape.sub(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } { push_binary(mut t, .Sub, a, b)? }
+
+/// `a * b`, element by element, with PyTorch's broadcasting.
+pub fn Tape.mul(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } { push_binary(mut t, .Mul, a, b)? }
+
+/// `a / b`, element by element, with PyTorch's broadcasting.
+pub fn Tape.div(mut t: Tape, a: u64, b: u64) -> u64 fails { Error } { push_binary(mut t, .Div, a, b)? }
+
+/// The gradient that `idx`, which is `a op b`, gives its left or its right input: `g`, `-g`, `g` times or
+/// over the other input, or for a divisor `-g * (a / b) / b`. `own` is that input's side; `by` is the side
+/// of `factor`, the number to multiply by or divide by. Where the input was spread over several places,
+/// their gradients add up in `f64`: a running `f32` total is 1% off after a million 0.1s.
+priv fn side_grad(t: Tape, idx: u64, is_left: bool, own: Side, by: Side, factor: [f32], size: u64) -> Vec<f32> {
+    let (op, row) = (t.nodes[idx].op, own.row)
+    let (g, z) = (t.nodes[idx].grad.view_of(), t.nodes[idx].value.view_of())
+    let spread = size != g.len()
+    if op == .Add && !spread { return g.to_vec() }
+    // one piece's gradients if they still have to be added up, else all of them
+    let out = Vec.filled(if spread { std.num.min(row, PIECE) } else { size }, 0.0f32)
+    let sums = Vec.filled(if spread { size } else { 0 }, 0.0f64)
+    let room = by.room()
+    for r in 0..(if g.len() == 0 { 0 } else { own.starts.len() }) {
+        let (from, to) = (by.starts[r], own.starts[r])
+        for v in mut room { v = factor[from] }
+        for piece in 0..(row + PIECE - 1) / PIECE {
+            let at = piece * PIECE
+            let n = std.num.min(PIECE, row - at)
+            let here = r * row + at
+            let f = if by.single { room[0..n] } else { factor[from + at..from + at + n] }
+            let place = if spread { 0 } else { here }
+            input_grad(op, is_left, g[here..here + n], f, z[here..here + n], mut out[place..place + n])
+            if !spread { continue }
+            if own.single {
+                sums[to] += sum_f64(out[0..n])
+            } else {
+                add_f64(out[0..n], mut sums[to + at..to + at + n])
+            }
+        }
+    }
+    if !spread { return out }
+    let total = Vec.with_capacity(size)
+    for s in sums { total.push(s.to_f32()) }
+    total
+}
+
+/// One run of [[side_grad]]: `f` is the factor and `z` the result, `a / b` for a quotient.
+priv fn input_grad(op: Op, is_left: bool, g: [f32], f: [f32], z: [f32], mut out: [f32])
+    requires g.len() == out.len() && f.len() == out.len() && z.len() == out.len() {
+    let n = out.len()
+    match op {
+        .Add => {
+            for i in 0..n { out[i] = g[i] }
+        }
+        .Sub => {
+            for i in 0..n { out[i] = if is_left { g[i] } else { -g[i] } }
+        }
+        .Mul => mul_into(g, f, mut out),
+        _ => {
+            if is_left {
+                for i in 0..n { out[i] = g[i] / f[i] }
+            } else {
+                for i in 0..n { out[i] = -g[i] * (z[i] / f[i]) }
+            }
+        }
+    }
+}
+
+priv fn elementwise_backward(mut t: Tape, idx: u64) {
+    let (a, b) = (t.nodes[idx].a, t.nodes[idx].b)
+    let (left, right) = line_up(t.nodes[a].shape.view_of(), t.nodes[b].shape.view_of(), t.nodes[idx].shape.view_of())
+    let (x_len, y_len) = (t.nodes[a].value.len(), t.nodes[b].value.len())
+    if !t.nodes[a].constant {
+        let da = side_grad(t, idx, true, left, right, t.nodes[b].value.view_of(), x_len)
+        accum_grad(mut t, a, da)
+    }
+    if !t.nodes[b].constant {
+        let db = if t.nodes[idx].op == .Div {
+            side_grad(t, idx, false, right, right, t.nodes[b].value.view_of(), y_len)
+        } else {
+            side_grad(t, idx, false, right, left, t.nodes[a].value.view_of(), y_len)
+        }
+        accum_grad(mut t, b, db)
+    }
+}

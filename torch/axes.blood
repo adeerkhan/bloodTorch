@@ -1,0 +1,256 @@
+/// Sums, means and moves along the axes of a tensor, forward and backward. Every result is a new row-major
+/// tensor, never a view of the old one.
+namespace torch
+
+/// `shape` around `axis`: the product of the sizes before it, its own size, and the product after it.
+priv fn around(shape: [u64], axis: u64) -> (u64, u64, u64)
+    requires axis < shape.len() {
+    (numel(shape[0..axis]), shape[axis], numel(shape[axis + 1..shape.len()]))
+}
+
+/// `shape` with `size` at `axis`.
+priv fn resized(shape: [u64], axis: u64, size: u64) -> Vec<u64>
+    requires axis < shape.len() {
+    let out = shape.to_vec()
+    out[axis] = size
+    out
+}
+
+/// Adds up `a` over the middle of `dims`, [[around]] an axis, and divides by `over`. The sums are `f64`.
+priv fn push_sum(mut t: Tape, a: u64, dims: (u64, u64, u64), over: u64, move shape: Vec<u64>) -> u64 {
+    let (outer, size, inner) = dims
+    let x = t.nodes[a].value.view_of()
+    let value = Vec.with_capacity(outer * inner)
+    let sums = Vec.filled(inner, 0.0f64)
+    for o in 0..outer {
+        let block = x[o * size * inner..(o + 1) * size * inner]
+        if inner == 1 {
+            value.push((sum_f64(block) / over.to_f64()).to_f32())
+            continue
+        }
+        for s in mut sums { s = 0.0f64 }
+        for j in 0..size { add_f64(block[j * inner..(j + 1) * inner], mut sums.view_of_mut()) }
+        for s in sums { value.push((s / over.to_f64()).to_f32()) }
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Sum, a, value, shape, alpha: over.to_f32(), saved_dims: [outer, size, inner] })
+    id
+}
+
+priv fn sum_backward(mut t: Tape, idx: u64) {
+    let (a, over) = (t.nodes[idx].a, t.nodes[idx].alpha)
+    let (outer, size, inner) = (t.nodes[idx].saved_dims[0], t.nodes[idx].saved_dims[1], t.nodes[idx].saved_dims[2])
+    let share = Vec.with_capacity(outer * inner)
+    for g in t.nodes[idx].grad { share.push(g / over) }
+    let dx = Vec.filled(outer * size * inner, 0.0f32)
+    for o in 0..outer {
+        for j in 0..size {
+            let at = (o * size + j) * inner
+            if inner == 1 {
+                dx[at] = share[o]
+                continue
+            }
+            std.slice.copy_from(mut dx[at..at + inner], share[o * inner..(o + 1) * inner])
+        }
+    }
+    accum_grad(mut t, a, dx)
+}
+
+priv fn reduce_axis(mut t: Tape, a: u64, axis: u64, keep: bool, mean: bool) -> u64 fails { Error } {
+    if a >= t.nodes.len() || axis >= t.nodes[a].shape.len() { fail Error.BadShape }
+    let dims = around(t.nodes[a].shape.view_of(), axis)
+    let shape: Vec<u64> = []
+    for i in 0..t.nodes[a].shape.len() {
+        if i != axis { shape.push(t.nodes[a].shape[i]) } else if keep { shape.push(1) }
+    }
+    push_sum(mut t, a, dims, if mean { dims.1 } else { 1 }, shape)
+}
+
+/// The sum along `axis`, which is dropped from the shape, or left with size 1 if `keep`.
+pub fn Tape.sum_axis(mut t: Tape, a: u64, axis: u64, keep: bool) -> u64 fails { Error } { reduce_axis(mut t, a, axis, keep, false)? }
+
+/// The mean along `axis`, which is dropped from the shape, or left with size 1 if `keep`. The mean of
+/// nothing is NaN, as in PyTorch.
+pub fn Tape.mean_axis(mut t: Tape, a: u64, axis: u64, keep: bool) -> u64 fails { Error } { reduce_axis(mut t, a, axis, keep, true)? }
+
+/// The sum of all numbers: a tensor of rank 0.
+pub fn Tape.sum(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let n = t.nodes[a].value.len()
+    push_sum(mut t, a, (1, n, 1), 1, [])
+}
+
+/// The mean of all numbers: a tensor of rank 0.
+pub fn Tape.mean(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let n = t.nodes[a].value.len()
+    push_sum(mut t, a, (1, n, 1), n, [])
+}
+
+/// The same numbers under another shape.
+pub fn Tape.reshape(mut t: Tape, a: u64, move shape: Vec<u64>) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if numel(shape.view_of()) != t.nodes[a].value.len() { fail Error.NumelMismatch }
+    let value = t.nodes[a].value.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Reshape, a, value, shape })
+    id
+}
+
+/// All numbers in one row, `[n]`.
+pub fn Tape.flatten(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let n = t.nodes[a].value.len()
+    t.reshape(a, [n])?
+}
+
+/// `x` of `shape` with its axes in another order: axis `d` of the result is axis `order[d]` of `x`.
+priv fn permuted(x: [f32], shape: [u64], order: [u64]) -> Vec<f32> {
+    // the result's axes as (size, step in x), slowest first; axes that stay neighbours count as one
+    let axes: Vec<(u64, u64)> = []
+    for axis in order {
+        let (_, size, step) = around(shape, axis)
+        let top = axes.len()
+        if size == 1 { continue }
+        if top > 0 && axes[top - 1].1 == size * step {
+            axes[top - 1] = (axes[top - 1].0 * size, step)
+        } else {
+            axes.push((size, step))
+        }
+    }
+    if x.len() == 0 || axes.len() < 2 { return x.to_vec() }
+    let out = Vec.filled(x.len(), 0.0f32)
+    let (cols, step) = axes[axes.len() - 1]
+    if step == 1 {
+        let starts = offsets(axes[0..axes.len() - 1])
+        for r in 0..starts.len() { std.slice.copy_from(mut out[r * cols..(r + 1) * cols], x[starts[r]..starts[r] + cols]) }
+        return out
+    }
+    // x's last axis sits further out: turn it and the result's last axis over, once for each place on the rest
+    let (rows, out_step, below) = (0u64, 0u64, cols)
+    let from: Vec<(u64, u64)> = []
+    let to: Vec<(u64, u64)> = []
+    for back in 2..axes.len() + 1 {
+        let (size, x_step) = axes[axes.len() - back]
+        if x_step == 1 {
+            rows = size
+            out_step = below
+        } else {
+            from.push((size, x_step))
+            to.push((size, below))
+        }
+        below *= size
+    }
+    let (xs, os) = (offsets(from.view_of()), offsets(to.view_of()))
+    for i in 0..xs.len() { transpose_steps(x[xs[i]..x.len()], step, mut out[os[i]..x.len()], out_step, cols, rows) }
+    out
+}
+
+/// The axes in another order: axis `d` of the result is axis `order[d]` of `a`, as PyTorch's `permute`.
+pub fn Tape.permute(mut t: Tape, a: u64, order: [u64]) -> u64 fails { Error } {
+    if a >= t.nodes.len() || order.len() != t.nodes[a].shape.len() { fail Error.BadShape }
+    let shape: Vec<u64> = []
+    let used = Vec.filled(order.len(), false)
+    for axis in order {
+        if axis >= order.len() || used[axis] { fail Error.BadShape }
+        used[axis] = true
+        shape.push(t.nodes[a].shape[axis])
+    }
+    let value = permuted(t.nodes[a].value.view_of(), t.nodes[a].shape.view_of(), order)
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Permute, a, value, shape, saved_dims: order.to_vec() })
+    id
+}
+
+priv fn permute_backward(mut t: Tape, idx: u64) {
+    let a = t.nodes[idx].a
+    let order = t.nodes[idx].saved_dims.view_of()
+    let back = Vec.filled(order.len(), 0u64)
+    for d in 0..order.len() { back[order[d]] = d }
+    let dx = permuted(t.nodes[idx].grad.view_of(), t.nodes[idx].shape.view_of(), back.view_of())
+    accum_grad(mut t, a, dx)
+}
+
+/// Two axes swapped, as PyTorch's `transpose(i, j)`.
+pub fn Tape.swap_axes(mut t: Tape, a: u64, i: u64, j: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    let rank = t.nodes[a].shape.len()
+    if i >= rank || j >= rank { fail Error.BadShape }
+    let order: Vec<u64> = []
+    for d in 0..rank { order.push(if d == i { j } else if d == j { i } else { d }) }
+    t.permute(a, order.view_of())?
+}
+
+/// Transpose of a rank-2 tensor.
+pub fn Tape.transpose(mut t: Tape, a: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    t.permute(a, [1, 0])?
+}
+
+/// Copy `n` numbers out of every `x_step` of `x`, from `x_at` on, to every `out_step` of `out`, from `out_at` on.
+priv fn copy_blocks(x: [f32], x_step: u64, x_at: u64, mut out: [f32], out_step: u64, out_at: u64, n: u64, blocks: u64) {
+    for i in 0..blocks {
+        let (from, to) = (i * x_step + x_at, i * out_step + out_at)
+        std.slice.copy_from(mut out[to..to + n], x[from..from + n])
+    }
+}
+
+/// `count` places of `axis`, from `start` on.
+pub fn Tape.narrow(mut t: Tape, a: u64, axis: u64, start: u64, count: u64) -> u64 fails { Error } {
+    if a >= t.nodes.len() || axis >= t.nodes[a].shape.len() { fail Error.BadShape }
+    let (outer, size, inner) = around(t.nodes[a].shape.view_of(), axis)
+    if start > size || count > size - start { fail Error.BadShape }
+    let value = Vec.filled(outer * count * inner, 0.0f32)
+    copy_blocks(t.nodes[a].value.view_of(), size * inner, start * inner, mut value.view_of_mut(), count * inner, 0, count * inner, outer)
+    let shape = resized(t.nodes[a].shape.view_of(), axis, count)
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Narrow, a, value, shape, saved_dims: [axis, start] })
+    id
+}
+
+priv fn narrow_backward(mut t: Tape, idx: u64) {
+    let (a, axis, start) = (t.nodes[idx].a, t.nodes[idx].saved_dims[0], t.nodes[idx].saved_dims[1])
+    let (outer, size, inner) = around(t.nodes[a].shape.view_of(), axis)
+    let count = t.nodes[idx].shape[axis]
+    let dx = Vec.filled(outer * size * inner, 0.0f32)
+    copy_blocks(t.nodes[idx].grad.view_of(), count * inner, 0, mut dx.view_of_mut(), size * inner, start * inner, count * inner, outer)
+    accum_grad(mut t, a, dx)
+}
+
+/// The tensors `parts` one after another along `axis`. Their other sizes must be equal.
+pub fn Tape.cat(mut t: Tape, parts: [u64], axis: u64) -> u64 fails { Error } {
+    if parts.len() == 0 { fail Error.ZeroDim }
+    let total: u64 = 0
+    for p in parts {
+        if p >= t.nodes.len() || axis >= t.nodes[p].shape.len() { fail Error.BadShape }
+        let size = t.nodes[p].shape[axis]
+        if !same_dims(resized(t.nodes[parts[0]].shape.view_of(), axis, size).view_of(), t.nodes[p].shape.view_of()) { fail Error.ShapeMismatch }
+        total += size
+    }
+    let shape = resized(t.nodes[parts[0]].shape.view_of(), axis, total)
+    let (outer, _, inner) = around(shape.view_of(), axis)
+    let value = Vec.filled(outer * total * inner, 0.0f32)
+    let at: u64 = 0
+    for p in parts {
+        let n = t.nodes[p].shape[axis] * inner
+        copy_blocks(t.nodes[p].value.view_of(), n, 0, mut value.view_of_mut(), total * inner, at, n, outer)
+        at += n
+    }
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .Cat, value, shape, targets: parts.to_vec(), saved_dims: [axis] })
+    id
+}
+
+priv fn cat_backward(mut t: Tape, idx: u64) {
+    let (outer, total, inner) = around(t.nodes[idx].shape.view_of(), t.nodes[idx].saved_dims[0])
+    let at: u64 = 0
+    for i in 0..t.nodes[idx].targets.len() {
+        let p = t.nodes[idx].targets[i]
+        let n = t.nodes[p].shape[t.nodes[idx].saved_dims[0]] * inner
+        let dx = Vec.filled(outer * n, 0.0f32)
+        copy_blocks(t.nodes[idx].grad.view_of(), total * inner, at, mut dx.view_of_mut(), n, 0, n, outer)
+        accum_grad(mut t, p, dx)
+        at += n
+    }
+}

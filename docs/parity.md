@@ -72,8 +72,8 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 
 | Id | Item | Status | Check |
 |---|---|---|---|
-| N1 | Rank 0 to 4 with broadcasting, and gradients | `todo` | BendTorch `reference/test_tensor.py` cases |
-| N2 | Axis sum and mean, reshape, permute, narrow, concatenate, batched matmul | `todo` | same |
+| N1 | Rank 0 to 4 with broadcasting, and gradients | `done` | `scripts/layers_compare.py tensor`: add, subtract, multiply, divide on the random shapes of BendTorch's `reference/test_tensor.py`, sizes 1 and 0 included, and special values; `torch/elementwise.blood` |
+| N2 | Axis sum and mean, reshape, permute, narrow, concatenate, batched matmul | `done` | same; the shapes that must be refused are in `torch/shape_tests.blood`; `torch/axes.blood` |
 | N3 | BF16 and F16 conversion | `todo` | all 65,536 patterns against PyTorch |
 | N4 | BF16 weights, moments and layer rounding | `todo` | BendTorch `test_tiny_mixed.py`, `test_tiny_bf16opt.py` cases, and the `adamw16` cases of `test_mlp.py` and `test_accum.py` |
 | N5 | Int8 weights and matmul | `todo` | |

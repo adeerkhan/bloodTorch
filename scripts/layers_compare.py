@@ -2,9 +2,9 @@
 
 This writes the inputs of every case to one file, `demos/layers_twin.blood` runs them all and writes each
 layer's output and the gradient of each of its inputs, and PyTorch does the same from the same numbers.
-The cases follow BendTorch's `reference/test_ops.py`, its `*_check.py` files and `test_fullattn.py` (MIT,
-Copyright (c) 2026 Renan Vinicius, commit afbe09d); BatchNorm, reshape, the older layers' edge cases and
-the random convolution shapes are extra.
+The cases follow BendTorch's `reference/test_ops.py`, its `*_check.py` files, `test_fullattn.py` and
+`test_tensor.py` (MIT, Copyright (c) 2026 Renan Vinicius, commit afbe09d); BatchNorm, reshape, the older
+layers' edge cases, the random convolution shapes and the larger tensors are extra.
 
   act     activations, softmax, dropout and losses
   shape   broadcasting, repeated rows, tied embeddings, residual, linear layers with and without dx
@@ -12,6 +12,9 @@ the random convolution shapes are extra.
   conv    Conv1d, Conv2d, ConvTranspose1d, max pooling
   attn    causal and full attention, shared key/value heads, 1D and 2D rotary positions
   ada     adaLN and AdaIN blocks built from the layers above
+  tensor  add, subtract, multiply and divide with broadcasting, sums and means, reshape, flatten, permute,
+          swapped axes, narrow, concatenate and batched matmul, on random shapes of rank 0 to 4 with sizes
+          of 1 and 0
 
 Each group runs 10 seeds of random inputs. Activations, row-wise layers, losses, GroupNorm and attention
 also meet NaN, both infinities, both zeros, subnormal numbers and values that overflow.
@@ -21,6 +24,7 @@ for the same one. Copies and one-step results must have PyTorch's bits.
 Usage: scripts/layers_compare.py [path of a built demos.layers_twin.main] [group ..]
 """
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -50,10 +54,11 @@ class Cases:
         self.blob, self.want = [], []
 
     def add(self, name, op, inputs, fn, ints=(), nums=(), ids=(), loss=False, exact=False, zeros=False, fix=None,
-            const=(), g=None):
+            const=(), g=None, dy=None):
         """`fn` maps `inputs` to the output. Both use Blood's layout, so the gradients come back in it too.
         `const` lists inputs that get no gradient; `zeros` also compares the sign of every zero; `fix`
-        changes the expected tensors where a difference is accepted, with the reason at the call."""
+        changes the expected tensors where a difference is accepted, with the reason at the call; `dy` is
+        the gradient of the output, random unless given."""
         leaves = [t.detach().clone().requires_grad_(i not in const) for i, t in enumerate(inputs)]
         y = fn(*leaves)
         y, more = y if isinstance(y, tuple) else (y, [])
@@ -61,7 +66,7 @@ class Cases:
         if loss:
             y.backward()
         else:
-            dy = torch.randn(y.shape, generator=g)
+            dy = torch.randn(y.shape, generator=g) if dy is None else dy
             y.backward(dy)
             sent.append(dy)
         want = [y.detach().reshape(-1)] + [t.grad.reshape(-1) for t in leaves if t.requires_grad]
@@ -99,6 +104,8 @@ class Cases:
                 part = f"{name} {'y' if k == 0 else f'out {k}'}"
                 if n != w.size:
                     failures.append(f"{part}: {n} numbers, expected {w.size}")
+                    continue
+                if n == 0:
                     continue
                 bits = (b.view(np.uint32) == w.view(np.uint32)) | (np.isnan(b) & np.isnan(w))
                 bd, wd = b.astype(np.float64), w.astype(np.float64)
@@ -447,7 +454,103 @@ def ada(c):
         c.add(f"adain1d {seed}", "adain", [rand(2, 3), rand(2, 5, 4), *lin(3, 4), *lin(3, 4)], adain1d, nums=[EPS], g=g)
 
 
-GROUPS = {f.__name__: f for f in (act, shape, norm, conv, attn, ada)}
+BINARY = {"add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div}
+
+
+def tensor(c):
+    for seed in range(SEEDS):
+        g, r = torch.Generator().manual_seed(600 + seed), random.Random(seed)
+
+        def rand(shape, away=False):
+            t = torch.randn(tuple(shape), generator=g)
+            return t.sign() * (t.abs() + 0.5) if away else t
+
+        # BendTorch's sizes: 0 in one of 20 axes, 1 in one of 5, else 2 to 5
+        def size(empty=True):
+            u = r.random()
+            return 0 if empty and u < 0.05 else 1 if u < 0.25 else r.randint(2, 5)
+
+        def sizes(rank, empty=True):
+            return [size(empty) for _ in range(rank)]
+
+        def broadcastable(wide):
+            a, b = ([1 if r.random() < 0.35 else n for n in wide[r.randint(0, len(wide)):]] for _ in "ab")
+            return (a, b) if len(a) == len(wide) or len(b) == len(wide) else (wide[:len(wide) - len(a)] + a, b)
+
+        def binary(a, b):
+            for op, fn in BINARY.items():
+                c.add(f"{op} {seed} {a} {b}", op, [rand(a), rand(b, away=op == "div")], fn, g=g)
+
+        def reduce(s, k):
+            for op in ("sum", "mean"):
+                for keep in (0, 1):
+                    c.add(f"{op} {seed} {s} axis {k} keep {keep}", f"{op}_axis", [rand(s)],
+                          lambda x: getattr(x, op)(dim=k, keepdim=bool(keep)), ints=[k, keep], g=g)
+                c.add(f"{op} {seed} {s}", op, [rand(s)], lambda x: getattr(x, op)(), g=g)
+
+        def move(s, order):
+            c.add(f"permute {seed} {s} {order}", "permute", [rand(s)], lambda x: x.permute(*order), ints=order, g=g, exact=True)
+
+        def narrow(s, k, start, n):
+            c.add(f"narrow {seed} {s} axis {k} from {start} take {n}", "narrow", [rand(s)], lambda x: x.narrow(k, start, n),
+                  ints=[k, start, n], g=g, exact=True)
+
+        def cat(shapes, k):
+            c.add(f"cat {seed} {shapes} axis {k}", "cat", [rand(s) for s in shapes], lambda *x: torch.cat(x, k), ints=[k], g=g, exact=True)
+
+        def matmul(a, b):
+            c.add(f"matmul {seed} {a} {b}", "matmul", [rand(a), rand(b)], torch.matmul, g=g)
+
+        for _ in range(6):
+            binary(*broadcastable(sizes(r.randint(0, 4))))
+            s = sizes(r.randint(1, 4))
+            reduce(s, r.randrange(len(s)))
+            s = sizes(r.randint(0, 4), empty=False)
+            n = int(np.prod(s))
+            d = r.choice([d for d in range(1, n + 1) if n % d == 0])
+            for to in ([d, n // d], [n, 1, 1], [n]) + (([],) if n == 1 else ()):
+                c.add(f"reshape {seed} {s} {to}", "reshape", [rand(s)], lambda x: x.reshape(to), ints=to, g=g, exact=True)
+            s = sizes(r.randint(0, 4))
+            c.add(f"flatten {seed} {s}", "flatten", [rand(s)], lambda x: x.reshape(-1), g=g, exact=True)
+            s = sizes(r.randint(1, 4))
+            move(s, r.sample(range(len(s)), len(s)))
+            i, j = r.randrange(len(s)), r.randrange(len(s))
+            c.add(f"swap_axes {seed} {s} {i} {j}", "swap_axes", [rand(s)], lambda x: x.transpose(i, j), ints=[i, j], g=g, exact=True)
+            k = r.randrange(len(s))
+            start = r.randint(0, s[k])
+            narrow(s, k, start, r.randint(0, s[k] - start))
+            cat([s[:k] + [size()] + s[k + 1:] for _ in range(r.randint(1, 4))], k)
+            batch, n, k, m = sizes(r.randint(0, 2)), size(), size(), size()
+            matmul(batch + [n, k], batch + [k, m])
+        # wide enough for whole vector registers, blocks and leftovers
+        for a, b in (([3, 19, 17], [19, 1]), ([33, 9], [9]), ([5, 1, 18], [7, 1]), ([], [3, 21]), ([40], [40]), ([2, 1, 9, 1], [3, 1, 11]), ([2, 2600], [2600]),
+                     ([1500, 1], [2])):
+            binary(a, b)
+        for s, k in (([3, 19, 17], 0), ([3, 19, 17], 1), ([3, 19, 17], 2), ([1000], 0)):
+            reduce(s, k)
+        for s, order in (([19, 17], [1, 0]), ([3, 19, 17], [2, 0, 1]), ([9, 2, 11, 10], [0, 2, 1, 3]), ([9, 2, 11, 10], [3, 1, 2, 0]),
+                         ([9, 2, 11, 10], [2, 3, 0, 1]), ([8, 16, 8], [2, 1, 0])):
+            move(s, order)
+        narrow([5, 19, 3], 1, 4, 13)
+        cat([[2, 9, 3], [2, 17, 3], [2, 1, 3]], 1)
+        for a, b in (([3, 17, 9], [3, 9, 33]), ([2, 3, 12, 20], [2, 3, 20, 5]), ([2, 1, 40], [2, 40, 1])):
+            matmul(a, b)
+    g = torch.Generator().manual_seed(700)
+    # a long sum, and one number spread over a long tensor: a running float32 total is 1% off here
+    x = torch.full((1000000,), 0.1)
+    c.add("sum of a million", "sum", [x], torch.sum)
+    c.add("one number over a million", "mul", [torch.tensor(1.0), x], torch.mul, dy=torch.full((1000000,), 0.1))
+    # special values: every pair of them, and in sums
+    e = torch.tensor(EDGE)
+    for op, fn in BINARY.items():
+        c.add(f"{op} edges", op, [e[:, None], e], fn, g=g)
+        c.add(f"{op} edges, equal shapes", op, [e, e.flip(0)], fn, g=g, zeros=True)
+        c.add(f"{op} signed zeros", op, [torch.tensor([[-0.0], [0.0]]), torch.tensor([1.0, -1.0, 2.0])], fn, g=g, zeros=op != "div")
+    for op in ("sum", "mean"):
+        c.add(f"{op} edges", f"{op}_axis", [torch.tensor(ROW_EDGE["A"])], lambda x: getattr(x, op)(1), ints=[1, 0], g=g)
+
+
+GROUPS = {f.__name__: f for f in (act, shape, norm, conv, attn, ada, tensor)}
 
 
 def main():

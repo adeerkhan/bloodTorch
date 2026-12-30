@@ -1,0 +1,227 @@
+/// Arithmetic with broadcasting, and the operations that sum along axes or move them.
+namespace torch.tests
+
+test "arithmetic broadcasts as PyTorch does: gradients" {
+    let pairs: Vec<(Vec<u64>, Vec<u64>)> = [
+        ([3, 4], [3, 4]), ([3, 4], [4]), ([4], [3, 4]), ([3, 4], [3, 1]), ([1, 4], [3, 1]), ([2, 1, 3], [4, 1]),
+        ([2, 3, 2], [1]), ([1, 1], [2, 1, 3]), ([2, 2, 3], [2, 1, 3]), ([], [2, 3]), ([5], []), ([], []), ([3, 1, 2, 1], [2, 1, 3]),
+    ]
+    for (a, b) in pairs {
+        // divisors stay between 1.5 and 4.5
+        let divisor = pattern(torch.numel(b.view_of()), 40)
+        for v in mut divisor { v = v + 3.0f32 }
+        let data = [pattern(torch.numel(a.view_of()), 0), divisor]
+        for layer in ["add", "sub", "mul", "div"] {
+            provide { std.tasks.PoolTasks } { check_gradients(layer, data, [a.clone(), b.clone()])? }
+        }
+    }
+}
+
+test "arithmetic broadcasts as PyTorch does: numbers" {
+    let t = torch.Tape.new()
+    let a = t.leaf([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], [2, 1, 3])?
+    let b = t.leaf([10.0f32, 20.0f32], [2, 1])?
+    let y = t.add(a, b)?
+    assert t.shape_of(y).to_vec() == [2, 2, 3]
+    assert t.value_of(y).to_vec() == [11.0f32, 12.0f32, 13.0f32, 21.0f32, 22.0f32, 23.0f32, 14.0f32, 15.0f32, 16.0f32, 24.0f32, 25.0f32, 26.0f32]
+    assert t.value_of(t.sub(b, a)?).to_vec() == [9.0f32, 8.0f32, 7.0f32, 19.0f32, 18.0f32, 17.0f32, 6.0f32, 5.0f32, 4.0f32, 16.0f32, 15.0f32, 14.0f32]
+    let c = t.leaf([10.0f32, -4.0f32], [2, 1])?
+    let q = t.div(a, c)?
+    assert near(t.value_of(q), [0.100000001f32, 0.200000003f32, 0.300000012f32, -0.25f32, -0.5f32, -0.75f32, 0.400000006f32, 0.5f32, 0.600000024f32, -1.0f32, -1.25f32, -1.5f32])
+    t.backward(q)?
+    assert near(t.grad_of(a), [-0.150000006f32, -0.150000006f32, -0.150000006f32, -0.150000006f32, -0.150000006f32, -0.150000006f32])
+    assert near(t.grad_of(c), [-0.210000008f32, -1.3125f32])
+    // a lone minus zero keeps its sign, whether or not it is spread
+    let zero = t.leaf([-0.0f32, 0.0f32], [2, 1])?
+    let one = t.leaf([1.0f32, -1.0f32], [2])?
+    let signs = t.mul(zero, one)?
+    assert same_bits(t.value_of(signs), [-0.0f32, 0.0f32, 0.0f32, -0.0f32])
+    let twice = t.add(zero, t.leaf([-0.0f32], [])?)?
+    assert same_bits(t.value_of(twice), [-0.0f32, 0.0f32])
+}
+
+test "arithmetic on long rows matches one number at a time" {
+    let n: u64 = 2600
+    for op in ["add", "sub", "mul", "div"] {
+        let t = torch.Tape.new()
+        let (wide, long) = (pattern(2 * n, 3), pattern(n, 50))
+        for v in mut long { v = v + 3.0f32 }
+        let a = t.leaf(wide.clone(), [2, n])?
+        let b = t.leaf(long.clone(), [n])?
+        let y = build(op, mut t, [a, b])?
+        t.backward(y)?
+        for i in 0..2 * n {
+            let (x, d) = (wide[i], long[i % n])
+            let (want, dx) = match op {
+                "add" => (x + d, 1.0f32),
+                "sub" => (x - d, 1.0f32),
+                "mul" => (x * d, d),
+                _ => (x / d, 1.0f32 / d),
+            }
+            assert t.value_of(y)[i] == want && t.grad_of(a)[i] == dx
+        }
+        for i in 0..n {
+            let both = wide[i] + wide[i + n]
+            let d = long[i]
+            let want = match op {
+                "add" => 2.0f32,
+                "sub" => -2.0f32,
+                "mul" => both,
+                _ => -both / d / d,
+            }
+            assert near([t.grad_of(b)[i]], [want])
+        }
+    }
+}
+
+test "one number spread over a million places gets the whole gradient" {
+    let t = torch.Tape.new()
+    let x = t.constant(Vec.filled(1000000, 0.1f32), [500000, 2])?
+    let scale = t.leaf([2.0f32], [])?
+    let columns = t.leaf([1.0f32, 1.0f32], [2])?
+    let y = t.mul(t.mul(x, scale)?, columns)?
+    t.backward(y)?
+    assert near(t.grad_of(scale), [100000.0f32])
+    assert near(t.grad_of(columns), [100000.0f32, 100000.0f32])
+    assert t.grad_of(x).len() == 0
+}
+
+test "sums, means and moves along axes: gradients" {
+    let x = pattern(24, 0)
+    for layer in ["sum", "mean", "sum first", "sum middle", "mean middle", "mean last", "flatten", "permute", "swap_axes", "narrow"] {
+        provide { std.tasks.PoolTasks } { check_gradients(layer, [x.clone()], [[2, 3, 4]])? }
+    }
+    provide { std.tasks.PoolTasks } {
+        check_gradients("cat", [x.clone(), pattern(8, 30)], [[2, 3, 4], [2, 1, 4]])?
+        check_gradients("matmul", [x.clone(), pattern(16, 30)], [[2, 3, 4], [2, 4, 2]])?
+        check_gradients("matmul", [x.clone(), pattern(8, 30)], [[2, 2, 3, 2], [2, 2, 2, 1]])?
+    }
+}
+
+test "sums, means and stacked products: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let numbers: Vec<f32> = []
+    for i in 1..13u64 { numbers.push(i.to_f32()) }
+    let x = t.leaf(numbers, [2, 3, 2])?
+    let middle = t.sum_axis(x, 1, false)?
+    assert t.shape_of(middle).to_vec() == [2, 2] && t.value_of(middle).to_vec() == [9.0f32, 12.0f32, 27.0f32, 30.0f32]
+    let level = t.mean_axis(x, 1, false)?
+    assert t.value_of(level).to_vec() == [3.0f32, 4.0f32, 9.0f32, 10.0f32]
+    let kept = t.mean_axis(x, 0, true)?
+    assert t.shape_of(kept).to_vec() == [1, 3, 2] && t.value_of(kept).to_vec() == [4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32]
+    let all = t.mean(x)?
+    assert t.shape_of(all).len() == 0 && t.value_of(all).to_vec() == [6.5f32]
+    let w = t.leaf([1.0f32, 0.0f32, -1.0f32, 2.0f32, 0.5f32, 1.0f32, 0.0f32, 3.0f32, 1.0f32, 1.0f32, -2.0f32, 0.5f32], [2, 2, 3])?
+    let y = t.matmul(x, w)?
+    assert t.shape_of(y).to_vec() == [2, 3, 3]
+    assert near(t.value_of(y), [5.0f32, 1.0f32, 1.0f32, 11.0f32, 2.0f32, 1.0f32, 17.0f32, 3.0f32, 1.0f32, 8.0f32, 5.0f32, 11.0f32, 10.0f32, 7.0f32, 14.0f32, 12.0f32, 9.0f32, 17.0f32])
+    // a running f32 total is 1% off here
+    let long = t.leaf(Vec.filled(1000000, 0.1f32), [500000, 2])?
+    let total = t.sum(long)?
+    assert t.shape_of(total).len() == 0 && near(t.value_of(total), [100000.0f32])
+    assert near(t.value_of(t.sum_axis(long, 0, false)?), [50000.0f32, 50000.0f32])
+}
+
+/// `x` with its axes reordered, one number at a time.
+priv fn permuted_ref(x: [f32], shape: [u64], order: [u64]) -> Vec<f32> {
+    let steps = Vec.filled(shape.len(), 1u64)
+    for back in 2..shape.len() + 1 { steps[shape.len() - back] = steps[shape.len() - back + 1] * shape[shape.len() - back + 1] }
+    let out: Vec<f32> = []
+    for i in 0..x.len() {
+        let (rest, at) = (i, 0u64)
+        for back in 1..order.len() + 1 {
+            let axis = order[order.len() - back]
+            at += rest % shape[axis] * steps[axis]
+            rest /= shape[axis]
+        }
+        out.push(x[at])
+    }
+    out
+}
+
+test "every order of four axes, there and back" {
+    // sizes around the 8 x 8 blocks, and one axis of size 1
+    for shape in [[3u64, 9u64, 2u64, 10u64], [8, 1, 17, 4]] {
+        let count = torch.numel(shape)
+        let x: Vec<f32> = []
+        for i in 0..count { x.push(i.to_f32()) }
+        for code in 0..256u64 {
+            let order: [u64; 4] = [code / 64, code / 16 % 4, code / 4 % 4, code % 4]
+            let t = torch.Tape.new()
+            let a = t.leaf(x.clone(), shape.to_vec())?
+            let used = [false; 4]
+            for axis in order { used[axis] = true }
+            if !(used[0] && used[1] && used[2] && used[3]) {
+                assert (try t.permute(a, order)) == .Err(torch.Error.BadShape)
+                continue
+            }
+            let y = t.permute(a, order)?
+            for d in 0..4u64 { assert t.shape_of(y)[d] == shape[order[d]] }
+            assert t.value_of(y).to_vec() == permuted_ref(x.view_of(), shape, order)
+            // with the gradient dy = the result itself, each number's gradient is the number
+            let dy = t.constant(t.value_of(y).to_vec(), t.shape_of(y).to_vec())?
+            let root = t.mul(y, dy)?
+            t.backward(root)?
+            assert t.grad_of(a).to_vec() == x
+        }
+    }
+}
+
+test "empty tensors go through as in PyTorch" {
+    let t = torch.Tape.new()
+    let none = t.leaf([], [2, 0, 3])?
+    let gone = t.sum_axis(none, 1, false)?
+    assert t.shape_of(gone).to_vec() == [2, 3] && t.value_of(gone).to_vec() == Vec.filled(6, 0.0f32)
+    let mean = t.mean(none)?
+    assert t.value_of(mean)[0] != t.value_of(mean)[0]
+    let wide = t.leaf(pattern(6, 0), [2, 1, 3])?
+    let still = t.add(none, wide)?
+    assert t.shape_of(still).to_vec() == [2, 0, 3]
+    t.backward(still)?
+    assert t.grad_of(wide).to_vec() == Vec.filled(6, 0.0f32)
+    let turned = t.permute(none, [2, 0, 1])?
+    assert t.shape_of(turned).to_vec() == [3, 2, 0]
+    let left = t.leaf([], [2, 0])?
+    let right = t.leaf([], [0, 3])?
+    let product = t.matmul(left, right)?
+    assert t.shape_of(product).to_vec() == [2, 3] && t.value_of(product).to_vec() == Vec.filled(6, 0.0f32)
+    t.backward(product)?
+    assert t.grad_of(left).len() == 0
+    let joined = t.cat([none, wide], 1)?
+    assert t.value_of(joined).to_vec() == t.value_of(wide).to_vec()
+    let slice = t.narrow(wide, 2, 3, 0)?
+    assert t.shape_of(slice).to_vec() == [2, 1, 0]
+}
+
+test "shapes that do not fit are refused" {
+    let t = torch.Tape.new()
+    let m = t.leaf(pattern(6, 0), [2, 3])?
+    let four = t.leaf(pattern(4, 0), [4])?
+    let two = t.leaf(pattern(2, 0), [2])?
+    for wrong in [try t.add(m, four), try t.sub(two, four), try t.mul(m, two), try t.div(m, two)] {
+        assert wrong == .Err(torch.Error.ShapeMismatch)
+    }
+    assert (try t.add(m, 99)) == .Err(torch.Error.BadShape)
+    assert (try t.reshape(m, [4])) == .Err(torch.Error.NumelMismatch)
+    assert (try t.reshape(m, [])) == .Err(torch.Error.NumelMismatch)
+    assert (try t.permute(m, [0, 0])) == .Err(torch.Error.BadShape)
+    assert (try t.permute(m, [0])) == .Err(torch.Error.BadShape)
+    assert (try t.swap_axes(m, 0, 2)) == .Err(torch.Error.BadShape)
+    assert (try t.narrow(four, 0, 3, 2)) == .Err(torch.Error.BadShape)
+    assert (try t.narrow(four, 0, 5, 0)) == .Err(torch.Error.BadShape)
+    assert (try t.narrow(four, 0, 1, 18446744073709551615)) == .Err(torch.Error.BadShape)
+    assert (try t.narrow(four, 1, 0, 1)) == .Err(torch.Error.BadShape)
+    assert (try t.sum_axis(m, 2, false)) == .Err(torch.Error.BadShape)
+    assert (try t.cat([], 0)) == .Err(torch.Error.ZeroDim)
+    assert (try t.cat([m, t.leaf(pattern(8, 0), [2, 4])?], 0)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.cat([m, t.leaf(pattern(6, 0), [2, 3, 1])?], 0)) == .Err(torch.Error.ShapeMismatch)
+    let stack = t.leaf(pattern(24, 0), [2, 3, 4])?
+    assert (try t.matmul(stack, t.leaf(pattern(60, 0), [2, 5, 6])?)) == .Err(torch.Error.MatmulInner)
+    assert (try t.matmul(stack, t.leaf(pattern(72, 0), [3, 4, 6])?)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.matmul(stack, t.leaf(pattern(24, 0), [4, 6])?)) == .Err(torch.Error.NotMatrix)
+    // a number without axes is no matrix
+    let one = t.leaf([1.0f32], [])?
+    for wrong in [try t.softmax(one), try t.transpose(one), try t.repeat_rows(one, 2), try t.matmul(one, one), try t.log_softmax(one)] {
+        assert wrong == .Err(torch.Error.NotMatrix)
+    }
+}

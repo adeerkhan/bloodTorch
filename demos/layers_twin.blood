@@ -81,6 +81,18 @@ priv fn forward(mut t: torch.Tape, c: Case, x: [u64], mut extra: Vec<Vec<f32>>) 
         "mse" => t.mse(x[0], c.nums.view_of())?,
         "add" => t.add(x[0], x[1])?,
         "mul" => t.mul(x[0], x[1])?,
+        "sub" => t.sub(x[0], x[1])?,
+        "div" => t.div(x[0], x[1])?,
+        "sum" => t.sum(x[0])?,
+        "mean" => t.mean(x[0])?,
+        "sum_axis" => t.sum_axis(x[0], c.ints[0], c.ints[1] == 1)?,
+        "mean_axis" => t.mean_axis(x[0], c.ints[0], c.ints[1] == 1)?,
+        "flatten" => t.flatten(x[0])?,
+        "permute" => t.permute(x[0], c.ints.view_of())?,
+        "swap_axes" => t.swap_axes(x[0], c.ints[0], c.ints[1])?,
+        "narrow" => t.narrow(x[0], c.ints[0], c.ints[1], c.ints[2])?,
+        "cat" => t.cat(x, c.ints[0])?,
+        "matmul" => t.matmul(x[0], x[1])?,
         "reshape" => t.reshape(x[0], c.ints.clone())?,
         "transpose" => t.transpose(x[0])?,
         "repeat_rows" => t.repeat_rows(x[0], c.ints[0])?,
@@ -162,6 +174,8 @@ priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } f
     let y = forward(mut t, c, x.view_of(), mut extra)?
     // The gradient of sum(y * dy) with respect to y is dy.
     let root = if is_loss(c.op) { y } else {
+        // dy has the shape PyTorch's output has
+        if t.shape_of(y).to_vec() != c.shapes[inputs] { fail torch.Error.BadShape }
         let dy = t.leaf(c.data[inputs].clone(), c.shapes[inputs].clone())?
         t.mul(y, dy)?
     }
