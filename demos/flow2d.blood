@@ -142,7 +142,7 @@ priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys
             tv[r * 2u64] = dx - nx
             tv[r * 2u64 + 1u64] = dy - ny
         }
-        let xid = tape.leaf(inp, [N, IN_DIM])?
+        let xid = tape.constant(inp, [N, IN_DIM])?
         let h1 = tape.linear(xid, w1, b1)?
         let a1 = tape.silu(h1)?
         let h2 = tape.linear(a1, w2, b2)?
@@ -167,7 +167,7 @@ priv fn run(steps_req: u64) needs { std.sys.Stdio } fails { torch.Error, std.sys
             iv[r * IN_DIM + 1u64] = xv[r * 2u64 + 1u64]
             iv[r * IN_DIM + 2u64] = t
         }
-        let xid = tape.leaf(inp, [N, IN_DIM])?
+        let xid = tape.constant(inp, [N, IN_DIM])?
         let h1 = tape.linear(xid, w1, b1)?
         let a1 = tape.silu(h1)?
         let h2 = tape.linear(a1, w2, b2)?

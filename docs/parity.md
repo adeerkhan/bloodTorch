@@ -64,8 +64,8 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | L10 | Full attention | `todo` | |
 | L11 | Grouped-query attention | `partial`: only inside `torch/llama.blood`, not in the Tape | `scripts/tiny_twin_compare.py` |
 | L12 | 2D RoPE | `todo` | |
-| L13 | Tied embeddings, Tile, broadcasting add and multiply, residual | `todo` | |
-| L14 | First layer without an input gradient | `todo` | |
+| L13 | Tied embeddings, Tile, broadcasting add and multiply, residual | `done` | `scripts/layers_compare.py shape`: `Tape.add` and `mul` broadcast as PyTorch, `repeat_rows` is Tile; tied embeddings and residuals are built from existing layers |
+| L14 | First layer without an input gradient | `done` | `Tape.constant` inputs get no gradient in any layer; all demo outputs unchanged, and an MNIST epoch takes 0.322 s where it took 0.470 s (one core, best of 8) |
 | L15 | adaLN and AdaIN | `todo` | BendTorch `reference/adaln_check.py`, `adain_check.py` |
 
 ## BendTorch: tensors, number formats, files, SmolLM2

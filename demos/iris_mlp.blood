@@ -56,7 +56,7 @@ priv fn standardise(mut xs: Vec<f32>, rows: u64, cols: u64) {
 /// The logits and the loss node for all 150 rows.
 priv fn forward(mut tape: torch.Tape, xs: [f32], ys: [u64]) -> (u64, u64) fails { torch.Error } {
     let p = tape.params.clone()
-    let x = tape.leaf(xs.to_vec(), [N, IN_DIM])?
+    let x = tape.constant(xs.to_vec(), [N, IN_DIM])?
     let z = tape.linear(x, p[0], p[1])?
     let h = tape.relu(z)?
     let logits = tape.linear(h, p[2], p[3])?

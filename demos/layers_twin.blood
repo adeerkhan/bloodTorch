@@ -73,6 +73,24 @@ priv fn forward(mut t: torch.Tape, c: Case, x: [u64]) -> u64 fails { torch.Error
         "dropout" => t.dropout(x[0], c.nums[0], c.ints[0].to_u32(), c.ints[1].to_u32())?,
         "cross_entropy" => t.cross_entropy(x[0], c.ids.view_of())?,
         "mse" => t.mse(x[0], c.nums.view_of())?,
+        "add" => t.add(x[0], x[1])?,
+        "mul" => t.mul(x[0], x[1])?,
+        "reshape" => t.reshape(x[0], c.ints.clone())?,
+        "transpose" => t.transpose(x[0])?,
+        "repeat_rows" => t.repeat_rows(x[0], c.ints[0])?,
+        "linear" => t.linear(x[0], x[1], x[2])?,
+        "linear_nb" => t.linear_nb(x[0], x[1])?,
+        "tied" => {
+            // the embedding table is also the output layer: its two gradients add up
+            let h = t.embedding(x[0], c.ids.view_of())?
+            let mixed = t.linear_nb(h, x[1])?
+            let out = t.transpose(x[0])?
+            t.linear_nb(mixed, out)?
+        }
+        "residual" => {
+            let f = t.rms_norm(x[0], x[1], c.nums[0])?
+            t.add(x[0], f)?
+        }
         "embedding" => t.embedding(x[0], c.ids.view_of())?,
         "layer_norm" => t.layer_norm(x[0], x[1], x[2], c.nums[0])?,
         "rms_norm" => t.rms_norm(x[0], x[1], c.nums[0])?,
@@ -88,7 +106,12 @@ priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } f
     let t = torch.Tape.new()
     let inputs = c.data.len() - if is_loss(c.op) { 0u64 } else { 1u64 }
     let x: Vec<u64> = []
-    for i in 0..inputs { x.push(t.leaf(c.data[i].clone(), c.shapes[i].clone())?) }
+    // The linear cases list the inputs that are constants, which get no gradient.
+    let fixed: Vec<u64> = if c.op == "linear" || c.op == "linear_nb" { c.ints.clone() } else { [] }
+    for i in 0..inputs {
+        let (data, shape) = (c.data[i].clone(), c.shapes[i].clone())
+        x.push(if fixed.contains(i) { t.constant(data, shape)? } else { t.leaf(data, shape)? })
+    }
     let y = forward(mut t, c, x.view_of())?
     // The gradient of sum(y * dy) with respect to y is dy.
     let root = if is_loss(c.op) { y } else {
@@ -97,7 +120,9 @@ priv fn results(c: Case, par: bool) -> Vec<Vec<f32>> needs { std.tasks.Tasks } f
     }
     if par { t.backward_par(root)? } else { t.backward(root)? }
     let out: Vec<Vec<f32>> = [t.value_of(y).to_vec()]
-    for id in x { out.push(t.grad_of(id).to_vec()) }
+    for i in 0..inputs {
+        if !fixed.contains(i) { out.push(t.grad_of(x[i]).to_vec()) }
+    }
     out
 }
 

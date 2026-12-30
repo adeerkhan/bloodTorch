@@ -130,7 +130,7 @@ priv fn test_hits(
         let start = s * batch
         let b = std.num.min(batch, n - start)
         let xb = tx[start * dim .. (start + b) * dim].to_vec()
-        let xid = tape.leaf(xb, [b, dim])?
+        let xid = tape.constant(xb, [b, dim])?
         let h = tape.linear(xid, w1, b1)?
         let a = tape.relu(h)?
         let logits = tape.linear(a, w2, b2)?
@@ -189,7 +189,7 @@ priv fn train<O: torch.Optimizer>(cfg: Config, move opt: O) needs { std.sys.Fs, 
             let b = std.num.min(batch, train_n - start)
             let xb = train_x[start * dim .. (start + b) * dim].to_vec()
             let tb = train_y[start..start + b].to_vec()
-            let xid = tape.leaf(xb, [b, dim])?
+            let xid = tape.constant(xb, [b, dim])?
             let h = tape.linear(xid, w1, b1)?
             let a = tape.relu(h)?
             let logits = tape.linear(a, w2, b2)?

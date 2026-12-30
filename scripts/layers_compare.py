@@ -203,6 +203,8 @@ def shape(c):
                   lambda x: x.repeat_interleave(times, 0), ints=[times], g=g)
         c.add(f"reshape {seed}", "reshape", [torch.randn(2, 3, 4, generator=g)], lambda x: x.reshape(6, 4),
               ints=[6, 4], g=g, exact=True)
+        for rows, cols in ((3, 5), (1, 4), (17, 9)):
+            c.add(f"transpose {seed} {rows} {cols}", "transpose", [torch.randn(rows, cols, generator=g)], lambda x: x.T, g=g, exact=True)
         ids = [3, 0, 3, 6, 3]  # repeated rows: their gradients add up
         c.add(f"embedding {seed}", "embedding", [torch.randn(7, 4, generator=g)],
               lambda e: F.embedding(torch.tensor(ids), e), ids=ids, g=g)

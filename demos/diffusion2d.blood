@@ -92,7 +92,7 @@ priv fn sample_input(t: u64, x: [f32]) -> Vec<f32> {
 }
 
 priv fn forward_loss(mut lm: Model, inp: [f32], tgt: [f32]) -> u64 fails { torch.Error } {
-    let xid = lm.tape.leaf(inp.to_vec(), [N, IN_DIM])?
+    let xid = lm.tape.constant(inp.to_vec(), [N, IN_DIM])?
     let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
     let a1 = lm.tape.silu(h1)?
     let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?
@@ -102,7 +102,7 @@ priv fn forward_loss(mut lm: Model, inp: [f32], tgt: [f32]) -> u64 fails { torch
 }
 
 pub fn Model.predict(mut lm: Model, inp: [f32]) -> Vec<f32> fails { torch.Error } {
-    let xid = lm.tape.leaf(inp.to_vec(), [N, IN_DIM])?
+    let xid = lm.tape.constant(inp.to_vec(), [N, IN_DIM])?
     let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
     let a1 = lm.tape.silu(h1)?
     let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?

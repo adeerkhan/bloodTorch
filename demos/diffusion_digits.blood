@@ -58,7 +58,7 @@ pub fn Model.new() -> Model fails { torch.Error } {
 
 priv fn forward_loss(mut lm: Model, inp: [f32], tgt: [f32]) -> u64 fails { torch.Error }
     requires inp.len() == N * IN_DIM && tgt.len() == N * D {
-    let xid = lm.tape.leaf(inp.to_vec(), [N, IN_DIM])?
+    let xid = lm.tape.constant(inp.to_vec(), [N, IN_DIM])?
     let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
     let a1 = lm.tape.silu(h1)?
     let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?
@@ -70,7 +70,7 @@ priv fn forward_loss(mut lm: Model, inp: [f32], tgt: [f32]) -> u64 fails { torch
 /// Forward only, for inference: returns `[rows, D]` noise predictions.
 pub fn Model.predict(mut lm: Model, inp: [f32], rows: u64) -> Vec<f32> fails { torch.Error }
     requires inp.len() == rows * IN_DIM {
-    let xid = lm.tape.leaf(inp.to_vec(), [rows, IN_DIM])?
+    let xid = lm.tape.constant(inp.to_vec(), [rows, IN_DIM])?
     let h1 = lm.tape.linear(xid, lm.w1, lm.b1)?
     let a1 = lm.tape.silu(h1)?
     let h2 = lm.tape.linear(a1, lm.w2, lm.b2)?

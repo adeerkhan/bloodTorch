@@ -151,7 +151,7 @@ priv fn evaluate(
         let start = s * batch
         let b = std.num.min(batch, n - start)
         let xb = x[start * dim .. (start + b) * dim].to_vec()
-        let xid = tape.leaf(xb, [b, dim])?
+        let xid = tape.constant(xb, [b, dim])?
         let h = tape.linear(xid, w1, b1)?
         let a = tape.relu(h)?
         let logits = tape.linear(a, w2, b2)?
@@ -236,7 +236,7 @@ priv fn train(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
                 tb.push(train_y[idx])
             }
             let tp1 = std.perf.now_ns()
-            let xid = tape.leaf(xb, [b, dim])?
+            let xid = tape.constant(xb, [b, dim])?
             let h = if cfg.parallel { tape.linear_par(xid, w1, b1)? } else { tape.linear(xid, w1, b1)? }
             let a = tape.relu(h)?
             let logits = if cfg.parallel { tape.linear_par(a, w2, b2)? } else { tape.linear(a, w2, b2)? }
