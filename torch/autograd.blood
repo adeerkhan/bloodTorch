@@ -645,12 +645,12 @@ pub fn Tape.mse(mut t: Tape, pred: u64, targets: [f32]) -> u64 fails { Error } {
     let pv = t.nodes[pred].value.view_of()
     if targets.len() != pv.len() { fail Error.ShapeMismatch }
     if pv.len() == 0u64 { fail Error.ZeroDim }
-    let acc: f32 = 0.0f32
+    let acc: f64 = 0.0
     for i in 0..pv.len() {
         let d = pv[i] - targets[i]
-        acc += d * d
+        acc += (d * d).to_f64()
     }
-    let loss = acc / pv.len().to_f32()
+    let loss = (acc / pv.len().to_f64()).to_f32()
     let value: Vec<f32> = [loss]
     let shape = t.nodes[pred].shape.clone()
     let id = t.nodes.len()

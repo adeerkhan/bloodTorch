@@ -196,6 +196,34 @@ test "cross entropy matches hand-computed logits" {
     assert close(probs.data[2] + probs.data[1] + probs.data[0], 1.0f32, 1e-5f32)
 }
 
+/// Whether `got` is within one part in a million of `want`.
+priv fn within_ppm(got: f32, want: f64) -> bool {
+    (got.to_f64() - want).abs() <= 1e-6f64 * want.abs()
+}
+
+test "sums, means and mean losses stay accurate over a million values" {
+    let n: u64 = 1000003
+    let t = torch.Tensor.from_data(Vec.filled(n, 0.1f32), [n])?
+    let each = 0.1f32.to_f64()
+    assert within_ppm(t.sum(), each * n.to_f64())
+    assert within_ppm(t.mean(), each)
+
+    let tape = torch.Tape.new()
+    let pred = tape.leaf(Vec.filled(n, 0.1f32), [n])?
+    let mse = tape.mse(pred, Vec.filled(n, 0.0f32).view_of())?
+    assert within_ppm(tape.value_of(mse)[0], each * each)
+
+    // Every row is `ln(1 + e^-0.5)`.
+    let logits: Vec<f32> = Vec.with_capacity(2 * n)
+    for _ in 0..n {
+        logits.push(0.5f32)
+        logits.push(0.0f32)
+    }
+    let probs = Vec.filled(2 * n, 0.0f32)
+    let loss = torch.cross_entropy_f32(logits.view_of(), Vec.filled(n, 0u64).view_of(), mut probs.view_of_mut(), n, 2)?
+    assert within_ppm(loss, 0.4740769841801067f64)
+}
+
 test "counter noise, temb, lin_alphas and rungs match Bend-lab's reference" {
     let n = torch.noise_of(0u64, 8u64)
     let want: [f32; 8] = [0.41034016f32, 1.1026458f32, -0.49504882f32, -0.6494084f32, 0.5551125f32, 0.39549133f32, 0.07851227f32, -0.52161753f32]

@@ -173,16 +173,21 @@ pub fn Tensor.tanh(t: Tensor) -> Tensor {
     out
 }
 
+/// Sum of `xs`, added up in `f64`: a running `f32` total is 1% off after a million 0.1s.
+priv fn sum_f64(xs: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for x in xs { s += x.to_f64() }
+    s
+}
+
 /// Sum of all elements.
 pub fn Tensor.sum(t: Tensor) -> f32 {
-    let s: f32 = 0.0
-    for x in t.data { s += x }
-    s
+    sum_f64(t.data.view_of()).to_f32()
 }
 
 /// Mean of all elements.
 pub fn Tensor.mean(t: Tensor) -> f32 {
-    t.sum() / t.data.len().to_f32()
+    (sum_f64(t.data.view_of()) / t.data.len().to_f64()).to_f32()
 }
 
 // --- Matrix kernels -----------------------------------------------------------
@@ -432,7 +437,7 @@ pub fn transpose_f32(a: [f32], mut out: [f32], m: u64, n: u64)
 /// Writes the row softmax probabilities into `probs` and returns the mean loss.
 pub fn cross_entropy_f32(logits: [f32], targets: [u64], mut probs: [f32], rows: u64, cols: u64) -> f32 fails { Error }
     requires logits.len() == rows * cols && targets.len() == rows && probs.len() == rows * cols {
-    let total: f32 = 0.0
+    let total: f64 = 0.0
     for i in 0..rows {
         let base = i * cols
         let t = targets[i]
@@ -451,9 +456,9 @@ pub fn cross_entropy_f32(logits: [f32], targets: [u64], mut probs: [f32], rows: 
         let inv = 1.0f32 / sum
         for c in 0..cols { probs[base + c] *= inv }
         // logsumexp - logit[target]
-        total += (mx + std.f32.ln(sum)) - logits[base + t]
+        total += ((mx + std.f32.ln(sum)) - logits[base + t]).to_f64()
     }
-    total / rows.to_f32()
+    (total / rows.to_f64()).to_f32()
 }
 
 /// `matmul` for rank-2 tensors.
