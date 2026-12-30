@@ -151,47 +151,36 @@ test "reset keeps parameters and drops graph nodes" {
     assert tape.grad_of(w) == [1.0f32, 1.0f32]
 }
 
-test "backward_par matches backward on a two-layer MLP" {
-    let x: Vec<f32> = [0.5f32, -1.0f32, 0.25f32, -0.5f32, 0.75f32, 1.5f32]
-    let targets: Vec<u64> = [1, 0]
-    let w1: Vec<f32> = [
-        0.1f32, -0.2f32, 0.3f32, 0.4f32,
-        -0.5f32, 0.6f32, -0.7f32, 0.8f32,
-        0.9f32, -0.1f32, 0.2f32, -0.3f32,
-    ]
-    let b1: Vec<f32> = [0.05f32, -0.05f32, 0.1f32, -0.1f32]
-    let w2: Vec<f32> = [0.2f32, -0.4f32, 0.6f32, -0.8f32, 0.3f32, 0.5f32, -0.1f32, 0.7f32]
-    let b2: Vec<f32> = [0.01f32, -0.02f32]
+/// Loss bits, then the gradient bits of `x` and all four parameters, for
+/// `cross_entropy(linear_nb(relu(linear(x, w1, b)), w2) @ w3)`.
+priv fn three_product_grads(m: u64, par: bool) -> Vec<u32> needs { std.tasks.Tasks } fails { torch.Error } {
+    let (k, h, n) = (29u64, 35u64, 18u64)
+    let rng = std.rand.seeded(77)
     let tape = torch.Tape.new()
-    let xid = tape.leaf(x.clone(), [2, 3])?
-    let w1id = tape.param(w1.clone(), [3, 4])?
-    let b1id = tape.param(b1.clone(), [4])?
-    let w2id = tape.param(w2.clone(), [4, 2])?
-    let b2id = tape.param(b2.clone(), [2])?
-    let h = tape.linear(xid, w1id, b1id)?
-    let h2 = tape.relu(h)?
-    let logits = tape.linear(h2, w2id, b2id)?
-    let loss = tape.cross_entropy(logits, targets)?
-    tape.backward(loss)?
-    let g_seq: Vec<Vec<f32>> = []
-    for pid in tape.params { g_seq.push(tape.grad_of(pid).to_vec()) }
-    tape.reset()
+    let x = tape.param(torch.init_normal_vec(mut rng, m * k, 1.0f32), [m, k])?
+    let w1 = tape.param(torch.init_normal_vec(mut rng, k * h, 0.3f32), [k, h])?
+    let b = tape.param(torch.init_normal_vec(mut rng, h, 0.3f32), [h])?
+    let w2 = tape.param(torch.init_normal_vec(mut rng, h * n, 0.3f32), [h, n])?
+    let w3 = tape.param(torch.init_normal_vec(mut rng, n * 10, 0.3f32), [n, 10])?
+    let targets: Vec<u64> = []
+    for r in 0..m { targets.push((r * 7) % 10) }
+    let y1 = tape.relu(if par { tape.linear_par(x, w1, b)? } else { tape.linear(x, w1, b)? })?
+    let y3 = tape.matmul(tape.linear_nb(y1, w2)?, w3)?
+    let loss = tape.cross_entropy(y3, targets.view_of())?
+    if par { tape.backward_par(loss)? } else { tape.backward(loss)? }
+    let out: Vec<u32> = [tape.value_of(loss)[0].to_bits()]
+    for pid in tape.params { for g in tape.grad_of(pid) { out.push(g.to_bits()) } }
+    out
+}
+
+test "parallel forward and backward give the bits of the sequential ones" {
     provide { std.tasks.PoolTasks } {
-        let xid2 = tape.leaf(x.clone(), [2, 3])?
-        let h3 = tape.linear_par(xid2, w1id, b1id)?
-        let h4 = tape.relu(h3)?
-        let logits2 = tape.linear_par(h4, w2id, b2id)?
-        let loss2 = tape.cross_entropy(logits2, targets)?
-        tape.backward_par(loss2)?
-        for pi in 0..tape.params.len() {
-            let pid = tape.params[pi]
-            let gp = tape.grad_of(pid)
-            assert gp.len() == g_seq[pi].len()
-            for j in 0..gp.len() {
-                assert close_tol(gp[j], g_seq[pi][j], 1e-5f32)
-            }
+        // Below, at and past the 4-row and 16-row chunks, with leftovers.
+        for m in [1u64, 3, 4, 5, 37, 128, 131] {
+            let seq = three_product_grads(m, false)?
+            assert seq.len() == 1 + m * 29 + 29 * 35 + 35 + 35 * 18 + 18 * 10
+            assert three_product_grads(m, true)? == seq
         }
-        tape.reset()
     }
 }
 
