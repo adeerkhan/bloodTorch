@@ -1,0 +1,87 @@
+/// Tests that reach the `priv` kernels, so they live in the package's own namespace.
+namespace torch
+
+test "exp_nonpos is within 1.5e-7 relative of a float64 exp and is zero below -87.4" {
+    let worst: f64 = 0.0
+    for i in 0..60000u64 {
+        let lanes: [f32; 8] = [0.0f32; 8]
+        for j in 0..8 { lanes[j] = -((i * 8 + j).to_f32() * 0.000_181_9f32) }
+        let got: [f32; 8] = std.simd.f32x8.to_array(exp_nonpos(std.simd.f32x8.from_array(lanes)))
+        for j in 0..8 {
+            let want = std.f64.exp(lanes[j].to_f64())
+            worst = std.num.max(worst, (got[j].to_f64() - want).abs() / want)
+        }
+    }
+    assert worst <= 1.5e-7f64
+    let edge = exp_nonpos(std.simd.f32x8.from_array([0.0f32, -0.0f32, -87.3f32, -87.4f32, -104.0f32, -3.0e38f32, std.f32.from_bits(0xff800000u32), std.f32.from_bits(0x7fc00000u32)]))
+    assert edge.lane(0) == 1.0f32 && edge.lane(1) == 1.0f32 && edge.lane(2) > 0.0f32
+    for j in 3..7 { assert edge.lane(j) == 0.0f32 }
+    assert edge.lane(7) != edge.lane(7)
+}
+
+/// Causal attention output for query head `h` of row `i`, in `f64`. `kh` is the key/value head it
+/// reads, `[q_heads, kv_heads]` give each side's width, and rows of one batch are `seq` apart.
+priv fn attention_ref(q: [f32], k: [f32], v: [f32], b: u64, seq: u64, i: u64, h: u64, kh: u64, heads: [u64; 2], hd: u64) -> Vec<f64> {
+    let scores: Vec<f64> = []
+    let total: f64 = 0.0
+    for j in 0..=i {
+        let dot: f64 = 0.0
+        for d in 0..hd {
+            dot += q[(b * seq + i) * heads[0] * hd + h * hd + d].to_f64() * k[(b * seq + j) * heads[1] * hd + kh * hd + d].to_f64()
+        }
+        let e = std.f64.exp(dot / std.f64.sqrt(hd.to_f64()))
+        scores.push(e)
+        total += e
+    }
+    let out = Vec.filled(hd, 0.0f64)
+    for j in 0..=i {
+        for d in 0..hd { out[d] += scores[j] / total * v[(b * seq + j) * heads[1] * hd + kh * hd + d].to_f64() }
+    }
+    out
+}
+
+test "attention output matches a float64 reference for every head and position" {
+    let rng = std.rand.seeded(31)
+    let (batch, heads, hd) = (2u64, 3u64, 4u64)
+    for seq in [1u64, 7, 8, 13] {
+        let n = batch * seq * heads * hd
+        let q = init_normal_vec(mut rng, n, 1.0f32)
+        let k = init_normal_vec(mut rng, n, 1.0f32)
+        let v = init_normal_vec(mut rng, n, 1.0f32)
+        let tape = Tape.new()
+        let shape: Vec<u64> = [batch * seq, heads * hd]
+        let out = tape.attention(tape.leaf(q.clone(), shape.clone())?, tape.leaf(k.clone(), shape.clone())?, tape.leaf(v.clone(), shape.clone())?, batch, seq, heads)?
+        for b in 0..batch {
+            for i in 0..seq {
+                for h in 0..heads {
+                    let want = attention_ref(q.view_of(), k.view_of(), v.view_of(), b, seq, i, h, h, [heads, heads], hd)
+                    for d in 0..hd {
+                        let got = tape.value_of(out)[(b * seq + i) * heads * hd + h * hd + d].to_f64()
+                        assert (got - want[d]).abs() <= 1e-6f64 + 1e-6f64 * want[d].abs()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Llama's grouped-query attention matches the same float64 reference" {
+    let rng = std.rand.seeded(32)
+    let (batch, hd) = (2u64, LLAMA_HD)
+    let kv_heads = LLAMA_KVD / hd
+    let q = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_D, 1.0f32)
+    let k = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_KVD, 1.0f32)
+    let v = init_normal_vec(mut rng, batch * LLAMA_T * LLAMA_KVD, 1.0f32)
+    let (core, _) = attention_fwd(q.view_of(), k.view_of(), v.view_of(), batch)
+    for b in 0..batch {
+        for i in 0..LLAMA_T {
+            for h in 0..LLAMA_H {
+                let want = attention_ref(q.view_of(), k.view_of(), v.view_of(), b, LLAMA_T, i, h, h * kv_heads / LLAMA_H, [LLAMA_H, kv_heads], hd)
+                for d in 0..hd {
+                    let got = core[(b * LLAMA_T + i) * LLAMA_D + h * hd + d].to_f64()
+                    assert (got - want[d]).abs() <= 1e-6f64 + 1e-6f64 * want[d].abs()
+                }
+            }
+        }
+    }
+}

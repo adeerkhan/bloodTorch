@@ -238,7 +238,7 @@ pub fn Tape.tanh(mut t: Tape, a: u64) -> u64 fails { Error } {
     id
 }
 
-/// Row-wise softmax over a rank-2 tensor `[rows, cols]`. Saves the probabilities.
+/// Row-wise softmax over a rank-2 tensor `[rows, cols]`.
 pub fn Tape.softmax(mut t: Tape, a: u64) -> u64 fails { Error } {
     if a >= t.nodes.len() { fail Error.BadShape }
     if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
@@ -250,24 +250,11 @@ pub fn Tape.softmax(mut t: Tape, a: u64) -> u64 fails { Error } {
     let xv = t.nodes[a].value.view_of()
     for r in 0..rows {
         let base = r * cols
-        let mx: f32 = xv[base]
-        for c in 1..cols {
-            let v = xv[base + c]
-            if v > mx { mx = v }
-        }
-        let sum: f32 = 0.0f32
-        for c in 0..cols {
-            let e = std.f32.exp(xv[base + c] - mx)
-            pv[base + c] = e
-            sum += e
-        }
-        let inv = 1.0f32 / sum
-        for c in 0..cols { pv[base + c] *= inv }
+        let _ = softmax_row(xv[base..base + cols], mut pv[base..base + cols])
     }
     let shape = t.nodes[a].shape.clone()
-    let value = probs.clone()
     let id = t.nodes.len()
-    t.nodes.push(Node { op: .Softmax, a, value, shape, saved: probs })
+    t.nodes.push(Node { op: .Softmax, a, value: probs, shape })
     id
 }
 
@@ -286,24 +273,11 @@ pub fn Tape.softmax_causal(mut t: Tape, a: u64, seq_len: u64) -> u64 fails { Err
     for r in 0..rows {
         let base = r * cols
         let limit = (r % seq_len) + 1u64
-        let mx: f32 = xv[base]
-        for c in 1..limit {
-            let v = xv[base + c]
-            if v > mx { mx = v }
-        }
-        let sum: f32 = 0.0f32
-        for c in 0..limit {
-            let e = std.f32.exp(xv[base + c] - mx)
-            pv[base + c] = e
-            sum += e
-        }
-        let inv = 1.0f32 / sum
-        for c in 0..limit { pv[base + c] *= inv }
+        let _ = softmax_row(xv[base..base + limit], mut pv[base..base + limit])
     }
     let shape = t.nodes[a].shape.clone()
-    let value = probs.clone()
     let id = t.nodes.len()
-    t.nodes.push(Node { op: .SoftmaxCausal, a, value, shape, saved: probs })
+    t.nodes.push(Node { op: .SoftmaxCausal, a, value: probs, shape })
     id
 }
 
@@ -586,26 +560,16 @@ pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: 
                 let qrow = bi * seq_len + i
                 let qbase = qrow * d + hi * hd
                 let pbase = ((bi * heads + hi) * seq_len + i) * seq_len
-                let mx: f32 = -1.0e30f32
                 for j in 0..=i {
                     let krow = bi * seq_len + j
                     let kbase = krow * d + hi * hd
                     let dot: f32 = 0.0f32
                     for dd in 0..hd { dot += qv[qbase + dd] * kv[kbase + dd] }
-                    let sc = dot * scale
-                    sv[j] = sc
-                    if sc > mx { mx = sc }
+                    sv[j] = dot * scale
                 }
-                let sum: f32 = 0.0f32
+                let _ = softmax_row(sv[0..i + 1], mut pv[pbase..pbase + i + 1])
                 for j in 0..=i {
-                    let e = std.f32.exp(sv[j] - mx)
-                    sv[j] = e
-                    sum += e
-                }
-                let inv = 1.0f32 / sum
-                for j in 0..=i {
-                    let p = sv[j] * inv
-                    pv[pbase + j] = p
+                    let p = pv[pbase + j]
                     let vrow = bi * seq_len + j
                     let vbase = vrow * d + hi * hd
                     for dd in 0..hd { ov[qbase + dd] += p * vv[vbase + dd] }
@@ -728,7 +692,7 @@ priv fn softmax_backward(mut t: Tape, idx: u64, causal: bool, seq_len: u64) {
     let rows = t.nodes[idx].shape[0]
     let cols = t.nodes[idx].shape[1]
     let g = t.nodes[idx].grad.clone()
-    let p = t.nodes[idx].saved.clone()
+    let p = t.nodes[idx].value.clone()
     let dx = Vec.filled(rows * cols, 0.0f32)
     let dxv = dx.view_of_mut()
     for r in 0..rows {

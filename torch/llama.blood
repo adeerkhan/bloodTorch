@@ -424,7 +424,6 @@ priv fn attention_fwd(q: [f32], k: [f32], v: [f32], batch: u64) -> (Vec<f32>, Ve
             for i in 0..LLAMA_T {
                 let qrow = b * LLAMA_T + i
                 let scores: [f32; 16] = [0.0f32; 16]
-                let mx: f32 = -1.0e30f32
                 let j: u64 = 0
                 while j <= i {
                     let krow = b * LLAMA_T + j
@@ -434,25 +433,14 @@ priv fn attention_fwd(q: [f32], k: [f32], v: [f32], batch: u64) -> (Vec<f32>, Ve
                     for d in 0..LLAMA_HD {
                         dot += q[qbase + d] * k[kbase + d]
                     }
-                    let sc = dot * LLAMA_SCALE
-                    scores[j] = sc
-                    if sc > mx { mx = sc }
+                    scores[j] = dot * LLAMA_SCALE
                     j += 1
                 }
-                let sum: f32 = 0.0f32
-                j = 0
-                while j <= i {
-                    let e = std.f32.exp(scores[j] - mx)
-                    scores[j] = e
-                    sum += e
-                    j += 1
-                }
-                let inv = 1.0f32 / sum
                 let pbase = ((b * LLAMA_H + h) * LLAMA_T + i) * LLAMA_T
+                let _ = softmax_row(scores[0..i + 1], mut pv[pbase..pbase + i + 1])
                 j = 0
                 while j <= i {
-                    let p = scores[j] * inv
-                    pv[pbase + j] = p
+                    let p = pv[pbase + j]
                     let krow = b * LLAMA_T + j
                     let vbase = krow * LLAMA_KVD + kvh * LLAMA_HD
                     let obase = qrow * LLAMA_D + h * LLAMA_HD

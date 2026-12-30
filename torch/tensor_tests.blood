@@ -224,6 +224,77 @@ test "sums, means and mean losses stay accurate over a million values" {
     assert within_ppm(loss, 0.4740769841801067f64)
 }
 
+/// Softmax of `x` in `f64`.
+priv fn softmax_ref(x: [f32]) -> Vec<f64> {
+    let mx = x[0]
+    for v in x { if v > mx { mx = v } }
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    let sum: f64 = 0.0
+    for v in x {
+        let e = std.f64.exp(v.to_f64() - mx.to_f64())
+        out.push(e)
+        sum += e
+    }
+    for j in 0..out.len() { out[j] = out[j] / sum }
+    out
+}
+
+test "softmax matches a float64 softmax for every row length and spread" {
+    let rng = std.rand.seeded(21)
+    for n in 1..=40u64 {
+        for spread in [0.01f32, 1.0f32, 20.0f32, 200.0f32] {
+            let x = torch.init_normal_vec(mut rng, n, spread)
+            let want = softmax_ref(x.view_of())
+            let tape = torch.Tape.new()
+            let a = tape.leaf(x.clone(), [1, n])?
+            let s = tape.softmax(a)?
+            let probs = Vec.filled(n, 0.0f32)
+            let t = n / 2
+            let loss = torch.cross_entropy_f32(x.view_of(), [t], mut probs.view_of_mut(), 1, n)?
+            let mx = x[0]
+            for v in x { if v > mx { mx = v } }
+            let lse: f64 = 0.0
+            for v in x { lse += std.f64.exp(v.to_f64() - mx.to_f64()) }
+            let want_loss = mx.to_f64() + std.f64.ln(lse) - x[t].to_f64()
+            assert (loss.to_f64() - want_loss).abs() <= 1e-6f64 + 1e-6f64 * (want_loss.abs() + mx.to_f64().abs())
+            for j in 0..n {
+                let got = tape.value_of(s)[j].to_f64()
+                // Rounding `x - max` to `f32` alone moves `e^(x - max)` by `6e-8` times the gap.
+                let gap = mx.to_f64() - x[j].to_f64()
+                assert (got - want[j]).abs() <= (1e-6f64 + 6e-8f64 * gap) * want[j] + 1e-37f64
+                assert probs[j].to_bits() == tape.value_of(s)[j].to_bits()
+            }
+        }
+    }
+}
+
+test "softmax keeps masked, overflowing and NaN logits apart" {
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    for n in [3u64, 8, 11, 16, 19] {
+        for at in 0..n {
+            let tape = torch.Tape.new()
+            // A masked position gets exactly zero and the rest share the row.
+            let x = Vec.filled(n, 2.0f32)
+            x[at] = -inf
+            let s = tape.softmax(tape.leaf(x, [1, n])?)?
+            for j in 0..n {
+                let p = tape.value_of(s)[j]
+                assert if j == at { p == 0.0f32 } else { close(p, 1.0f32 / (n - 1).to_f32(), 1e-7f32) }
+            }
+            // One huge logit takes the whole row.
+            let y = Vec.filled(n, -3.0e38f32)
+            y[at] = 3.0e38f32
+            let h = tape.softmax(tape.leaf(y, [1, n])?)?
+            for j in 0..n { assert tape.value_of(h)[j] == if j == at { 1.0f32 } else { 0.0f32 } }
+            let z = Vec.filled(n, 0.5f32)
+            z[at] = nan
+            let q = tape.softmax(tape.leaf(z, [1, n])?)?
+            for p in tape.value_of(q) { assert p != p }
+        }
+    }
+}
+
 test "counter noise, temb, lin_alphas and rungs match Bend-lab's reference" {
     let n = torch.noise_of(0u64, 8u64)
     let want: [f32; 8] = [0.41034016f32, 1.1026458f32, -0.49504882f32, -0.6494084f32, 0.5551125f32, 0.39549133f32, 0.07851227f32, -0.52161753f32]

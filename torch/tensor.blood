@@ -433,6 +433,85 @@ pub fn transpose_f32(a: [f32], mut out: [f32], m: u64, n: u64)
     }
 }
 
+/// `2^k` for a lane of [[exp_nonpos]]'s `t`, which holds `k` in its low bits.
+@inline(always)
+@overflow(wrap)
+priv fn pow2_lane(t: f32) -> f32 { std.f32.from_bits((t.to_bits() + 127u32) << 23u32) }
+
+/// `e^x` for lanes at or below zero. NaN stays NaN, and answers that would be subnormal
+/// (`x` below about -87.3) are zero.
+@inline(always)
+priv fn exp_nonpos(x: simd<f32, 8>) -> simd<f32, 8> {
+    // x = k ln2 + r with |r| <= ln2 / 2. Adding 1.5 * 2^23 rounds to the nearest whole k.
+    let whole = std.simd.f32x8.splat(12582912.0f32)
+    let t = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.442_695_02f32), whole)
+    let k = t - whole
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-0.693_145_751_953_125f32), x)
+    r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-0.000_001_428_606_765_330_187f32), r)
+    // Taylor series of e^r to degree 7.
+    let p = std.simd.f32x8.fma(r, std.simd.f32x8.splat(0.000_198_412_7f32), std.simd.f32x8.splat(0.001_388_888_9f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.008_333_333_3f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041_666_668f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.166_666_67f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    let b: [f32; 8] = std.simd.f32x8.to_array(t)
+    let scale = std.simd.f32x8.from_array([
+        pow2_lane(b[0]), pow2_lane(b[1]), pow2_lane(b[2]), pow2_lane(b[3]),
+        pow2_lane(b[4]), pow2_lane(b[5]), pow2_lane(b[6]), pow2_lane(b[7]),
+    ])
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(-87.336_545f32), std.simd.f32x8.splat(0.0f32), p * scale)
+}
+
+/// Softmax of `x` into `p`. Returns the largest logit and the sum of `e^(x - largest)`, so that
+/// log-sum-exp is `largest + ln(sum)`.
+priv fn softmax_row(x: [f32], mut p: [f32]) -> (f32, f32)
+    requires p.len() == x.len() && x.len() > 0 {
+    let n = x.len()
+    let w = (n / 8) * 8
+    // The last few logits, padded with minus infinity, which adds nothing to the sum.
+    let rest: [f32; 8] = [std.f32.from_bits(0xff800000u32); 8]
+    for j in w..n { rest[j - w] = x[j] }
+    let tail = std.simd.f32x8.from_array(rest)
+    let high = tail
+    let j: u64 = 0
+    while j < w {
+        high = std.simd.f32x8.max(high, std.simd.f32x8.load_slice(x, j))
+        j += 8
+    }
+    let mx = std.simd.f32x8.reduce_max(high)
+    let top = std.simd.f32x8.splat(mx)
+    let acc = std.simd.f32x8.splat(0.0f32)
+    j = 0
+    while j < w {
+        let e = exp_nonpos(std.simd.f32x8.load_slice(x, j) - top)
+        e.store_slice(mut p, j)
+        acc = acc + e
+        j += 8
+    }
+    if w < n {
+        let e = exp_nonpos(tail - top)
+        acc = acc + e
+        let last: [f32; 8] = std.simd.f32x8.to_array(e)
+        for q in w..n { p[q] = last[q - w] }
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    let inv = 1.0f32 / sum
+    let vinv = std.simd.f32x8.splat(inv)
+    j = 0
+    while j < w {
+        let scaled = std.simd.f32x8.load_slice(p, j) * vinv
+        scaled.store_slice(mut p, j)
+        j += 8
+    }
+    while j < n {
+        p[j] *= inv
+        j += 1
+    }
+    (mx, sum)
+}
+
 /// Mean cross-entropy over `rows` rows of `logits[rows, cols]` against class labels.
 /// Writes the row softmax probabilities into `probs` and returns the mean loss.
 pub fn cross_entropy_f32(logits: [f32], targets: [u64], mut probs: [f32], rows: u64, cols: u64) -> f32 fails { Error }
@@ -442,19 +521,7 @@ pub fn cross_entropy_f32(logits: [f32], targets: [u64], mut probs: [f32], rows: 
         let base = i * cols
         let t = targets[i]
         if t >= cols { fail Error.BadTarget }
-        let mx: f32 = logits[base]
-        for c in 1..cols {
-            let v = logits[base + c]
-            if v > mx { mx = v }
-        }
-        let sum: f32 = 0.0
-        for c in 0..cols {
-            let e = std.f32.exp(logits[base + c] - mx)
-            probs[base + c] = e
-            sum += e
-        }
-        let inv = 1.0f32 / sum
-        for c in 0..cols { probs[base + c] *= inv }
+        let (mx, sum) = softmax_row(logits[base..base + cols], mut probs[base..base + cols])
         // logsumexp - logit[target]
         total += ((mx + std.f32.ln(sum)) - logits[base + t]).to_f64()
     }

@@ -22,13 +22,13 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | F2 | Adam slowed down over 30x once moments went subnormal | `done` | MNIST epochs 2-6: 715 to 507 ms (all threads) |
 | F3 | SGD with momentum slowed down the same way, and its loop was scalar | `done` | 100,352 weights, one thread: 172 to 24 us per step; after 1,000 steps without gradient 8,646 to 21 us; same bits otherwise |
 | F4 | `Tensor.sum`, `Tensor.mean`, MSE and cross-entropy added up in one running `f32` | `done` | a million 0.1s: within 1e-6 relative, was off by about 1%. Norms still sum in `f32`: at widths up to 128 their scale is within 3e-7 |
-| F5 | Softmax and cross-entropy are scalar, in three copies | `todo` | 64x65: 0.0347 and 0.0295 ms; PyTorch 0.0072 and 0.0078 (one thread) |
+| F5 | Softmax and cross-entropy were scalar, in five copies | `done` | one 8-lane kernel, one thread: softmax 64x65 30.8 to 3.0 us (PyTorch 5.8), cross-entropy 30.5 to 4.1 us (PyTorch 6.4); worst of eight shapes 1.3x PyTorch |
 | F6 | Few rows times a very large matrix | `todo` | 4x1024x1024: 678 us; PyTorch 146 (one thread) |
 | F7 | Small matmuls gain little from threads | `todo` | 64x784x128: about 163 GFLOP/s; PyTorch 443 (separate runs) |
 | F8 | The looped transformer trains slower than PyTorch | `todo` | plain arm, 2,000 steps: 32.5 s; PyTorch 17.9 s (one thread) |
 | F9 | Adam's update was written twice, one of them scalar | `done` | one shared 8-lane kernel; Llama step 84 to 10 us (22,752 weights, one thread) |
 | F10 | `1 - beta` was computed in `f32` | `done` | betas are `f64` now. Second moments were off by 1.3e-5 relative, now within 1e-6. Training did not drift because of it: after 100 steps the tiny Llama was 0.5x as far from a float64 run as PyTorch before, 0.6x after |
-| F11 | `backward_par` is only tested to 1e-5, not for identical bits | `todo` | - |
+| F11 | `backward_par` was only tested to 1e-5 | `done` | identical bits for loss and every gradient, seven batch sizes from 1 to 131 |
 | F12 | diffusion-digits' final loss differs from both references | `todo` | Blood 0.0278, NumPy 0.0445, Bend 0.0417; cause unknown |
 | F13 | The looped arm differs from one Bend-lab record | `todo` | 2.1453705 here and in PyTorch, 2.2999907 recorded; cause unknown |
 | F14 | `demos/flow2d.blood`'s header gives the wrong weight decay | `todo` | says 0.1, runs 0.0 |
