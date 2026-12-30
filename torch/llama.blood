@@ -380,7 +380,7 @@ priv fn rmsnorm_bwd(dy: [f32], z: [f32], rstd: [f32], g: [f32], rows: u64, d: u6
 }
 
 priv fn rope_apply(x: [f32], heads: u64, invert: bool) -> Vec<f32> {
-    rope_rotate(x, LLAMA_T, heads, LLAMA_HD, 10000.0f32, invert)
+    rope_rotate(x, 1, LLAMA_T, heads, LLAMA_HD, 0, 10000.0f32, invert)
 }
 
 /// The sizes of the Llama's grouped-query attention over `batch` sequences.

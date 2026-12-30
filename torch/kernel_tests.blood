@@ -98,9 +98,10 @@ priv fn attention_grads_ref(g: [f32], q: [f32], k: [f32], v: [f32], s: AttnDims)
                 let qi = (b * s.seq + i) * s.heads * s.hd + h * s.hd
                 let kv = b * s.seq * s.kv_heads * s.hd + h * s.kv_heads / s.heads * s.hd
                 let step = s.kv_heads * s.hd
+                let end = if s.causal { i + 1 } else { s.seq }
                 let p: Vec<f64> = []
                 let total: f64 = 0.0
-                for j in 0..=i {
+                for j in 0..end {
                     let dot: f64 = 0.0
                     for d in 0..s.hd { dot += q[qi + d].to_f64() * k[kv + j * step + d].to_f64() }
                     p.push(std.f64.exp(dot * scale))
@@ -108,14 +109,14 @@ priv fn attention_grads_ref(g: [f32], q: [f32], k: [f32], v: [f32], s: AttnDims)
                 }
                 let gv: Vec<f64> = []
                 let mean: f64 = 0.0
-                for j in 0..=i {
+                for j in 0..end {
                     p[j] = p[j] / total
                     let dot: f64 = 0.0
                     for d in 0..s.hd { dot += g[qi + d].to_f64() * v[kv + j * step + d].to_f64() }
                     gv.push(dot)
                     mean += p[j] * dot
                 }
-                for j in 0..=i {
+                for j in 0..end {
                     let ds = p[j] * (gv[j] - mean) * scale
                     for d in 0..s.hd {
                         dq[qi + d] += ds * k[kv + j * step + d].to_f64()
@@ -138,17 +139,19 @@ test "attention gradients match plain float64 loops" {
     let rng = std.rand.seeded(33)
     // Short and long sequences, a head width that is not a multiple of 8, and shared key/value heads.
     for (seq, heads, kv_heads, hd) in [(1u64, 1u64, 1u64, 4u64), (3, 2, 2, 8), (9, 4, 2, 8), (21, 3, 3, 10), (18, 4, 1, 16)] {
-        let s = AttnDims { batch: 2, seq, heads, kv_heads, hd }
-        let q = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
-        let k = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
-        let v = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
-        let g = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
-        let (_, probs) = attention_forward(q.view_of(), k.view_of(), v.view_of(), s)
-        let (dq, dk, dv) = attention_grads(g.view_of(), q.view_of(), k.view_of(), v.view_of(), probs.view_of(), s)
-        let (wq, wk, wv) = attention_grads_ref(g.view_of(), q.view_of(), k.view_of(), v.view_of(), s)
-        assert_near(dq.view_of(), wq.view_of())
-        assert_near(dk.view_of(), wk.view_of())
-        assert_near(dv.view_of(), wv.view_of())
+        for causal in [true, false] {
+            let s = AttnDims { batch: 2, seq, heads, kv_heads, hd, causal }
+            let q = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
+            let k = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
+            let v = init_normal_vec(mut rng, 2 * seq * kv_heads * hd, 1.0f32)
+            let g = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
+            let (_, probs) = attention_forward(q.view_of(), k.view_of(), v.view_of(), s)
+            let (dq, dk, dv) = attention_grads(g.view_of(), q.view_of(), k.view_of(), v.view_of(), probs.view_of(), s)
+            let (wq, wk, wv) = attention_grads_ref(g.view_of(), q.view_of(), k.view_of(), v.view_of(), s)
+            assert_near(dq.view_of(), wq.view_of())
+            assert_near(dk.view_of(), wk.view_of())
+            assert_near(dv.view_of(), wv.view_of())
+        }
     }
 }
 
@@ -188,8 +191,8 @@ test "rope turns by position, keeps lengths, and undoes itself" {
     let rng = std.rand.seeded(35)
     let (seq, heads, hd) = (9u64, 2u64, 6u64)
     let x = init_normal_vec(mut rng, 2 * seq * heads * hd, 1.0f32)
-    let y = rope_rotate(x.view_of(), seq, heads, hd, 10000.0f32, false)
-    let back = rope_rotate(y.view_of(), seq, heads, hd, 10000.0f32, true)
+    let y = rope_rotate(x.view_of(), 1, seq, heads, hd, 0, 10000.0f32, false)
+    let back = rope_rotate(y.view_of(), 1, seq, heads, hd, 0, 10000.0f32, true)
     for r in 0..2 * seq {
         for h in 0..heads {
             for j in 0..hd / 2 {

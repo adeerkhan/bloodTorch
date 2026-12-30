@@ -115,6 +115,31 @@ priv fn forward(mut t: torch.Tape, c: Case, x: [u64], mut extra: Vec<Vec<f32>>) 
         "conv2d" => t.conv2d(x[0], x[1], bias(x), movement(c))?,
         "conv_transpose1d" => t.conv_transpose1d(x[0], x[1], bias(x), movement(c), c.ints[4])?,
         "max_pool2d" => t.max_pool2d(x[0], c.ints[0], c.ints[1])?,
+        "adaln" => {
+            // condition, hidden rows, then a weight and a bias for the gate, the gain, the shift, the norm
+            // and the last linear layer
+            let mood = t.silu(x[0])?
+            let gate = t.repeat_rows(t.linear(mood, x[2], x[3])?, c.ints[0])?
+            let gain = t.repeat_rows(t.linear(mood, x[4], x[5])?, c.ints[0])?
+            let shift = t.repeat_rows(t.linear(mood, x[6], x[7])?, c.ints[0])?
+            let level = t.add(t.mul(t.layer_norm(x[1], x[8], x[9], c.nums[0])?, gain)?, shift)?
+            t.add(x[1], t.mul(gate, t.linear(level, x[10], x[11])?)?)?
+        }
+        "adain" => {
+            // style, image, then a weight and a bias for the gain and for the shift
+            let (images, channels) = (t.shape_of(x[1])[0], t.shape_of(x[1])[2])
+            let gain = t.reshape(t.linear(x[0], x[2], x[3])?, [images, 1, channels])?
+            let shift = t.reshape(t.linear(x[0], x[4], x[5])?, [images, 1, channels])?
+            let one = t.constant(Vec.filled(channels, 1.0f32), [channels])?
+            let zero = t.constant(Vec.filled(channels, 0.0f32), [channels])?
+            t.add(t.mul(t.group_norm(x[1], one, zero, channels, c.nums[0])?, gain)?, shift)?
+        }
+        "attention" => {
+            let (batch, seq, heads, kv_heads) = (c.ints[0], c.ints[1], c.ints[2], c.ints[3])
+            let hd = t.shape_of(x[0])[1] / heads
+            t.attention_with(x[0], x[1], x[2], torch.AttnDims { batch, seq, heads, kv_heads, hd, causal: c.ints[4] == 1 })?
+        }
+        "rope_2d" => t.rope_2d(x[0], c.ints[0], c.ints[1], c.ints[2], c.ints[3], c.nums[0])?,
         "rope" => t.rope(x[0], c.ints[0], c.ints[1], c.ints[2], c.nums[0])?,
         _ => fail torch.Error.BadConfig,
     }

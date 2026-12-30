@@ -56,6 +56,7 @@ pub struct Node {
     pub saved2: Vec<f32> = []
     pub saved_dims: Vec<u64> = []
     conv: Option<ConvDims> = .None
+    attn: Option<AttnDims> = .None
 }
 
 pub struct Tape {
@@ -569,10 +570,28 @@ pub fn Tape.rope(mut t: Tape, a: u64, batch: u64, seq_len: u64, heads: u64, base
     let hd = d / heads
     if hd < 2u64 || hd % 2u64 != 0u64 { fail Error.BadShape }
     if rows == 0u64 || seq_len == 0u64 { fail Error.ZeroDim }
-    let out = rope_rotate(t.nodes[a].value.view_of(), seq_len, heads, hd, base, false)
+    let out = rope_rotate(t.nodes[a].value.view_of(), 1, seq_len, heads, hd, 0, base, false)
     let shape = t.nodes[a].shape.clone()
     let id = t.nodes.len()
-    t.nodes.push(Node { op: .RoPE, a, alpha: base, value: out, shape, saved_dims: [batch, seq_len, heads] })
+    t.nodes.push(Node { op: .RoPE, a, alpha: base, value: out, shape, saved_dims: [1, seq_len, heads, 0] })
+    id
+}
+
+/// Rotary position embedding for images cut into `height x width` patches, on `[images * height * width,
+/// heads * head_dim]` with an image's patches row by row. The first `y_dims` columns of each head turn by
+/// the patch's row and the rest by its column, each as [[Tape.rope]] turns a whole head.
+pub fn Tape.rope_2d(mut t: Tape, a: u64, height: u64, width: u64, heads: u64, y_dims: u64, base: f32) -> u64 fails { Error } {
+    if a >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[a].shape.len() != 2 { fail Error.NotMatrix }
+    let (rows, d) = (t.nodes[a].shape[0], t.nodes[a].shape[1])
+    if rows == 0 || height == 0 || width == 0 || heads == 0 { fail Error.ZeroDim }
+    if rows % (height * width) != 0 || d % heads != 0 { fail Error.ShapeMismatch }
+    let hd = d / heads
+    if hd == 0 || hd % 2 != 0 || y_dims % 2 != 0 || y_dims > hd { fail Error.BadShape }
+    let out = rope_rotate(t.nodes[a].value.view_of(), height, width, heads, hd, y_dims, base, false)
+    let shape = t.nodes[a].shape.clone()
+    let id = t.nodes.len()
+    t.nodes.push(Node { op: .RoPE, a, alpha: base, value: out, shape, saved_dims: [height, width, heads, y_dims] })
     id
 }
 
@@ -598,31 +617,34 @@ pub fn Tape.gather_rows(mut t: Tape, a: u64, indices: [u64]) -> u64 fails { Erro
 }
 
 /// Multi-head causal self-attention: `q`, `k`, `v` are `[batch * seq_len, d]` with
-/// `d % heads == 0`; returns `[batch * seq_len, d]`. Scores are scaled by
-/// `1 / sqrt(d / heads)`. Saves the attention probabilities
-/// `[batch * heads * seq_len * seq_len]`.
+/// `d % heads == 0`; returns `[batch * seq_len, d]`. [[Tape.attention_with]] with as many key/value
+/// heads as query heads.
 pub fn Tape.attention(mut t: Tape, q: u64, k: u64, v: u64, batch: u64, seq_len: u64, heads: u64) -> u64 fails { Error } {
+    if q >= t.nodes.len() { fail Error.BadShape }
+    if t.nodes[q].shape.len() != 2 { fail Error.NotMatrix }
+    let d = t.nodes[q].shape[1]
+    if heads == 0u64 || d % heads != 0u64 { fail Error.ZeroDim }
+    t.attention_with(q, k, v, AttnDims { batch, seq: seq_len, heads, kv_heads: heads, hd: d / heads })?
+}
+
+/// Multi-head attention, causal or full, with key/value heads shared by several query heads if
+/// `kv_heads < heads`: `q[batch * seq, heads * hd]` with `k` and `v` of `[batch * seq, kv_heads * hd]`
+/// gives `[batch * seq, heads * hd]`. Scores are scaled by `1 / sqrt(hd)`. Saves the attention
+/// probabilities `[batch * heads * seq * seq]`.
+pub fn Tape.attention_with(mut t: Tape, q: u64, k: u64, v: u64, s: AttnDims) -> u64 fails { Error } {
     if q >= t.nodes.len() || k >= t.nodes.len() || v >= t.nodes.len() { fail Error.BadShape }
     if t.nodes[q].shape.len() != 2 || t.nodes[k].shape.len() != 2 || t.nodes[v].shape.len() != 2 {
         fail Error.NotMatrix
     }
-    let rows = batch * seq_len
-    let d = t.nodes[q].shape[1]
-    if t.nodes[q].shape[0] != rows || t.nodes[k].shape[0] != rows || t.nodes[v].shape[0] != rows {
-        fail Error.ShapeMismatch
-    }
-    if t.nodes[k].shape[1] != d || t.nodes[v].shape[1] != d { fail Error.ShapeMismatch }
-    if heads == 0u64 || d % heads != 0u64 { fail Error.ZeroDim }
-    if rows == 0u64 || d == 0u64 || seq_len == 0u64 { fail Error.ZeroDim }
-    let (out, probs) = attention_forward(
-        t.nodes[q].value.view_of(),
-        t.nodes[k].value.view_of(),
-        t.nodes[v].value.view_of(),
-        AttnDims { batch, seq: seq_len, heads, kv_heads: heads, hd: d / heads },
-    )
+    if s.batch == 0 || s.seq == 0 || s.heads == 0 || s.kv_heads == 0 || s.hd == 0 { fail Error.ZeroDim }
+    if s.heads % s.kv_heads != 0 { fail Error.BadConfig }
+    let kv: [u64; 2] = [s.batch * s.seq, s.kv_heads * s.hd]
+    if !same_dims(t.nodes[q].shape.view_of(), [s.batch * s.seq, s.heads * s.hd]) { fail Error.ShapeMismatch }
+    if !same_dims(t.nodes[k].shape.view_of(), kv) || !same_dims(t.nodes[v].shape.view_of(), kv) { fail Error.ShapeMismatch }
+    let (out, probs) = attention_forward(t.nodes[q].value.view_of(), t.nodes[k].value.view_of(), t.nodes[v].value.view_of(), s)
     let shape = t.nodes[q].shape.clone()
     let id = t.nodes.len()
-    t.nodes.push(Node { op: .Attention, a: q, b: k, c: v, value: out, shape, saved: probs, saved_dims: [batch, seq_len, heads] })
+    t.nodes.push(Node { op: .Attention, a: q, b: k, c: v, value: out, shape, saved: probs, attn: .Some(s) })
     id
 }
 
@@ -783,18 +805,17 @@ priv fn layer_norm_backward(mut t: Tape, idx: u64) {
     accum_grad(mut t, beta, dbeta)
 }
 
-priv fn attention_backward(mut t: Tape, idx: u64) {
+priv fn attention_backward(mut t: Tape, idx: u64, s: AttnDims) {
     let q = t.nodes[idx].a
     let k = t.nodes[idx].b
     let v = t.nodes[idx].c
-    let heads = t.nodes[idx].saved_dims[2]
     let (dq, dk, dv) = attention_grads(
         t.nodes[idx].grad.view_of(),
         t.nodes[q].value.view_of(),
         t.nodes[k].value.view_of(),
         t.nodes[v].value.view_of(),
         t.nodes[idx].saved.view_of(),
-        AttnDims { batch: t.nodes[idx].saved_dims[0], seq: t.nodes[idx].saved_dims[1], heads, kv_heads: heads, hd: t.nodes[q].shape[1] / heads },
+        s,
     )
     accum_grad(mut t, q, dq)
     accum_grad(mut t, k, dk)
@@ -835,9 +856,10 @@ priv fn rms_norm_backward(mut t: Tape, idx: u64) {
 
 priv fn rope_backward(mut t: Tape, idx: u64) {
     let a = t.nodes[idx].a
-    let heads = t.nodes[idx].saved_dims[2]
+    let dims = t.nodes[idx].saved_dims.view_of()
+    let (height, width, heads, y_dims) = (dims[0], dims[1], dims[2], dims[3])
     let hd = t.nodes[idx].shape[1] / heads
-    let dx = rope_rotate(t.nodes[idx].grad.view_of(), t.nodes[idx].saved_dims[1], heads, hd, t.nodes[idx].alpha, true)
+    let dx = rope_rotate(t.nodes[idx].grad.view_of(), height, width, heads, hd, y_dims, t.nodes[idx].alpha, true)
     accum_grad(mut t, a, dx)
 }
 
@@ -1037,7 +1059,7 @@ priv fn backward_small(mut t: Tape, idx: u64) -> bool {
             true
         }
         .Attention => {
-            attention_backward(mut t, idx)
+            if t.nodes[idx].attn is .Some(s) { attention_backward(mut t, idx, s) }
             true
         }
         .RmsNorm => {

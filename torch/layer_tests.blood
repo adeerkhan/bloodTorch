@@ -44,6 +44,27 @@ priv fn build(layer: str, mut t: torch.Tape, x: [u64]) -> u64 fails { torch.Erro
         "conv_transpose1d groups" => t.conv_transpose1d(x[0], x[1], .None, torch.Conv { stride: 2, dilation: 3, groups: 2 }, 1)?,
         "conv_transpose1d depthwise" => t.conv_transpose1d(x[0], x[1], .None, torch.Conv { stride: 2, groups: 4 }, 0)?,
         "max_pool2d" => t.max_pool2d(x[0], 2, 1)?,
+        "attention full" => t.attention_with(x[0], x[1], x[2], torch.AttnDims { batch: 2, seq: 3, heads: 2, kv_heads: 2, hd: 2, causal: false })?,
+        "attention shared" => t.attention_with(x[0], x[1], x[2], torch.AttnDims { batch: 1, seq: 5, heads: 4, kv_heads: 2, hd: 3 })?,
+        "attention full shared" => t.attention_with(x[0], x[1], x[2], torch.AttnDims { batch: 1, seq: 5, heads: 3, kv_heads: 1, hd: 2, causal: false })?,
+        "rope_2d" => t.rope_2d(x[0], 2, 3, 2, 2, 100.0f32)?,
+        "rope_2d rows" => t.rope_2d(x[0], 3, 2, 1, 4, 100.0f32)?,
+        "adaln" => {
+            // condition, hidden rows, then the weights that turn the condition into a gain and a shift
+            let mood = t.silu(x[0])?
+            let gain = t.repeat_rows(t.linear_nb(mood, x[2])?, 3)?
+            let shift = t.repeat_rows(t.linear_nb(mood, x[3])?, 3)?
+            let level = t.layer_norm(x[1], x[4], x[5], 1e-5f32)?
+            t.add(x[1], t.add(t.mul(level, gain)?, shift)?)?
+        }
+        "adain" => {
+            // style, image, then the weights that turn the style into a gain and a shift
+            let gain = t.reshape(t.linear_nb(x[0], x[2])?, [2, 1, 4])?
+            let shift = t.reshape(t.linear_nb(x[0], x[3])?, [2, 1, 4])?
+            let one = t.constant(Vec.filled(4, 1.0f32), [4])?
+            let zero = t.constant(Vec.filled(4, 0.0f32), [4])?
+            t.add(t.mul(t.group_norm(x[1], one, zero, 4, 1e-5f32)?, gain)?, shift)?
+        }
         "tied" => {
             let h = t.embedding(x[0], [3, 0, 3])?
             let out = t.transpose(x[0])?
@@ -389,4 +410,54 @@ test "convolutions and pooling refuse what does not fit" {
     assert (try t.max_pool2d(image, 4, 1)) == .Err(torch.Error.BadShape)
     assert (try t.max_pool2d(image, 2, 0)) == .Err(torch.Error.BadConfig)
     assert (try t.max_pool2d(x, 2, 1)) == .Err(torch.Error.BadShape)
+}
+
+test "full and shared-head attention, 2D rotary positions, adaLN and AdaIN: gradients" {
+    let cases: Vec<(str, Vec<Vec<u64>>)> = [
+        ("attention full", [[6, 4], [6, 4], [6, 4]]), ("attention shared", [[5, 12], [5, 6], [5, 6]]),
+        ("attention full shared", [[5, 6], [5, 2], [5, 2]]), ("rope_2d", [[12, 8]]), ("rope_2d rows", [[6, 4]]),
+        ("adaln", [[2, 3], [6, 6], [3, 6], [3, 6], [6], [6]]), ("adain", [[2, 3], [2, 6, 4], [3, 4], [3, 4]]),
+    ]
+    for (layer, shapes) in cases {
+        let data: Vec<Vec<f32>> = []
+        for i in 0..shapes.len() { data.push(pattern(torch.numel(shapes[i].view_of()), i * 37)) }
+        provide { std.tasks.PoolTasks } { check_gradients(layer, data.view_of(), shapes.view_of())? }
+    }
+}
+
+test "full attention with a shared head, and 2D rotary positions: PyTorch's numbers" {
+    let t = torch.Tape.new()
+    let q = t.leaf([1.0f32, 0.0f32, 0.5f32, -1.0f32, 0.0f32, 2.0f32, 1.0f32, 1.0f32, -1.0f32, 0.5f32, 0.0f32, 1.0f32], [3, 4])?
+    let k = t.leaf([0.5f32, 1.0f32, -1.0f32, 0.0f32, 2.0f32, -0.5f32], [3, 2])?
+    let v = t.leaf([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], [3, 2])?
+    let y = t.attention_with(q, k, v, torch.AttnDims { batch: 1, seq: 3, heads: 2, kv_heads: 1, hd: 2, causal: false })?
+    assert near(t.value_of(y), [3.89185262f32, 4.89185286f32, 4.10071039f32, 5.10071039f32, 1.70853531f32, 2.70853543f32, 2.99999952f32, 3.99999976f32, 2.50723028f32, 3.50723028f32, 2.28910542f32, 3.28910542f32])
+    let patches: Vec<f32> = []
+    for i in 1..25u64 { patches.push(i.to_f32()) }
+    let turned = t.rope_2d(t.leaf(patches.clone(), [6, 4])?, 2, 3, 1, 2, 100.0f32)?
+    assert near(t.value_of(turned), [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, -2.94965124f32, 10.2127151f32, 9.0f32, 10.0f32, -15.4891834f32, 5.00850964f32, -4.75666332f32, 18.503355f32, 15.0f32, 16.0f32, -5.96133709f32, 24.0304489f32, -6.56367397f32, 26.7939949f32, -7.16601276f32, 29.5575409f32, -31.394516f32, 10.9263172f32])
+    // four columns by the row and two by the column: each part has its own speeds
+    let uneven = t.rope_2d(t.leaf(patches.clone(), [4, 6])?, 2, 2, 1, 4, 100.0f32)?
+    assert near(t.value_of(uneven), [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, -4.15432596f32, 15.739809f32, -5.59813404f32, 12.3327236f32, 19.0436573f32, 17.3177338f32, 17.0f32, 18.0f32, -7.4051466f32, 17.7037487f32, 27.3342972f32, 23.8867588f32, -7.76834965f32, 32.3210907f32])
+    // one row of patches is a sequence, bit for bit
+    let row = t.rope_2d(t.leaf(patches.clone(), [6, 4])?, 1, 3, 1, 0, 100.0f32)?
+    let line = t.rope(t.leaf(patches, [6, 4])?, 2, 3, 1, 100.0f32)?
+    assert same_bits(t.value_of(row), t.value_of(line))
+}
+
+test "attention and 2D rotary positions refuse what does not fit" {
+    let t = torch.Tape.new()
+    let q = t.leaf(pattern(48, 0), [6, 8])?
+    let k = t.leaf(pattern(24, 0), [6, 4])?
+    let good = torch.AttnDims { batch: 2, seq: 3, heads: 4, kv_heads: 2, hd: 2 }
+    assert (try t.attention_with(q, k, k, good)) is .Ok(_)
+    assert (try t.attention_with(q, k, q, good)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.attention_with(k, k, k, good)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.attention_with(q, k, k, torch.AttnDims { batch: 2, seq: 3, heads: 4, kv_heads: 3, hd: 2 })) == .Err(torch.Error.BadConfig)
+    assert (try t.attention_with(q, k, k, torch.AttnDims { batch: 2, seq: 3, heads: 4, kv_heads: 0, hd: 2 })) == .Err(torch.Error.ZeroDim)
+    assert (try t.attention_with(q, k, k, torch.AttnDims { batch: 1, seq: 3, heads: 4, kv_heads: 2, hd: 2 })) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.rope_2d(q, 2, 2, 2, 2, 100.0f32)) == .Err(torch.Error.ShapeMismatch)
+    assert (try t.rope_2d(q, 2, 3, 2, 6, 100.0f32)) == .Err(torch.Error.BadShape)
+    assert (try t.rope_2d(q, 2, 3, 2, 1, 100.0f32)) == .Err(torch.Error.BadShape)
+    assert (try t.rope_2d(q, 0, 3, 2, 2, 100.0f32)) == .Err(torch.Error.ZeroDim)
 }

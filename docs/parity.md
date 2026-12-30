@@ -61,12 +61,12 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 | L7 | BatchNorm | `done` | `scripts/layers_compare.py norm`: training and evaluation, output, gradients and running statistics |
 | L8 | Conv2d with and without bias, im2col, col2im, MaxPool2d | `done` | `scripts/layers_compare.py conv`: also stride, padding, dilation and groups, and the window matrix against `F.unfold` and `F.fold`; `torch/conv.blood` |
 | L9 | Conv1d, ConvTranspose1d with and without bias | `done` | `scripts/layers_compare.py conv`: groups, stride, padding, dilation and output padding |
-| L10 | Full attention | `todo` | |
-| L11 | Grouped-query attention | `partial`: only inside `torch/llama.blood`, not in the Tape | `scripts/tiny_twin_compare.py` |
-| L12 | 2D RoPE | `todo` | |
+| L10 | Full attention | `done` | `scripts/layers_compare.py attn`: `Tape.attention_with`, causal or full |
+| L11 | Grouped-query attention | `done` | `scripts/layers_compare.py attn`: `kv_heads` in `Tape.attention_with`; the two-layer Llama uses the same kernel (`scripts/tiny_twin_compare.py`) |
+| L12 | 2D RoPE | `done` | `scripts/layers_compare.py attn`: `Tape.rope_2d`; one row of patches gives the bits of `Tape.rope` |
 | L13 | Tied embeddings, Tile, broadcasting add and multiply, residual | `done` | `scripts/layers_compare.py shape`: `Tape.add` and `mul` broadcast as PyTorch, `repeat_rows` is Tile; tied embeddings and residuals are built from existing layers |
 | L14 | First layer without an input gradient | `done` | `Tape.constant` inputs get no gradient in any layer; all demo outputs unchanged, and an MNIST epoch takes 0.322 s where it took 0.470 s (one core, best of 8) |
-| L15 | adaLN and AdaIN | `todo` | BendTorch `reference/adaln_check.py`, `adain_check.py` |
+| L15 | adaLN and AdaIN | `done` | `scripts/layers_compare.py ada`: built from existing layers, against PyTorch and the `AdaIN1d` form |
 
 ## BendTorch: tensors, number formats, files, SmolLM2
 
