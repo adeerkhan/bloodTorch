@@ -1,0 +1,188 @@
+/// Every training feature on the two small models BendTorch tests with: a 7-6-3 ReLU classifier under
+/// cross-entropy, and `Linear(4 -> 2)` under mean squared error. `scripts/mlp_compare.py` writes the
+/// weights and batches, runs this program and does the same in PyTorch.
+///
+///   grads DIR                      logits, loss and every gradient, once and summed over two passes
+///   train DIR KEY=VALUE..          train on the rows in DIR, and print losses and gradient norms
+///       opt=sgd|momentum|adam|adam_l2|adamw    lr=0.1,0.1,0.05    one learning rate per step
+///       wd=X        weight decay for adam_l2 and adamw                 clip=X   largest gradient norm
+///       parts=K     split the rows into K batches and accumulate
+///       save=FILE   write a checkpoint after the last step             load=FILE   start from one
+///   rates STEPS WARMUP TOTAL PEAK FLOOR      the learning rate of each step
+///
+/// Numbers are printed as the decimal value of their 32 bits. The final weights and moments are read
+/// from the checkpoint.
+namespace demos.mlp_twin
+
+priv struct Data {
+    /// Sizes from input to output: `[7, 6, 3]` or `[4, 2]`.
+    sizes: Vec<u64>
+    x: Vec<f32>
+    /// Class labels for the classifier.
+    labels: Vec<u64>
+    /// Target numbers for the regression.
+    targets: Vec<f32>
+}
+
+priv fn floats(dir: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+    if bytes.len() % 4 != 0 { fail std.Malformed { at: bytes.len() } }
+    let out = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+/// The rows and the starting weights in `dir`. A directory without `w2.bin` holds the regression.
+priv fn load(dir: str) -> (Data, torch.Tape) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let classifier = std.sys.Fs.exists(std.path.join(dir, "w2.bin"))?
+    let data = Data { sizes: if classifier { [7, 6, 3] } else { [4, 2] }, x: floats(dir, "x.bin")?, labels: [], targets: [] }
+    if classifier {
+        for b in std.sys.Fs.read(std.path.join(dir, "y.bin"))? { data.labels.push(b.to_u64()) }
+    } else {
+        data.targets = floats(dir, "t.bin")?
+    }
+    let tape = torch.Tape.new()
+    for k in 1..data.sizes.len() {
+        let _ = tape.param(floats(dir, "w$k.bin")?, [data.sizes[k - 1], data.sizes[k]])?
+        let _ = tape.param(floats(dir, "b$k.bin")?, [data.sizes[k]])?
+    }
+    (data, tape)
+}
+
+/// The input, output and loss nodes of batch `part` of `parts`.
+priv fn forward(mut tape: torch.Tape, data: Data, part: u64, parts: u64) -> (u64, u64, u64) fails { torch.Error } {
+    let p = tape.params.clone()
+    let n_in = data.sizes[0]
+    let rows = data.x.len() / n_in / parts
+    let from = part * rows
+    let x = tape.leaf(data.x[from * n_in..(from + rows) * n_in].to_vec(), [rows, n_in])?
+    let out = tape.linear(x, p[0], p[1])?
+    if data.sizes.len() == 2 { return (x, out, tape.mse(out, data.targets[from * 2..(from + rows) * 2])?) }
+    let h = tape.relu(out)?
+    let logits = tape.linear(h, p[2], p[3])?
+    (x, logits, tape.cross_entropy(logits, data.labels[from..from + rows])?)
+}
+
+priv fn print_bits(name: str, xs: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(name)
+    for x in xs {
+        b.push_str(" ")
+        b.push_u64(x.to_bits().to_u64())
+    }
+    b.push_str("\n")
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn grads(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let (data, tape) = load(dir)?
+    let names = ["w1", "b1", "w2", "b2"]
+    let (x, out, loss) = forward(mut tape, data, 0, 1)?
+    tape.backward(loss)?
+    print_bits("logits", tape.value_of(out))?
+    print_bits("loss", tape.value_of(loss))?
+    print_bits("dx", tape.grad_of(x))?
+    for k in 0..tape.params.len() { print_bits("grad.${names[k]}", tape.grad_of(tape.params[k]))? }
+    let tr = torch.Trainer.new(torch.SGD.new(0.1f32), tape)?
+    tr.collect(mut tape)
+    let (_, _, again) = forward(mut tape, data, 0, 1)?
+    let _ = tr.accumulate(mut tape, again, 1)?
+    for k in 0..tr.sums.len() { print_bits("acc.${names[k]}", tr.sums[k].view_of())? }
+}
+
+priv fn count(text: str) -> u64 fails { std.Malformed } {
+    std.num.parse_u64(text) ?? fail std.Malformed { at: 0 }
+}
+
+priv struct Plan {
+    opt: str = "sgd"
+    rates: Vec<f32> = []
+    wd: f32 = 0.0f32
+    /// 0 takes whole steps with `Trainer.step`; from 1 up, that many batches are accumulated.
+    parts: u64 = 0
+    clip: Option<f32> = .None
+    save: str = ""
+    load: str = ""
+}
+
+priv fn parse_plan(args: [str]) -> Plan fails { std.Malformed } {
+    let plan = Plan {}
+    for arg in args {
+        let cells = arg.split("=")
+        if cells.len() != 2 { fail std.Malformed { at: 0 } }
+        match cells[0] {
+            "opt" => plan.opt = cells[1].clone(),
+            "lr" => for r in cells[1].split(",") { plan.rates.push(std.num.parse_f64(r)?.to_f32()) },
+            "wd" => plan.wd = std.num.parse_f64(cells[1])?.to_f32(),
+            "parts" => plan.parts = count(cells[1])?,
+            "clip" => plan.clip = .Some(std.num.parse_f64(cells[1])?.to_f32()),
+            "save" => plan.save = cells[1].clone(),
+            "load" => plan.load = cells[1].clone(),
+            _ => fail std.Malformed { at: 0 },
+        }
+    }
+    plan
+}
+
+priv fn set_sgd_rate(mut opt: torch.SGD, rate: f32) { opt.lr = rate }
+priv fn set_adam_rate(mut opt: torch.Adam, rate: f32) { opt.lr = rate }
+
+/// Runs `plan` on the rows in `dir` with any optimizer; `set_rate` changes its learning rate.
+priv fn train<O: torch.Optimizer>(dir: str, plan: Plan, move opt: O, set_rate: (mut O, f32) -> ())
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    let (data, tape) = load(dir)?
+    let tr = torch.Trainer.new(opt, tape)?
+    tr.max_norm = plan.clip
+    if plan.load != "" { tr.load_bytes(mut tape, std.sys.Fs.read(plan.load)?.view_of())? }
+    for rate in plan.rates {
+        set_rate(mut tr.opt, rate)
+        if plan.parts == 0 {
+            let (_, _, loss) = forward(mut tape, data, 0, 1)?
+            print_bits("loss", [tr.step(mut tape, loss)?])?
+        } else {
+            for part in 0..plan.parts {
+                let (_, _, loss) = forward(mut tape, data, part, plan.parts)?
+                print_bits("loss", [tr.accumulate(mut tape, loss, plan.parts)?])?
+            }
+            tr.flush(mut tape)?
+        }
+        if plan.clip is .Some(_) { print_bits("norm", [tr.grad_norm])? }
+    }
+    if plan.save != "" { std.sys.Fs.write(plan.save, tr.to_bytes(tape)?)? }
+}
+
+pub fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+    if args.len() < 2 { fail std.Malformed { at: 0 } }
+    match args[0] {
+        "grads" => grads(args[1])?,
+        "rates" => {
+            if args.len() != 6 { fail std.Malformed { at: 0 } }
+            let warmup = count(args[2])?
+            let total = count(args[3])?
+            let peak = std.num.parse_f64(args[4])?.to_f32()
+            let floor = std.num.parse_f64(args[5])?.to_f32()
+            let out = Vec.new()
+            for step in 0..count(args[1])? { out.push(torch.warmup_cosine(step, warmup, total, peak, floor)) }
+            print_bits("rates", out.view_of())?
+        },
+        "train" => {
+            let plan = parse_plan(args[2..args.len()])?
+            match plan.opt {
+                "sgd" => train(args[1], plan, torch.SGD.new(0.0f32), set_sgd_rate)?,
+                "momentum" => train(args[1], plan, torch.SGD.with_momentum(0.0f32, 0.9f32), set_sgd_rate)?,
+                "adam" => train(args[1], plan, torch.Adam.new(0.0f32), set_adam_rate)?,
+                "adam_l2" => train(args[1], plan, torch.Adam { wd: plan.wd, decoupled: false }, set_adam_rate)?,
+                "adamw" => train(args[1], plan, torch.Adam { wd: plan.wd }, set_adam_rate)?,
+                _ => fail std.Malformed { at: 0 },
+            }
+        },
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+    provide { std.sys.Host } {
+        run(std.os.args().view_of())?
+    }
+    0
+}

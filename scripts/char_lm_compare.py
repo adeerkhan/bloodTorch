@@ -143,6 +143,17 @@ def main():
         compare("train 20 losses", {"loss": got_losses}, {"loss": np.array(ref_losses, dtype=np.float32)}, failures)
         print(f"char_lm loss: blood {got_losses[0]:.6f} -> {got_losses[-1]:.6f}, torch {ref_losses[0]:.6f} -> {ref_losses[-1]:.6f}")
 
+        # 3. a checkpoint after 30 steps, read by a new process, against 50 steps straight
+        def steps(*args):
+            return subprocess.run([binary, *args], capture_output=True, text=True, check=True, env=env).stdout
+        straight = steps("train", "50", f"{tmp}/straight.ck")
+        first = steps("train", "30", f"{tmp}/thirty.ck")
+        rest = steps("resume", f"{tmp}/thirty.ck", "20", f"{tmp}/resumed.ck")
+        if first + rest != straight or Path(f"{tmp}/resumed.ck").read_bytes() != Path(f"{tmp}/straight.ck").read_bytes():
+            failures.append("resume: 30 steps, a checkpoint and 20 more differ from 50 steps straight")
+        else:
+            print("char_lm resume: 30 steps, a new process and 20 more give the bits of 50 straight")
+
     if failures:
         print("\n".join(failures[:20]))
         sys.exit(1)

@@ -30,6 +30,8 @@ EVIDENCE = [
      "Bend-lab classical tasks (cancer-knn, wine-pca, iris-mlp, wine-kmeans, cancer-naive-bayes, iris-crossval)", "PASS"),
     ("char_lm_compare.txt", "python3 scripts/char_lm_compare.py",
      "Generic 2-layer causal char transformer twin vs PyTorch", "PASS"),
+    ("mlp_compare.txt", "python3 scripts/mlp_compare.py",
+     "BendTorch 7-6-3 MLP and Linear(4 -> 2): optimizers, accumulation, clipping, schedules, resume vs PyTorch", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
     ("diffusion2d_compare.txt", "python3 scripts/diffusion2d_compare.py",
