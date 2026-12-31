@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "torch", caps: [.Scheduler] },
         Dep { name: "learn" },
+        Dep { name: "kmeans", source: .Blood, caps: [.Scheduler] },
     ]
 }

@@ -9,85 +9,29 @@ priv const DIM: u64 = 11u64
 priv const K: u64 = 3u64
 priv const ROUNDS: u64 = 10u64
 
-priv fn nearest(centres: [f32], row: [f32], k: u64) -> u64 {
-    let best: u64 = 0
-    let best_d: f32 = 1.0e30f32
-    for c in 0..k {
-        let dist: f32 = 0.0f32
-        for j in 0..DIM {
-            let diff = row[j] - centres[c * DIM + j]
-            dist += diff * diff
-        }
-        if dist < best_d {
-            best_d = dist
-            best = c
-        }
-    }
-    best
-}
-
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, learn.Error, kmeans.Error } {
     let table = learn.Dataset.Wine.load("data/bendtorch/classical")?
     let rows = table.rows()
     let scaled = learn.standard(table.features.view_of(), DIM)?.transform(table.features.view_of())?
     let x = Vec.with_capacity(rows * DIM)
     for v in scaled { x.push(v.to_f32()) }
     let xv = x.view_of()
-    // Centres start at the first K rows.
-    let centres = Vec.with_capacity(K * DIM)
-    for i in 0..K {
-        for j in 0..DIM { centres.push(xv[i * DIM + j]) }
-    }
-    let labels = Vec.filled(rows, 0u64)
-    for _ in 0..ROUNDS {
-        let lv = labels.view_of_mut()
-        let cv = centres.view_of()
-        for i in 0..rows {
-            lv[i] = nearest(cv, xv[i * DIM .. (i + 1u64) * DIM], K)
-        }
-        let sums = Vec.filled(K * DIM, 0.0f64)
-        let counts = Vec.filled(K, 0u64)
-        let sv = sums.view_of_mut()
-        let kv = counts.view_of_mut()
-        for i in 0..rows {
-            let c = lv[i]
-            kv[c] += 1
-            for j in 0..DIM { sv[c * DIM + j] += xv[i * DIM + j].to_f64() }
-        }
-        let cm = centres.view_of_mut()
-        for c in 0..K {
-            if kv[c] > 0u64 {
-                for j in 0..DIM {
-                    cm[c * DIM + j] = (sv[c * DIM + j] / kv[c].to_f64()).to_f32()
-                }
-            }
-        }
-    }
-    // Final assignment, inertia and sizes.
-    let lv = labels.view_of_mut()
-    let cv = centres.view_of()
-    let inertia: f64 = 0.0
-    for i in 0..rows {
-        let c = nearest(cv, xv[i * DIM .. (i + 1u64) * DIM], K)
-        lv[i] = c
-        let dist: f64 = 0.0
-        for j in 0..DIM {
-            let d = (xv[i * DIM + j] - cv[c * DIM + j]).to_f64()
-            dist += d * d
-        }
-        inertia += dist
-    }
+    // Lloyd from the first K rows for exactly ROUNDS rounds. `kmeans` breaks ties to the first centre,
+    // as Bend-lab does, and moves an empty cluster to the farthest row, which never happens here.
+    let m = kmeans.fit_from_f32(xv, DIM, xv[0..K * DIM],
+        kmeans.Options { k: K, init: .Given, max_iter: ROUNDS, stop: .Never })?
+    // Its `labels` belong to the centres before the last move: Bend-lab assigns once more.
+    let last = kmeans.predict_f32(m, xv)?
     let sizes = Vec.filled(K, 0u64)
-    let szv = sizes.view_of_mut()
-    for i in 0..rows { szv[lv[i]] += 1 }
-    let inertia_f = inertia.to_f32()
+    for label in last.labels { sizes[label.to_u64()] += 1 }
+    let inertia_f = learn.total(last.distances.view_of()).to_f32()
     std.sys.Stdio.write_out("inertia: ${inertia_f}\n")?
-    std.sys.Stdio.write_out("cluster sizes: ${szv[0]} ${szv[1]} ${szv[2]}\n")?
+    std.sys.Stdio.write_out("cluster sizes: ${sizes[0]} ${sizes[1]} ${sizes[2]}\n")?
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, learn.Error } {
-    provide { std.sys.Host } {
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error, kmeans.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run()?
     }
     0
