@@ -1,0 +1,11 @@
+/// Gaussian naive Bayes over heart failure, a port of Bend-lab's
+/// examples/classification/naive_bayes_heart/main.bend: the classifier of
+/// [[demos.cancer_naive_bayes.evaluate]] on 299 rows of twelve features.
+namespace demos.heart_naive_bayes
+
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error } {
+    provide { std.sys.Host } {
+        let _ = demos.cancer_naive_bayes.evaluate(.Heart)?
+    }
+    0
+}

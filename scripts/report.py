@@ -38,6 +38,8 @@ EVIDENCE = [
      "BF16, F16 and 8-bit weights, long sums and safetensors files vs PyTorch and exact sums", "PASS"),
     ("learn_compare.txt", "python3 scripts/learn_compare.py",
      "learn (metrics, preprocessing, folds, grid search, data files) and the DDIM step vs scikit-learn and NumPy", "PASS"),
+    ("lab_compare.txt", "python3 scripts/lab_compare.py",
+     "Bend-lab attention, iris logistic regression and heart naive Bayes vs NumPy and scikit-learn", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
     ("diffusion2d_compare.txt", "python3 scripts/diffusion2d_compare.py",

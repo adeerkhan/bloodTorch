@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 879" width="860" height="879" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 900" width="860" height="900" role="img">
 <title>bloodTorch summary</title>
-<rect width="860" height="879" rx="14" fill="#ffffff"/>
+<rect width="860" height="900" rx="14" fill="#ffffff"/>
 <text x="28" y="38" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#111827">bloodTorch — evidence summary</text>
-<text x="28" y="60" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">commit fe49ff6 · blood 0.0.23 (#304e45c1, store vintage #ce5d0f30) · x86_64 · generated 2026-12-31T07:17:54Z</text>
+<text x="28" y="60" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#6b7280">commit 6db606f · blood 0.0.23 (#304e45c1, store vintage #ce5d0f30) · x86_64 · generated 2026-12-31T10:30:05Z</text>
 <text x="28" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">Twins and suites</text>
 <circle cx="36" cy="110" r="5" fill="#15803d"/>
 <text x="52" y="114" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">BendTorch MNIST twin (4 optimizers, batch sizes, invalid args, full epoch)</text>
@@ -32,71 +32,74 @@
 <text x="52" y="282" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">learn (metrics, preprocessing, folds, grid search, data files) and the DDIM step vs scikit-learn and NumPy</text>
 <text x="832" y="282" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="299" r="5" fill="#15803d"/>
-<text x="52" y="303" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab diffusion-digits twin vs NumPy and Bend record</text>
+<text x="52" y="303" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab attention, iris logistic regression and heart naive Bayes vs NumPy and scikit-learn</text>
 <text x="832" y="303" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="320" r="5" fill="#15803d"/>
-<text x="52" y="324" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab diffusion-2d (two moons DDPM + DDIM) twin vs NumPy and Bend record</text>
+<text x="52" y="324" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab diffusion-digits twin vs NumPy and Bend record</text>
 <text x="832" y="324" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="341" r="5" fill="#15803d"/>
-<text x="52" y="345" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab periodic transformer twin vs PyTorch</text>
+<text x="52" y="345" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab diffusion-2d (two moons DDPM + DDIM) twin vs NumPy and Bend record</text>
 <text x="832" y="345" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="362" r="5" fill="#15803d"/>
-<text x="52" y="366" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab looped transformer port: grads, 20 steps, 2000-step plain/looped + eval-all vs PyTorch</text>
+<text x="52" y="366" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab periodic transformer twin vs PyTorch</text>
 <text x="832" y="366" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="383" r="5" fill="#15803d"/>
-<text x="52" y="387" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood vs PyTorch/NumPy kernel benchmarks (fresh-process thread configs)</text>
-<text x="832" y="387" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
+<text x="52" y="387" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Bend-lab looped transformer port: grads, 20 steps, 2000-step plain/looped + eval-all vs PyTorch</text>
+<text x="832" y="387" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="404" r="5" fill="#15803d"/>
-<text x="52" y="408" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default</text>
+<text x="52" y="408" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood vs PyTorch/NumPy kernel benchmarks (fresh-process thread configs)</text>
 <text x="832" y="408" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="425" r="5" fill="#15803d"/>
-<text x="52" y="429" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">CUDA matmul demo: NVRTC kernels (scalar 64, double-buffered float4 64v) vs cuBLAS vs CPU</text>
+<text x="52" y="429" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">MNIST MLP config sweep: Blood parallel/sequential vs PyTorch 1t/default</text>
 <text x="832" y="429" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="446" r="5" fill="#15803d"/>
-<text x="52" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">CUDA streams and async H2D/D2H copy bandwidth vs synchronous copies</text>
+<text x="52" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">CUDA matmul demo: NVRTC kernels (scalar 64, double-buffered float4 64v) vs cuBLAS vs CPU</text>
 <text x="832" y="450" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="467" r="5" fill="#15803d"/>
-<text x="52" y="471" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs PyTorch GPU, CPU Blood and PyTorch CPU</text>
-<text x="832" y="471" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
+<text x="52" y="471" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">CUDA streams and async H2D/D2H copy bandwidth vs synchronous copies</text>
+<text x="832" y="471" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="488" r="5" fill="#15803d"/>
-<text x="52" y="492" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch cu130 GPU MNIST MLP baseline matching cuda_demo's setup</text>
-<text x="832" y="492" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
+<text x="52" y="492" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">GPU MNIST MLP training (cuBLAS + NVRTC kernels) vs PyTorch GPU, CPU Blood and PyTorch CPU</text>
+<text x="832" y="492" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">PASS</text>
 <circle cx="36" cy="509" r="5" fill="#15803d"/>
-<text x="52" y="513" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch cu130 GPU matmul baseline for the CUDA demo shapes</text>
+<text x="52" y="513" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch cu130 GPU MNIST MLP baseline matching cuda_demo's setup</text>
 <text x="832" y="513" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="530" r="5" fill="#15803d"/>
-<text x="52" y="534" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">blood profile fallback (libprof.so) hot functions and static findings</text>
+<text x="52" y="534" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch cu130 GPU matmul baseline for the CUDA demo shapes</text>
 <text x="832" y="534" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="551" r="5" fill="#15803d"/>
-<text x="52" y="555" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">blood profile allocation hotspots after scratch-buffer reuse</text>
+<text x="52" y="555" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">blood profile fallback (libprof.so) hot functions and static findings</text>
 <text x="832" y="555" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
 <circle cx="36" cy="572" r="5" fill="#15803d"/>
-<text x="52" y="576" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PoolTasks matmul chunk-size tuning across shapes</text>
+<text x="52" y="576" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">blood profile allocation hotspots after scratch-buffer reuse</text>
 <text x="832" y="576" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
-<text x="28" y="615" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">MNIST MLP 784-128-10 — epoch ms by run (default config)</text>
-<text x="188" y="647" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood parallel</text>
-<rect x="196" y="631" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="631" width="167.5" height="22" rx="5" fill="#dc1f3a"/>
-<text x="371.5" y="647" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">271 ms · 96.52%</text>
-<text x="188" y="677" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood sequential</text>
-<rect x="196" y="661" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="661" width="248.5" height="22" rx="5" fill="#dc1f3a"/>
-<text x="452.5" y="677" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">402 ms · 96.52%</text>
-<text x="188" y="707" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch 1 thread</text>
-<rect x="196" y="691" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="691" width="560.0" height="22" rx="5" fill="#64748b"/>
-<text x="764.0" y="707" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">906 ms · 96.80%</text>
-<text x="188" y="737" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch default</text>
-<rect x="196" y="721" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="721" width="467.3" height="22" rx="5" fill="#2563eb"/>
-<text x="671.3" y="737" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">756 ms · 96.80%</text>
-<text x="28" y="765" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">GPU MNIST MLP training (1 epoch, 60k rows)</text>
-<text x="188" y="805" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood GPU (RTX 5060)</text>
-<rect x="196" y="789" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="789" width="140.0" height="22" rx="5" fill="#dc1f3a"/>
-<text x="344.0" y="805" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">194 ms</text>
-<text x="188" y="835" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood CPU (28t PoolTasks)</text>
-<rect x="196" y="819" width="560" height="22" rx="5" fill="#f3f4f6"/>
-<rect x="196" y="819" width="560.0" height="22" rx="5" fill="#64748b"/>
-<text x="764.0" y="835" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">776 ms</text>
+<circle cx="36" cy="593" r="5" fill="#15803d"/>
+<text x="52" y="597" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PoolTasks matmul chunk-size tuning across shapes</text>
+<text x="832" y="597" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#15803d">MEASURED</text>
+<text x="28" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">MNIST MLP 784-128-10 — epoch ms by run (default config)</text>
+<text x="188" y="668" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood parallel</text>
+<rect x="196" y="652" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="652" width="167.5" height="22" rx="5" fill="#dc1f3a"/>
+<text x="371.5" y="668" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">271 ms · 96.52%</text>
+<text x="188" y="698" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood sequential</text>
+<rect x="196" y="682" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="682" width="248.5" height="22" rx="5" fill="#dc1f3a"/>
+<text x="452.5" y="698" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">402 ms · 96.52%</text>
+<text x="188" y="728" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch 1 thread</text>
+<rect x="196" y="712" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="712" width="560.0" height="22" rx="5" fill="#64748b"/>
+<text x="764.0" y="728" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">906 ms · 96.80%</text>
+<text x="188" y="758" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">PyTorch default</text>
+<rect x="196" y="742" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="742" width="467.3" height="22" rx="5" fill="#2563eb"/>
+<text x="671.3" y="758" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">756 ms · 96.80%</text>
+<text x="28" y="786" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#111827">GPU MNIST MLP training (1 epoch, 60k rows)</text>
+<text x="188" y="826" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood GPU (RTX 5060)</text>
+<rect x="196" y="810" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="810" width="140.0" height="22" rx="5" fill="#dc1f3a"/>
+<text x="344.0" y="826" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">194 ms</text>
+<text x="188" y="856" text-anchor="end" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#111827">Blood CPU (28t PoolTasks)</text>
+<rect x="196" y="840" width="560" height="22" rx="5" fill="#f3f4f6"/>
+<rect x="196" y="840" width="560.0" height="22" rx="5" fill="#64748b"/>
+<text x="764.0" y="856" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#111827">776 ms</text>
 </svg>

@@ -1,0 +1,10 @@
+ok   attention output: 32 numbers, worst difference 2.39e-08 (limit 1e-05)
+ok   attention checksum: 1 numbers, worst difference 5.03e-07 (limit 0.0001)
+ok   checksum against Bend-lab's 1.76295: 1 numbers, worst difference 4.50e-06 (limit 0.0001)
+     NumPy losses, raw: 1.098612 1.086162 1.075948 1.067156  scaled: 1.098612 0.728730 0.603528 0.540390
+ok   logistic losses, raw: 4 numbers, worst difference 1.11e-07 (limit 1e-05)
+ok   logistic losses, scaled: 4 numbers, worst difference 1.14e-07 (limit 1e-05)
+ok   last raw loss against Bend-lab's 1.0672: 1 numbers, worst difference 4.42e-05 (limit 0.0001)
+ok   heart accuracy against scikit-learn: 1 numbers, worst difference 0.00e+00 (limit 1e-06)
+ok   heart accuracy against Bend-lab's 0.950000: 1 numbers, worst difference 0.00e+00 (limit 1e-06)
+PASS

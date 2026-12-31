@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-31T07:17:54.805941+00:00",
+  "generated_at": "2026-12-31T10:30:05.600995+00:00",
   "git": {
-    "commit": "fe49ff6",
+    "commit": "6db606f",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -84,6 +84,14 @@
       "what": "learn (metrics, preprocessing, folds, grid search, data files) and the DDIM step vs scikit-learn and NumPy",
       "command": "python3 scripts/learn_compare.py",
       "last_line": "learn twin: PASS"
+    },
+    {
+      "file": "lab_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Bend-lab attention, iris logistic regression and heart naive Bayes vs NumPy and scikit-learn",
+      "command": "python3 scripts/lab_compare.py",
+      "last_line": "PASS"
     },
     {
       "file": "diffusion_digits_compare.txt",

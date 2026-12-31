@@ -1,0 +1,49 @@
+/// One head of full (not causal) self-attention over four tokens of eight features with fixed
+/// weights, a port of Bend-lab's examples/transformers/attention/main.bend. Prints every output row
+/// and their sum.
+namespace demos.attention
+
+priv const TOKENS: u64 = 4u64
+priv const DIM: u64 = 8u64
+
+/// `rows x DIM` values `((a*i + b*j + c) % m) * 0.1 - 0.2`.
+priv fn pattern(rows: u64, a: u64, b: u64, c: u64, m: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(rows * DIM)
+    for i in 0..rows {
+        for j in 0..DIM { out.push(((a * i + b * j + c) % m).to_f32() * 0.1f32 - 0.2f32) }
+    }
+    out
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+    let t = torch.Tape.new()
+    let x = t.constant(pattern(TOKENS, 3, 5, 0, 7), [TOKENS, DIM])?
+    let wq = t.constant(pattern(DIM, 2, 3, 0, 5), [DIM, DIM])?
+    let wk = t.constant(pattern(DIM, 7, 11, 1, 6), [DIM, DIM])?
+    let wv = t.constant(pattern(DIM, 5, 2, 3, 6), [DIM, DIM])?
+    let q = t.matmul(x, wq)?
+    let k = t.matmul(x, wk)?
+    let v = t.matmul(x, wv)?
+    let out = t.attention_with(q, k, v,
+        torch.AttnDims { batch: 1, seq: TOKENS, heads: 1, kv_heads: 1, hd: DIM, causal: false })?
+    let values = t.value_of(out)
+    for i in 0..TOKENS {
+        std.sys.Stdio.write_out("row $i:")?
+        for j in 0..DIM {
+            let cell = values[i * DIM + j]
+            std.sys.Stdio.write_out(" $cell")?
+        }
+        std.sys.Stdio.write_out("\n")?
+    }
+    let checksum: f32 = 0.0f32
+    for value in values { checksum += value }
+    std.sys.Stdio.write_out("checksum: $checksum\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

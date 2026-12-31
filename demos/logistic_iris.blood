@@ -1,0 +1,65 @@
+/// Logistic regression on iris, a port of Bend-lab's examples/classification/logistic: zero weights,
+/// mean cross-entropy, full-batch SGD, the loss before the first step and after each of three steps.
+/// Run twice, because Bend-lab's source and README differ: `scaled` is what main.bend does (features
+/// standardised in `f32` with `sqrt(var + 1e-8)`, lr 0.5); `raw` is what its README records (features
+/// as loaded, lr 0.01, ending at 1.0672).
+namespace demos.logistic_iris
+
+priv const N: u64 = 150u64
+priv const IN_DIM: u64 = 4u64
+priv const CLASSES: u64 = 3u64
+
+priv fn standardise(mut xs: Vec<f32>) {
+    let xv = xs.view_of_mut()
+    for j in 0..IN_DIM {
+        let sum: f32 = 0.0f32
+        for i in 0..N { sum += xv[i * IN_DIM + j] }
+        let mu = sum / N.to_f32()
+        let v: f32 = 0.0f32
+        for i in 0..N {
+            let diff = xv[i * IN_DIM + j] - mu
+            v += diff * diff
+        }
+        let inv = 1.0f32 / std.f32.sqrt(v / N.to_f32() + 0.00000001f32)
+        for i in 0..N { xv[i * IN_DIM + j] = (xv[i * IN_DIM + j] - mu) * inv }
+    }
+}
+
+priv fn forward(mut tape: torch.Tape, xs: [f32], ys: [u64]) -> u64 fails { torch.Error } {
+    let p = tape.params.clone()
+    let x = tape.constant(xs.to_vec(), [N, IN_DIM])?
+    let logits = tape.linear(x, p[0], p[1])?
+    tape.cross_entropy(logits, ys)?
+}
+
+priv fn train(name: str, xs: [f32], ys: [u64], lr: f32) needs { std.sys.Stdio } fails { std.sys.IoError, torch.Error } {
+    let tape = torch.Tape.new()
+    let _ = tape.param(Vec.filled(IN_DIM * CLASSES, 0.0f32), [IN_DIM, CLASSES])?
+    let _ = tape.param(Vec.filled(CLASSES, 0.0f32), [CLASSES])?
+    let tr = torch.Trainer.new(torch.SGD.new(lr), tape)?
+    for step in 0..3u64 {
+        let loss = forward(mut tape, xs, ys)?
+        let value = tr.step(mut tape, loss)?
+        std.sys.Stdio.write_out("$name loss $step: $value\n")?
+    }
+    let loss = forward(mut tape, xs, ys)?
+    let value = tape.value_of(loss)[0]
+    std.sys.Stdio.write_out("$name loss 3: $value\n")?
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error, torch.Error } {
+    let table = learn.Dataset.Iris.load("data/bendtorch/classical")?
+    let xs = Vec.with_capacity(N * IN_DIM)
+    for v in table.features { xs.push(v.to_f32()) }
+    train("raw", xs.view_of(), table.labels.view_of(), 0.01f32)?
+    standardise(mut xs)
+    train("scaled", xs.view_of(), table.labels.view_of(), 0.5f32)?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}
