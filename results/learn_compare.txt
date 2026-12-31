@@ -1,0 +1,8 @@
+metrics: 15 cases, regression, labels, log loss, confusion matrix and report
+prep: 9 matrices, the offset and cancellation cases among them
+folds: 18 label sets: KFold and StratifiedKFold row for row; the seeded shuffle as Bend-lab's
+grid: 2 searches of 6 values against GridSearchCV over GaussianNB
+data: 5 pinned files read with the numbers NumPy reads
+ddim: the cosine schedule and every step of 4 schedules, eta 0 and 1
+387163 numbers compared
+learn twin: PASS

@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-30T14:29:37.593657+00:00",
+  "generated_at": "2026-12-31T07:17:54.805941+00:00",
   "git": {
-    "commit": "58ab8c9",
+    "commit": "fe49ff6",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -76,6 +76,14 @@
       "what": "BF16, F16 and 8-bit weights, long sums and safetensors files vs PyTorch and exact sums",
       "command": "python3 scripts/formats_compare.py",
       "last_line": "formats twin: PASS"
+    },
+    {
+      "file": "learn_compare.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "learn (metrics, preprocessing, folds, grid search, data files) and the DDIM step vs scikit-learn and NumPy",
+      "command": "python3 scripts/learn_compare.py",
+      "last_line": "learn twin: PASS"
     },
     {
       "file": "diffusion_digits_compare.txt",
