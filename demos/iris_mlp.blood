@@ -13,30 +13,15 @@ priv fn cell(i: u64, j: u64) -> f32 {
     (((3u64 * i + 5u64 * j) % 7u64).to_f32()) * 0.1f32 - 0.3f32
 }
 
-priv fn load_iris() -> (Vec<f32>, Vec<u64>) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let text = std.sys.Fs.read_text("data/bendtorch/classical/iris.data")?
-    let lines = text.lines()
+priv fn load_iris() -> (Vec<f32>, Vec<u64>) needs { std.sys.Fs } fails { learn.Error, std.sys.IoError } {
+    let table = learn.Dataset.Iris.load("data/bendtorch/classical")?
     let xs = Vec.with_capacity(N * IN_DIM)
-    let ys = Vec.with_capacity(N)
-    for li in 0..N {
-        let cells = lines[li].split(",")
-        if cells.len() < 5u64 { fail std.Malformed { at: li } }
-        for j in 0..IN_DIM {
-            xs.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
-        }
-        let sp = cells[4]
-        if sp == "Iris-setosa" {
-            ys.push(0u64)
-        } else if sp == "Iris-versicolor" {
-            ys.push(1u64)
-        } else {
-            ys.push(2u64)
-        }
-    }
-    (xs, ys)
+    for v in table.features { xs.push(v.to_f32()) }
+    (xs, table.labels.clone())
 }
 
-/// Standardise each column: (x - mean) / sqrt(var + 1e-8).
+/// Standardise each column as Bend-lab's example does, in `f32` with `sqrt(var + 1e-8)`, which is not
+/// scikit-learn's rule.
 priv fn standardise(mut xs: Vec<f32>, rows: u64, cols: u64) {
     let xv = xs.view_of_mut()
     for j in 0..cols {
@@ -73,7 +58,7 @@ priv fn add_layer(mut tape: torch.Tape, rows: u64, cols: u64) fails { torch.Erro
     let _ = tape.param(Vec.filled(cols, 0.0f32), [cols])?
 }
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, torch.Error } {
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error, torch.Error } {
     let (xs, ys) = load_iris()?
     standardise(mut xs, N, IN_DIM)
     let tape = torch.Tape.new()
@@ -105,7 +90,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, 
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, torch.Error } {
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error, torch.Error } {
     provide { std.sys.Host } {
         run()?
     }

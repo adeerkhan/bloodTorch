@@ -5,41 +5,13 @@ namespace demos.cancer_knn
 
 priv const DIM: u64 = 9u64
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text("data/bendtorch/classical/cancer_train.csv")?
-    let lines = text.lines()
-    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
-    let rows = lines.len() - 1u64
-    let raw = Vec.with_capacity(rows * DIM)
-    let labels = Vec.with_capacity(rows)
-    for li in 1..lines.len() {
-        let cells = lines[li].split(",")
-        if cells.len() < DIM + 1u64 { fail std.Malformed { at: li } }
-        for j in 0..DIM {
-            raw.push((std.num.parse_f64(cells[j]) ?? 0.0f64))
-        }
-        let lab = std.num.parse_f64(cells[DIM]) ?? 0.0f64
-        labels.push(if lab == 1.0f64 { 1u64 } else { 0u64 })
-    }
-    // Standardise every column: (x - mean) / sqrt(mean((x - mean)^2)).
-    let x = Vec.filled(rows * DIM, 0.0f64)
-    let xv = x.view_of_mut()
-    let rv = raw.view_of()
-    for j in 0..DIM {
-        let sum: f64 = 0.0
-        for i in 0..rows { sum += rv[i * DIM + j] }
-        let mu = sum / rows.to_f64()
-        let v: f64 = 0.0
-        for i in 0..rows {
-            let diff = rv[i * DIM + j] - mu
-            v += diff * diff
-        }
-        let sd = std.f64.sqrt(v / rows.to_f64())
-        for i in 0..rows {
-            xv[i * DIM + j] = (rv[i * DIM + j] - mu) / sd
-        }
-    }
-    let lv = labels.view_of()
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let table = learn.Dataset.Cancer.load("data/bendtorch/classical")?
+    let rows = table.rows()
+    // every column standardised over all the rows, as Bend-lab does
+    let x = learn.standard(table.features.view_of(), DIM)?.transform(table.features.view_of())?
+    let xv = x.view_of()
+    let lv = table.labels.view_of()
     let split = rows * 4u64 / 5u64
     let correct: u64 = 0
     for ti in split..rows {
@@ -77,7 +49,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, 
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error } {
     provide { std.sys.Host } {
         run()?
     }

@@ -26,37 +26,13 @@ priv fn nearest(centres: [f32], row: [f32], k: u64) -> u64 {
     best
 }
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text("data/bendtorch/classical/wine_train.csv")?
-    let lines = text.lines()
-    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
-    let rows = lines.len() - 1u64
-    let raw = Vec.with_capacity(rows * DIM)
-    for li in 1..lines.len() {
-        let cells = lines[li].split(",")
-        if cells.len() < DIM + 2u64 { fail std.Malformed { at: li } }
-        for j in 0..DIM {
-            raw.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
-        }
-    }
-    let rv = raw.view_of()
-    let x = Vec.filled(rows * DIM, 0.0f32)
-    let xv = x.view_of_mut()
-    for j in 0..DIM {
-        let sum: f64 = 0.0
-        for i in 0..rows { sum += rv[i * DIM + j].to_f64() }
-        let mu = (sum / rows.to_f64()).to_f32()
-        let v: f64 = 0.0
-        for i in 0..rows {
-            let d = rv[i * DIM + j].to_f64() - mu.to_f64()
-            v += d * d
-        }
-        let sd = std.f64.sqrt(v / rows.to_f64()).to_f32()
-        let denom = std.f32.max(sd, 0.0001f32)
-        for i in 0..rows {
-            xv[i * DIM + j] = (rv[i * DIM + j] - mu) / denom
-        }
-    }
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let table = learn.Dataset.Wine.load("data/bendtorch/classical")?
+    let rows = table.rows()
+    let scaled = learn.standard(table.features.view_of(), DIM)?.transform(table.features.view_of())?
+    let x = Vec.with_capacity(rows * DIM)
+    for v in scaled { x.push(v.to_f32()) }
+    let xv = x.view_of()
     // Centres start at the first K rows.
     let centres = Vec.with_capacity(K * DIM)
     for i in 0..K {
@@ -110,7 +86,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, 
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error } {
     provide { std.sys.Host } {
         run()?
     }

@@ -57,42 +57,31 @@ priv fn params_of(x: [f32], y: [u64], c: u64, train_n: u64) -> ClassParams {
     ClassParams { mean, var, log_prior: lp }
 }
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text("data/bendtorch/classical/cancer_train.csv")?
-    let lines = text.lines()
-    if lines.len() < 2u64 { fail std.Malformed { at: 0 } }
-    let rows = lines.len() - 1u64
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let table = learn.Dataset.Cancer.load("data/bendtorch/classical")?
+    let rows = table.rows()
     let x = Vec.with_capacity(rows * DIM)
-    let y = Vec.with_capacity(rows)
-    for li in 1..lines.len() {
-        let cells = lines[li].split(",")
-        if cells.len() < DIM + 1u64 { fail std.Malformed { at: li } }
-        for j in 0..DIM {
-            x.push((std.num.parse_f64(cells[j]) ?? 0.0f64).to_f32())
-        }
-        let lab = std.num.parse_f64(cells[DIM]) ?? 0.0f64
-        y.push(if lab == 1.0f64 { 1u64 } else { 0u64 })
-    }
+    for v in table.features { x.push(v.to_f32()) }
+    let y = table.labels.clone()
     let train_n = rows * 4u64 / 5u64
     let test_n = rows - train_n
     let zero = params_of(x.view_of(), y.view_of(), 0u64, train_n)
     let one = params_of(x.view_of(), y.view_of(), 1u64, train_n)
     let xv = x.view_of()
     let yv = y.view_of()
-    let right: u64 = 0
+    let predicted: Vec<u64> = []
     for i in train_n..rows {
         let row = xv[i * DIM .. (i + 1u64) * DIM]
-        let pred = if score(one, row) > score(zero, row) { 1u64 } else { 0u64 }
-        if pred == yv[i] { right += 1 }
+        predicted.push(if score(one, row) > score(zero, row) { 1u64 } else { 0u64 })
     }
-    let acc = right.to_f32() / test_n.to_f32()
+    let acc = learn.accuracy(yv[train_n..rows], predicted.view_of())?.to_f32()
     std.sys.Stdio.write_out("train rows: $train_n\n")?
     std.sys.Stdio.write_out("test rows: $test_n\n")?
     std.sys.Stdio.write_out("accuracy: ${acc}\n")?
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error } {
     provide { std.sys.Host } {
         run()?
     }
