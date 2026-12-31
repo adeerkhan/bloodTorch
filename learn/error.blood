@@ -1,0 +1,42 @@
+/// What every part of `learn` refuses, and the sum it adds up with. All numbers are `f64`, as in scikit-learn.
+namespace learn
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Nothing to measure or fit.
+    Empty
+    /// Two lists that belong together differ in length, or a matrix does not have `rows * cols` numbers.
+    Mismatch
+    /// A label is not below the number of classes.
+    BadLabel
+    /// A number is NaN or infinite, or a probability is outside `0..1`.
+    BadNumber
+    /// A setting is out of range, such as more folds than rows.
+    BadSetting
+    /// A data file does not have the pinned SHA-256.
+    BadHash
+    /// A line of a data file cannot be read.
+    BadFile
+}
+
+/// A sum that keeps what each addition rounds away (Neumaier), so that large numbers that cancel leave the
+/// small ones: `2^54 + 3 - 2^54` is 3.
+@derive(Copy)
+pub struct Total {
+    pub sum: f64 = 0.0
+    pub lost: f64 = 0.0
+}
+
+pub fn Total.add(mut t: Total, x: f64) {
+    let s = t.sum + x
+    t.lost += if std.f64.abs(t.sum) >= std.f64.abs(x) { (t.sum - s) + x } else { (x - s) + t.sum }
+    t.sum = s
+}
+
+pub fn Total.value(t: Total) -> f64 { t.sum + t.lost }
+
+pub fn total(xs: [f64]) -> f64 {
+    let t = Total {}
+    for x in xs { t.add(x) }
+    t.value()
+}

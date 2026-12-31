@@ -86,13 +86,13 @@ PyTorch comparisons use `|blood - torch| <= 1e-6 + 1e-5*|torch|` unless a row sa
 
 | Id | Item | Status | Check |
 |---|---|---|---|
-| P1 | `metrics` | `todo` | scikit-learn |
-| P2 | `preprocess`, `pipeline` | `todo` | scikit-learn |
-| P3 | `split`, `select`, grid search | `partial`: stratified folds inside `demos/iris_crossval.blood` | `scripts/classical_compare.py` |
+| P1 | `metrics` | `done` | `scripts/learn_compare.py metrics` against scikit-learn; `learn/metrics.blood` |
+| P2 | `preprocess`, `pipeline` | `done` | `scripts/learn_compare.py prep`, Bend-lab's offset and cancellation cases included; `learn/preprocess.blood` |
+| P3 | `split`, `select`, grid search | `done` | `scripts/learn_compare.py folds grid`: KFold and StratifiedKFold row for row, Bend-lab's seeded shuffle, GridSearchCV over GaussianNB; `learn/split.blood`, `learn/select.blood` |
 | P4 | `cluster` | `partial`: k-means inside `demos/wine_kmeans.blood` | same |
-| P5 | `report` | `todo` | scikit-learn |
+| P5 | `report` | `done` | `scripts/learn_compare.py metrics`: numbers and the printed text of `classification_report`; `learn/report.blood` |
 | P6 | `generative` | `partial`: noise, time embedding, linear schedule, DDIM rungs; no cosine schedule | `torch/tensor_tests.blood` |
-| P7 | `datasets`, `hf` | `todo` | |
+| P7 | `datasets`, `hf` | `done` for local files | `scripts/learn_compare.py data`: five files held to their SHA-256; `learn/datasets.blood`. No download client: the files come from a Bend-lab cache through `scripts/fetch_classical_data.sh` |
 
 ## Bend-lab: examples
 

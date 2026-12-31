@@ -3,5 +3,6 @@ Package {
     entry: "demos.main"
     deps: [
         Dep { name: "torch", caps: [.Scheduler] },
+        Dep { name: "learn" },
     ]
 }

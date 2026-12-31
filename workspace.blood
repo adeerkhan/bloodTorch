@@ -1,4 +1,4 @@
 /// bloodTorch: tensors, autograd and training demos in pure Blood.
 Workspace {
-    members: ["torch", "demos", "bench", "cuda", "cuda_demo"]
+    members: ["torch", "learn", "demos", "bench", "cuda", "cuda_demo"]
 }

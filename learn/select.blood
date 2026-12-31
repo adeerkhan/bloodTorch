@@ -1,0 +1,51 @@
+/// Model selection: score every candidate on every fold and rank them, as `GridSearchCV` does.
+namespace learn
+
+/// What one candidate scored: each fold, their mean and spread, and its place (1 is best; equal means share
+/// the better place).
+pub struct Candidate {
+    pub scores: Vec<f64>
+    pub mean: f64
+    pub std: f64
+    pub rank: u64
+}
+
+pub struct Search {
+    pub candidates: Vec<Candidate>
+    /// The first candidate of rank 1.
+    pub best: u64
+}
+
+/// `score(candidate, train_rows, test_rows)` fits candidate number `candidate` on the training rows and
+/// returns how well it does on the test rows; higher is better. `folds` is from [[k_fold]] or [[stratified]].
+pub fn grid_search<E>(candidates: u64, folds: [u64], score: |u64, [u64], [u64]| -> f64 fails E) -> Search fails { Error, E } {
+    if candidates == 0 || folds.len() == 0 { fail Error.Empty }
+    let k: u64 = 0
+    for f in folds { k = std.num.max(k, f + 1) }
+    let out: Vec<Candidate> = []
+    for c in 0..candidates {
+        let scores: Vec<f64> = []
+        for f in 0..k {
+            let s = sides(folds, f)
+            if s.held.len() == 0 || s.train.len() == 0 { fail Error.BadSetting }
+            let got = score(c, s.train.view_of(), s.held.view_of())?
+            if !std.f64.is_finite(got) { fail Error.BadNumber }
+            scores.push(got)
+        }
+        let mean = total(scores.view_of()) / k.to_f64()
+        let spread = Total {}
+        for x in scores { spread.add((x - mean) * (x - mean)) }
+        out.push(Candidate { scores, mean, std: std.f64.sqrt(spread.value() / k.to_f64()), rank: 1 })
+    }
+    let best: u64 = 0
+    for c in 0..candidates {
+        for other in 0..candidates { if out[other].mean > out[c].mean { out[c].rank += 1 } }
+    }
+    for c in 0..candidates {
+        if out[c].rank == 1 {
+            best = c
+            break
+        }
+    }
+    Search { candidates: out, best }
+}

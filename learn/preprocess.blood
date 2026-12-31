@@ -1,0 +1,122 @@
+/// The transformers of `sklearn.preprocessing`. A matrix is row-major `[rows * cols]`. A scaler is fitted on
+/// the rows it is given and on nothing else, so fit it on training rows and use it on both sides.
+namespace learn
+
+priv fn rows_of(x: [f64], cols: u64) -> u64 fails { Error } {
+    if cols == 0 { fail Error.BadSetting }
+    if x.len() % cols != 0 { fail Error.Mismatch }
+    if x.len() == 0 { fail Error.Empty }
+    for v in x { if !std.f64.is_finite(v) { fail Error.BadNumber } }
+    x.len() / cols
+}
+
+/// Subtract `center` and divide by `scale`, column by column.
+pub struct Scaler {
+    pub center: Vec<f64>
+    pub scale: Vec<f64>
+}
+
+pub fn Scaler.transform(s: Scaler, x: [f64]) -> Vec<f64> fails { Error } {
+    let cols = s.center.len()
+    let _ = rows_of(x, cols)?
+    let out = Vec.with_capacity(x.len())
+    for i in 0..x.len() { out.push((x[i] - s.center[i % cols]) / s.scale[i % cols]) }
+    out
+}
+
+/// `StandardScaler`: mean 0 and variance 1 in each column, the variance over all the rows. A column that does
+/// not vary beyond the rounding of its own mean is only centred, by scikit-learn's rule.
+pub fn standard(train: [f64], cols: u64) -> Scaler fails { Error } {
+    let rows = rows_of(train, cols)?
+    let n = rows.to_f64()
+    let eps = 2.220446049250313e-16
+    let (center, scale): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(cols), Vec.with_capacity(cols))
+    for c in 0..cols {
+        let sum = Total {}
+        for r in 0..rows { sum.add(train[r * cols + c]) }
+        let mean = sum.value() / n
+        let (squares, drift) = (Total {}, Total {})
+        for r in 0..rows {
+            let d = train[r * cols + c] - mean
+            squares.add(d * d)
+            drift.add(d)
+        }
+        // the second term takes back what the rounding of the mean added (Chan, Golub and LeVeque)
+        let var = (squares.value() - drift.value() * drift.value() / n) / n
+        let flat = var <= n * eps * var + (n * mean * eps) * (n * mean * eps)
+        center.push(mean)
+        scale.push(if flat { 1.0 } else { std.f64.sqrt(var) })
+    }
+    Scaler { center, scale }
+}
+
+/// `MinMaxScaler`: each column to `0..1`. A column that does not vary becomes 0.
+pub fn min_max(train: [f64], cols: u64) -> Scaler fails { Error } {
+    let rows = rows_of(train, cols)?
+    let (center, scale): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(cols), Vec.with_capacity(cols))
+    for c in 0..cols {
+        let (low, high) = (train[c], train[c])
+        for r in 1..rows {
+            low = std.f64.min(low, train[r * cols + c])
+            high = std.f64.max(high, train[r * cols + c])
+        }
+        center.push(low)
+        scale.push(if high - low < 10.0 * 2.220446049250313e-16 { 1.0 } else { high - low })
+    }
+    Scaler { center, scale }
+}
+
+@derive(Copy)
+pub enum Norm { L1, L2 }
+
+/// `Normalizer`: every row divided by its own L1 or L2 length. A row of zeros stays.
+pub fn normalize(x: [f64], cols: u64, norm: Norm) -> Vec<f64> fails { Error } {
+    let rows = rows_of(x, cols)?
+    let out = x.to_vec()
+    for r in 0..rows {
+        let sum = Total {}
+        for c in 0..cols {
+            let v = x[r * cols + c]
+            sum.add(match norm { .L1 => std.f64.abs(v), .L2 => v * v })
+        }
+        let length = match norm { .L1 => sum.value(), .L2 => std.f64.sqrt(sum.value()) }
+        if length >= 10.0 * 2.220446049250313e-16 {
+            for c in 0..cols { out[r * cols + c] = x[r * cols + c] / length }
+        }
+    }
+    out
+}
+
+/// `[labels.len() * classes]` with a 1 in the column of each row's label.
+pub fn one_hot(labels: [u64], classes: u64) -> Vec<f64> fails { Error } {
+    if labels.len() == 0 { fail Error.Empty }
+    let out = Vec.filled(labels.len() * classes, 0.0f64)
+    for r in 0..labels.len() {
+        if labels[r] >= classes { fail Error.BadLabel }
+        out[r * classes + labels[r]] = 1.0
+    }
+    out
+}
+
+/// The rows `pick` of a matrix, in that order.
+pub fn take_rows(x: [f64], cols: u64, pick: [u64]) -> Vec<f64> fails { Error } {
+    if cols == 0 || x.len() % cols != 0 { fail Error.Mismatch }
+    let out = Vec.with_capacity(pick.len() * cols)
+    for r in pick {
+        if r >= x.len() / cols { fail Error.Mismatch }
+        for c in 0..cols { out.push(x[r * cols + c]) }
+    }
+    out
+}
+
+/// One fold's two sides, both scaled by what the training rows alone say.
+pub struct Prepared {
+    pub scaler: Scaler
+    pub train: Vec<f64>
+    pub held: Vec<f64>
+}
+
+pub fn prepare(train: [f64], held: [f64], cols: u64) -> Prepared fails { Error } {
+    let scaler = standard(train, cols)?
+    Prepared { train: scaler.transform(train)?, held: scaler.transform(held)?, scaler }
+}

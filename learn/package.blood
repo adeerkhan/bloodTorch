@@ -1,0 +1,6 @@
+/// `learn`: metrics, preprocessing, splits, model selection and pinned datasets, after scikit-learn.
+Package {
+    name: "learn"
+    caps: []
+    test_caps: []
+}

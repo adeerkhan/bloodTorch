@@ -1,0 +1,175 @@
+/// Runs `learn` on inputs from `scripts/learn_compare.py`, which does the same with scikit-learn. Input files
+/// hold `f64`s; the output is lines of a name and numbers, each `f64` as the integer of its bits.
+///
+///   learn_twin metrics FILE N CLASSES      truth, predicted, true labels, predicted labels, probabilities
+///   learn_twin prep FILE TRAIN TEST COLS   training rows, then test rows
+///   learn_twin folds FILE CLASSES K        labels
+///   learn_twin grid FILE ROWS COLS CLASSES K SMOOTHING..   rows, then labels: a search over GaussianNB's var_smoothing
+///   learn_twin data FOLDER                 every pinned dataset
+namespace demos.learn_twin
+
+priv fn floats(path: str) -> Vec<f64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() % 8 != 0 { fail std.Malformed { at: bytes.len() } }
+    let out = Vec.with_capacity(bytes.len() / 8)
+    for i in 0..bytes.len() / 8 { out.push(std.f64.from_bits(std.bytes.load_u64_le(bytes.view_of(), i * 8))) }
+    out
+}
+
+priv fn labels(x: [f64]) -> Vec<u64> {
+    let out = Vec.with_capacity(x.len())
+    for v in x { out.push(v.to_u64()) }
+    out
+}
+
+priv fn show(name: str, xs: [f64]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(name)
+    for x in xs {
+        line.push_str(" ")
+        line.push_u64(x.to_bits())
+    }
+    line.push_str("\n")
+    std.sys.Stdio.write_out(line.view_of())?
+}
+
+priv fn counts(name: str, xs: [u64]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let as_floats = Vec.with_capacity(xs.len())
+    for x in xs { as_floats.push(x.to_f64()) }
+    show(name, as_floats.view_of())?
+}
+
+priv fn count(text: str) -> u64 fails { std.Malformed } { std.num.parse_u64(text) ?? fail std.Malformed { at: 0 } }
+
+priv fn scores(name: str, s: learn.Scores) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    show(name, [s.precision, s.recall, s.f1, s.support.to_f64()])?
+}
+
+priv fn metrics(x: [f64], n: u64, classes: u64) needs { std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let (truth, pred) = (x[0..n], x[n..2 * n])
+    let (t, p) = (labels(x[2 * n..3 * n]), labels(x[3 * n..4 * n]))
+    let prob = x[4 * n..4 * n + n * classes]
+    show("mse", [learn.mse(truth, pred)?])?
+    show("mae", [learn.mae(truth, pred)?])?
+    show("rmse", [learn.rmse(truth, pred)?])?
+    show("r2", [learn.r2(truth, pred)?])?
+    show("accuracy", [learn.accuracy(t.view_of(), p.view_of())?])?
+    show("log_loss", [learn.log_loss(t.view_of(), prob, classes)?])?
+    counts("confusion", learn.confusion(t.view_of(), p.view_of(), classes)?.view_of())?
+    let report = learn.Report.of(t.view_of(), p.view_of(), classes)?
+    for c in 0..classes { scores("class$c", report.classes[c])? }
+    scores("macro", report.macro_avg)?
+    scores("weighted", report.weighted_avg)?
+    std.sys.Stdio.write_out("text\n${report.text()}")?
+}
+
+priv fn prep(x: [f64], train: u64, held: u64, cols: u64) needs { std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let (a, b) = (x[0..train * cols], x[train * cols..(train + held) * cols])
+    let p = learn.prepare(a, b, cols)?
+    show("mean", p.scaler.center.view_of())?
+    show("scale", p.scaler.scale.view_of())?
+    show("standard_train", p.train.view_of())?
+    show("standard_test", p.held.view_of())?
+    let m = learn.min_max(a, cols)?
+    show("minmax_train", m.transform(a)?.view_of())?
+    show("minmax_test", m.transform(b)?.view_of())?
+    show("l1", learn.normalize(a, cols, .L1)?.view_of())?
+    show("l2", learn.normalize(a, cols, .L2)?.view_of())?
+}
+
+priv fn folds(y: [u64], classes: u64, k: u64) needs { std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    counts("kfold", learn.k_fold(y.len(), k)?.view_of())?
+    counts("stratified", learn.stratified(y, classes, k)?.view_of())?
+    counts("shuffled", learn.stratified_shuffled(y, classes, k, 42)?.view_of())?
+}
+
+/// GaussianNB as scikit-learn computes it, and its accuracy on the test rows.
+priv fn naive_bayes(x: [f64], y: [u64], cols: u64, classes: u64, smoothing: f64, train: [u64], held: [u64]) -> f64 fails { learn.Error } {
+    let tx = learn.take_rows(x, cols, train)?
+    let all = learn.standard(tx.view_of(), cols)?
+    // the largest variance of any column of the training rows
+    let largest = 0.0f64
+    for s in all.scale { largest = std.f64.max(largest, s * s) }
+    let extra = smoothing * largest
+    let (means, vars, priors): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for c in 0..classes {
+        let mine: Vec<u64> = []
+        for r in train { if y[r] == c { mine.push(r) } }
+        let part = learn.take_rows(x, cols, mine.view_of())?
+        for j in 0..cols {
+            let sum = learn.Total {}
+            for r in 0..mine.len() { sum.add(part[r * cols + j]) }
+            let mean = sum.value() / mine.len().to_f64()
+            let spread = learn.Total {}
+            for r in 0..mine.len() { spread.add((part[r * cols + j] - mean) * (part[r * cols + j] - mean)) }
+            means.push(mean)
+            vars.push(spread.value() / mine.len().to_f64() + extra)
+        }
+        priors.push(std.f64.ln(mine.len().to_f64() / train.len().to_f64()))
+    }
+    let right: u64 = 0
+    for r in held {
+        let (best, top) = (0u64, 0.0f64)
+        for c in 0..classes {
+            let t = learn.Total {}
+            t.add(priors[c])
+            for j in 0..cols {
+                let v = vars[c * cols + j]
+                let d = x[r * cols + j] - means[c * cols + j]
+                t.add(-0.5 * std.f64.ln(2.0 * std.f64.PI * v) - 0.5 * d * d / v)
+            }
+            if c == 0 || t.value() > top {
+                best = c
+                top = t.value()
+            }
+        }
+        if best == y[r] { right += 1 }
+    }
+    right.to_f64() / held.len().to_f64()
+}
+
+priv fn grid(x: [f64], y: [u64], cols: u64, classes: u64, k: u64, values: [f64]) needs { std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    let f = learn.stratified(y, classes, k)?
+    let found = learn.grid_search<learn.Error>(values.len(), f.view_of(), { c, train, held =>
+        naive_bayes(x, y, cols, classes, values[c], train, held)?
+    })?
+    for c in 0..values.len() {
+        let got = found.candidates[c]
+        show("scores$c", got.scores.view_of())?
+        show("summary$c", [got.mean, got.std, got.rank.to_f64()])?
+    }
+    counts("best", [found.best])?
+}
+
+priv fn data(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error } {
+    for (name, d) in [("iris", learn.Dataset.Iris), ("wine", .Wine), ("cancer", .Cancer), ("heart", .Heart), ("optdigits", .Optdigits)] {
+        let t = d.load(folder)?
+        show("$name.shape", [t.rows().to_f64(), t.cols.to_f64()])?
+        show("$name.features", t.features.view_of())?
+        counts("$name.labels", t.labels.view_of())?
+    }
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, learn.Error } {
+    if args.len() < 2 { fail std.Malformed { at: 0 } }
+    match args[0] {
+        "metrics" => metrics(floats(args[1])?.view_of(), count(args[2])?, count(args[3])?)?,
+        "prep" => prep(floats(args[1])?.view_of(), count(args[2])?, count(args[3])?, count(args[4])?)?,
+        "folds" => folds(labels(floats(args[1])?.view_of()).view_of(), count(args[2])?, count(args[3])?)?,
+        "grid" => {
+            let x = floats(args[1])?
+            let (rows, cols) = (count(args[2])?, count(args[3])?)
+            let y = labels(x[rows * cols..rows * cols + rows])
+            let values: Vec<f64> = []
+            for a in args[6..args.len()] { values.push(std.num.parse_f64(a)?) }
+            grid(x[0..rows * cols], y.view_of(), cols, count(args[4])?, count(args[5])?, values.view_of())?
+        }
+        "data" => data(args[1])?,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, learn.Error } {
+    provide { std.sys.Host } { run(std.os.args().view_of())? }
+    0
+}

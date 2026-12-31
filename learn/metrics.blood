@@ -1,0 +1,126 @@
+/// The measures of `sklearn.metrics`, with its conventions: a ratio with nothing under it is 0.
+namespace learn
+
+priv fn same(a: u64, b: u64) fails { Error } {
+    if a != b { fail Error.Mismatch }
+    if a == 0 { fail Error.Empty }
+}
+
+pub fn mse(truth: [f64], predicted: [f64]) -> f64 fails { Error } {
+    same(truth.len(), predicted.len())?
+    let t = Total {}
+    for i in 0..truth.len() { t.add((truth[i] - predicted[i]) * (truth[i] - predicted[i])) }
+    t.value() / truth.len().to_f64()
+}
+
+pub fn mae(truth: [f64], predicted: [f64]) -> f64 fails { Error } {
+    same(truth.len(), predicted.len())?
+    let t = Total {}
+    for i in 0..truth.len() { t.add(std.f64.abs(truth[i] - predicted[i])) }
+    t.value() / truth.len().to_f64()
+}
+
+pub fn rmse(truth: [f64], predicted: [f64]) -> f64 fails { Error } {
+    std.f64.sqrt(mse(truth, predicted)?)
+}
+
+/// `1 - residual / spread`. A perfect answer scores 1 and, when the truth never changes, a wrong one 0.
+pub fn r2(truth: [f64], predicted: [f64]) -> f64 fails { Error } {
+    same(truth.len(), predicted.len())?
+    let mean = total(truth) / truth.len().to_f64()
+    let (left, spread) = (Total {}, Total {})
+    for i in 0..truth.len() {
+        left.add((truth[i] - predicted[i]) * (truth[i] - predicted[i]))
+        spread.add((truth[i] - mean) * (truth[i] - mean))
+    }
+    if left.value() == 0.0 { return 1.0 }
+    if spread.value() == 0.0 { return 0.0 }
+    1.0 - left.value() / spread.value()
+}
+
+pub fn accuracy(truth: [u64], predicted: [u64]) -> f64 fails { Error } {
+    same(truth.len(), predicted.len())?
+    let right: u64 = 0
+    for i in 0..truth.len() { if truth[i] == predicted[i] { right += 1 } }
+    right.to_f64() / truth.len().to_f64()
+}
+
+/// The mean of `-ln p` of the true class, over `probabilities[rows * classes]`. As scikit-learn does, each
+/// probability is first kept at least one `f64` step away from 0 and 1.
+pub fn log_loss(truth: [u64], probabilities: [f64], classes: u64) -> f64 fails { Error } {
+    if classes == 0 { fail Error.BadSetting }
+    same(truth.len() * classes, probabilities.len())?
+    for p in probabilities { if !(p >= 0.0 && p <= 1.0) { fail Error.BadNumber } }
+    let t = Total {}
+    for i in 0..truth.len() {
+        if truth[i] >= classes { fail Error.BadLabel }
+        let p = probabilities[i * classes + truth[i]]
+        t.add(-std.f64.ln(std.f64.min(std.f64.max(p, 2.220446049250313e-16), 1.0 - 2.220446049250313e-16)))
+    }
+    t.value() / truth.len().to_f64()
+}
+
+/// Counts `[classes * classes]`: the row is the true class, the column the predicted one.
+pub fn confusion(truth: [u64], predicted: [u64], classes: u64) -> Vec<u64> fails { Error } {
+    same(truth.len(), predicted.len())?
+    if classes == 0 { fail Error.BadSetting }
+    let out = Vec.filled(classes * classes, 0u64)
+    for i in 0..truth.len() {
+        if truth[i] >= classes || predicted[i] >= classes { fail Error.BadLabel }
+        out[truth[i] * classes + predicted[i]] += 1
+    }
+    out
+}
+
+/// Precision, recall, F1 and the number of true rows, of one class or averaged over all.
+@derive(Copy)
+pub struct Scores {
+    pub precision: f64
+    pub recall: f64
+    pub f1: f64
+    pub support: u64
+}
+
+priv fn ratio(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 } else { a / b } }
+
+/// The scores of each class.
+pub fn per_class(truth: [u64], predicted: [u64], classes: u64) -> Vec<Scores> fails { Error } {
+    let m = confusion(truth, predicted, classes)?
+    let out = Vec.with_capacity(classes)
+    for c in 0..classes {
+        let (row, column): (u64, u64) = (0, 0)
+        for j in 0..classes {
+            row += m[c * classes + j]
+            column += m[j * classes + c]
+        }
+        let hits = m[c * classes + c].to_f64()
+        // F1 from the counts, as scikit-learn computes it: the harmonic mean of the two, without their rounding.
+        out.push(Scores {
+            precision: ratio(hits, column.to_f64()),
+            recall: ratio(hits, row.to_f64()),
+            f1: ratio(2.0 * hits, (row + column).to_f64()),
+            support: row,
+        })
+    }
+    out
+}
+
+/// Every class weighs the same, or, with `weighted`, as much as it has true rows.
+@derive(Copy)
+pub enum Average { Macro, Weighted }
+
+pub fn average(scores: [Scores], how: Average) -> Scores fails { Error } {
+    if scores.len() == 0 { fail Error.Empty }
+    let (p, r, f, weights) = (Total {}, Total {}, Total {}, Total {})
+    let support: u64 = 0
+    for s in scores {
+        let w = match how { .Macro => 1.0, .Weighted => s.support.to_f64() }
+        p.add(s.precision * w)
+        r.add(s.recall * w)
+        f.add(s.f1 * w)
+        weights.add(w)
+        support += s.support
+    }
+    let w = weights.value()
+    Scores { precision: ratio(p.value(), w), recall: ratio(r.value(), w), f1: ratio(f.value(), w), support }
+}

@@ -1,0 +1,134 @@
+/// Folds, after `sklearn.model_selection`. A list of folds names, for every row, the one fold that tests it.
+namespace learn
+
+priv fn check(rows: u64, k: u64) fails { Error } {
+    if rows == 0 { fail Error.Empty }
+    if k < 2 || k > rows { fail Error.BadSetting }
+}
+
+/// `KFold` without shuffling: the rows in order, the first `rows % k` folds one row longer.
+pub fn k_fold(rows: u64, k: u64) -> Vec<u64> fails { Error } {
+    check(rows, k)?
+    let out = Vec.with_capacity(rows)
+    for f in 0..k {
+        let size = rows / k + (if f < rows % k { 1u64 } else { 0u64 })
+        for _ in 0..size { out.push(f) }
+    }
+    out
+}
+
+/// `StratifiedKFold` without shuffling: each fold gets its share of each class, and within a class the folds
+/// follow the order of the rows. Classes are taken in the order they first appear.
+pub fn stratified(labels: [u64], classes: u64, k: u64) -> Vec<u64> fails { Error } {
+    check(labels.len(), k)?
+    let order: Vec<u64> = []
+    let counts = Vec.filled(classes, 0u64)
+    for y in labels {
+        if y >= classes { fail Error.BadLabel }
+        if counts[y] == 0 { order.push(y) }
+        counts[y] += 1
+    }
+    // deal the rows, sorted by class, to the folds in turn: that fixes how many of each class a fold gets
+    let share = Vec.filled(order.len() * k, 0u64)
+    let at: u64 = 0
+    for c in 0..order.len() {
+        for _ in 0..counts[order[c]] {
+            share[c * k + at % k] += 1
+            at += 1
+        }
+    }
+    let out = Vec.filled(labels.len(), 0u64)
+    for c in 0..order.len() {
+        let (f, used): (u64, u64) = (0, 0)
+        for r in 0..labels.len() {
+            if labels[r] != order[c] { continue }
+            while used == share[c * k + f] {
+                f += 1
+                used = 0
+            }
+            out[r] = f
+            used += 1
+        }
+    }
+    out
+}
+
+/// xoshiro128**, seeded as Bend-lab's `bend-kit-random` does, so that a seed gives its folds bit for bit.
+@derive(Copy)
+priv struct Xoshiro { s0: u32, s1: u32, s2: u32, s3: u32 }
+
+@overflow(wrap)
+priv fn scramble(z: u32) -> u32 {
+    let y = (z ^ (z >> 16u32)) * 569420461u32
+    let w = (y ^ (y >> 15u32)) * 1935289751u32
+    w ^ (w >> 15u32)
+}
+
+@overflow(wrap)
+priv fn Xoshiro.seeded(seed: u32) -> Xoshiro {
+    Xoshiro {
+        s0: scramble(seed + 2654435769u32),
+        s1: scramble(seed + 1013904242u32),
+        s2: scramble(seed + 3668340011u32),
+        s3: scramble(seed + 2027808484u32),
+    }
+}
+
+priv fn rotl(x: u32, l: u32) -> u32 { (x << l) | (x >> (32u32 - l)) }
+
+@overflow(wrap)
+priv fn Xoshiro.next(mut r: Xoshiro) -> u32 {
+    let (a, b, c, d) = (r.s0, r.s1, r.s2, r.s3)
+    let (c1, d1) = (c ^ a, d ^ b)
+    let out = rotl(b * 5u32, 7u32) * 9u32
+    r.s0 = a ^ d1
+    r.s1 = b ^ c1
+    r.s2 = c1 ^ (b << 9u32)
+    r.s3 = rotl(d1, 11u32)
+    out
+}
+
+/// A number below `n`, without the bias of a plain remainder.
+priv fn Xoshiro.below(mut r: Xoshiro, n: u32) -> u32 {
+    let skip = 0u32.wrapping_sub(n) % n
+    while true {
+        let x = r.next()
+        if x >= skip { return x % n }
+    }
+    0u32
+}
+
+/// Bend-lab's `mlbend-split`: the rows of class `c` are shuffled by the generator seeded `seed + c` and
+/// dealt to the folds in turn.
+pub fn stratified_shuffled(labels: [u64], classes: u64, k: u64, seed: u32) -> Vec<u64> fails { Error } {
+    check(labels.len(), k)?
+    for y in labels { if y >= classes { fail Error.BadLabel } }
+    let out = Vec.filled(labels.len(), 0u64)
+    for c in 0..classes {
+        let rows: Vec<u64> = []
+        for i in 0..labels.len() { if labels[i] == c { rows.push(i) } }
+        let r = Xoshiro.seeded(seed.wrapping_add(c.to_u32()))
+        let i = rows.len()
+        while i > 1 {
+            i -= 1
+            let j = r.below((i + 1).to_u32()).to_u64()
+            let held = rows[i]
+            rows[i] = rows[j]
+            rows[j] = held
+        }
+        for at in 0..rows.len() { out[rows[at]] = at % k }
+    }
+    out
+}
+
+/// The rows that train and the rows that test fold `f`, each in order.
+pub struct Sides {
+    pub train: Vec<u64>
+    pub held: Vec<u64>
+}
+
+pub fn sides(folds: [u64], f: u64) -> Sides {
+    let out = Sides { train: [], held: [] }
+    for r in 0..folds.len() { if folds[r] == f { out.held.push(r) } else { out.train.push(r) } }
+    out
+}

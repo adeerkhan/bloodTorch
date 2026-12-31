@@ -1,0 +1,51 @@
+/// `sklearn.metrics.classification_report`: each class, the averages and the accuracy, as numbers and as text.
+namespace learn
+
+pub struct Report {
+    pub classes: Vec<Scores>
+    pub macro_avg: Scores
+    pub weighted_avg: Scores
+    pub accuracy: f64
+}
+
+pub fn Report.of(truth: [u64], predicted: [u64], classes: u64) -> Report fails { Error } {
+    let each = per_class(truth, predicted, classes)?
+    let macro_avg = average(each.view_of(), .Macro)?
+    let weighted_avg = average(each.view_of(), .Weighted)?
+    Report { classes: each, macro_avg, weighted_avg, accuracy: accuracy(truth, predicted)? }
+}
+
+priv fn right(mut out: str, text: str, width: u64) {
+    if text.len() < width { out.push(std.text.repeat(" ", width - text.len())) }
+    out.push(text)
+}
+
+priv fn line(mut out: str, name: str, cells: [str]) {
+    right(mut out, name, 12)
+    out.push(" ")
+    for c in cells {
+        out.push(" ")
+        right(mut out, c, 9)
+    }
+    out.push("\n")
+}
+
+priv fn digits(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+priv fn scores_line(mut out: str, name: str, s: Scores) {
+    line(mut out, name, [digits(s.precision), digits(s.recall), digits(s.f1), "${s.support}"])
+}
+
+/// The text scikit-learn prints for classes named `0`, `1` and so on, with two digits. It has the
+/// `accuracy` line, which is right when the labels cover every class that occurs.
+pub fn Report.text(r: Report) -> str {
+    let out: str = ""
+    line(mut out, "", ["precision", "recall", "f1-score", "support"])
+    out.push("\n")
+    for c in 0..r.classes.len() { scores_line(mut out, "$c", r.classes[c]) }
+    out.push("\n")
+    line(mut out, "accuracy", ["", "", digits(r.accuracy), "${r.macro_avg.support}"])
+    scores_line(mut out, "macro avg", r.macro_avg)
+    scores_line(mut out, "weighted avg", r.weighted_avg)
+    out
+}
