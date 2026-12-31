@@ -325,3 +325,40 @@ test "counter noise, temb, lin_alphas and rungs match Bend-lab's reference" {
     assert rs.view_of()[0] == 63u64
     assert rs.view_of()[15] == 3u64
 }
+
+test "the cosine schedule has Bend-lab's numbers" {
+    let want: Vec<f32> = [0.95780456, 0.8470122, 0.6842266, 0.49384364, 0.3043949, 0.14427207, 0.037471935, 1.9109826e-15]
+    let got = torch.cos_alphas(8)
+    assert got.len() == 8
+    for i in 0..8u64 { assert std.f32.abs(got[i] - want[i]) <= 1.0e-6f32 }
+    assert std.f32.abs(torch.cos_beta_at(1, 8) - 0.04219544f32) <= 1.0e-6f32
+    assert torch.cos_beta_at(8, 8) == 0.99f32
+}
+
+test "a DDIM step with eta 1 is the ancestral step, and with eta 0 reads no noise" {
+    let (abar, prev) = (0.3f32, 0.5f32)
+    let beta = 1.0f32 - abar / prev
+    let s = torch.ddim_step(abar, prev, 1.0f32)
+    let x: Vec<f32> = [0.5, -1.25, 2.0]
+    let eps: Vec<f32> = [0.1, 0.7, -0.4]
+    let z: Vec<f32> = [1.0, -0.5, 0.25]
+    let got = s.apply(x.view_of(), eps.view_of(), z.view_of())?
+    for i in 0..3u64 {
+        let mean = (x[i] - beta / std.f32.sqrt(1.0f32 - abar) * eps[i]) / std.f32.sqrt(1.0f32 - beta)
+        let sigma = std.f32.sqrt((1.0f32 - prev) / (1.0f32 - abar) * beta)
+        assert std.f32.abs(got[i] - (mean + sigma * z[i])) <= 1.0e-6f32
+    }
+    let still = torch.ddim_step(abar, prev, 0.0f32)
+    assert still.sigma == 0.0f32
+    let a = still.apply(x.view_of(), eps.view_of(), [])?
+    let b = still.apply(x.view_of(), eps.view_of(), z.view_of())?
+    assert a == b
+    for i in 0..3u64 {
+        let x0 = (x[i] - std.f32.sqrt(0.7f32) * eps[i]) / std.f32.sqrt(abar)
+        assert std.f32.abs(a[i] - (std.f32.sqrt(prev) * x0 + std.f32.sqrt(1.0f32 - prev) * eps[i])) <= 1.0e-6f32
+    }
+    assert (try s.apply(x.view_of(), eps.view_of(), [])) is .Err(torch.Error.ShapeMismatch)
+    assert (try s.apply(x.view_of(), [1.0f32], z.view_of())) is .Err(torch.Error.ShapeMismatch)
+    // the last rung goes to the clean sample
+    assert torch.ddim_step(abar, 1.0f32, 1.0f32).sigma == 0.0f32
+}

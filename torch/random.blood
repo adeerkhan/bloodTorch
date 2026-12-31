@@ -123,3 +123,70 @@ pub fn rungs(total: u64, k: u64) -> Vec<u64> {
     }
     desc
 }
+
+/// `ᾱ_t = f(t) / f(0)` of the cosine schedule (Nichol and Dhariwal), `f(t) = cos²((t / steps + 0.008) / 1.008 * π/2)`:
+/// every entry is computed on its own, in `f32`, in the order Bend-lab's `mlbend-generative` uses.
+pub fn cos_alpha_at(t: u64, steps: u64) -> f32 {
+    cos_f(t, steps) / cos_f(0, steps)
+}
+
+priv fn cos_f(t: u64, steps: u64) -> f32 {
+    let x = (t.to_f32() / steps.to_f32() + 0.008f32) / 1.008f32
+    let c = std.f32.cos(1.5707964f32 * x)
+    c * c
+}
+
+/// `β_t = 1 - ᾱ_t / ᾱ_(t-1)` for `t >= 1`, at most 0.99: the last ratio of the schedule is 1 in `f32`, and a
+/// reverse step divides by `sqrt(1 - β)`.
+pub fn cos_beta_at(t: u64, steps: u64) -> f32
+    requires t >= 1 {
+    std.f32.min(1.0f32 - cos_alpha_at(t, steps) / cos_alpha_at(t - 1, steps), 0.99f32)
+}
+
+/// `ᾱ_1 .. ᾱ_steps` of the cosine schedule.
+pub fn cos_alphas(steps: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(steps)
+    for t in 1..=steps { out.push(cos_alpha_at(t, steps)) }
+    out
+}
+
+/// The numbers of one DDIM step (Song et al., 2020), worked out once and used for every element.
+@derive(Copy)
+pub struct DdimStep {
+    /// `1 / sqrt(ᾱ)`, `sqrt(1 - ᾱ)`, `sqrt(ᾱ_prev)` and `sqrt(1 - ᾱ_prev - σ²)`.
+    pub c0: f32
+    pub c1: f32
+    pub c2: f32
+    pub c3: f32
+    /// `σ`, the size of the noise: 0 when `eta` is 0, and with `eta` 1 that of the ancestral DDPM step.
+    pub sigma: f32
+}
+
+/// The step from the rung with `abar` down to the one with `abar_prev`. Each square root is of a number kept
+/// at or above 0, so rounding cannot make it NaN.
+pub fn ddim_step(abar: f32, abar_prev: f32, eta: f32) -> DdimStep {
+    let above = std.f32.max(0.0f32, 1.0f32 - abar_prev)
+    let below = std.f32.max(0.0f32, 1.0f32 - abar / abar_prev)
+    let sigma = eta * (std.f32.sqrt(above / (1.0f32 - abar)) * std.f32.sqrt(below))
+    DdimStep {
+        c0: 1.0f32 / std.f32.sqrt(abar),
+        c1: std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - abar)),
+        c2: std.f32.sqrt(std.f32.max(0.0f32, abar_prev)),
+        c3: std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - (abar_prev + sigma * sigma))),
+        sigma,
+    }
+}
+
+/// `x` one step down, from the model's noise `eps` and fresh noise `z`. A step with `sigma` 0 reads no `z`,
+/// which may then be empty.
+pub fn DdimStep.apply(s: DdimStep, x: [f32], eps: [f32], z: [f32]) -> Vec<f32> fails { Error } {
+    if eps.len() != x.len() { fail Error.ShapeMismatch }
+    if z.len() != x.len() && !(z.len() == 0 && s.sigma == 0.0f32) { fail Error.ShapeMismatch }
+    let out = Vec.with_capacity(x.len())
+    for i in 0..x.len() {
+        let x0 = (x[i] - s.c1 * eps[i]) * s.c0
+        let noise = if z.len() == 0 { 0.0f32 } else { s.sigma * z[i] }
+        out.push(x0 * s.c2 + s.c3 * eps[i] + noise)
+    }
+    out
+}

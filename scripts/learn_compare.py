@@ -1,7 +1,7 @@
 """`learn` against scikit-learn and NumPy.
 
 The cases follow Bend-lab's `reference/test_metrics.py`, `test_preprocess.py`, `test_pipeline.py`,
-`test_report.py`, `test_split.py` and `test_select.py` (MIT, Copyright (c) 2026 Renan Vinicius).
+`test_report.py`, `test_split.py`, `test_select.py`, `test_generative.py` and `test_ddim.py` (MIT, Copyright (c) 2026 Renan Vinicius).
 
 `demos/learn_twin.blood` does the work on inputs written here. Numbers must agree to a relative 1e-12 (both
 sides compute in `f64`); counts, folds and the report's text exactly.
@@ -192,7 +192,33 @@ def data_cases(binary, _d):
     print(f"data: {len(files)} pinned files read with the numbers NumPy reads")
 
 
-GROUPS = {"metrics": metrics_cases, "prep": prep_cases, "folds": fold_cases, "grid": grid_cases, "data": data_cases}
+def ddim_cases(binary, d):
+    """The cosine schedule and the DDIM step, in `f32` with NumPy, `run` collecting repeated `step` lines."""
+    F = np.float32
+    rng = np.random.default_rng(6)
+    for steps in (1, 8, 64, 1000):
+        x, eps, z = (rng.standard_normal(5).astype(F) for _ in range(3))
+        (d / "s.bin").write_bytes(np.concatenate([x, eps, z]).astype("<f8").tobytes())
+        done = subprocess.run([binary, "ddim", d / "s.bin", str(steps), "5"], capture_output=True, text=True, check=True)
+        got = [(l.split()[0], np.array([int(b) for b in l.split()[1:]], dtype=np.uint64).view(np.float64))
+               for l in done.stdout.splitlines()]
+        f = lambda t: np.square(np.cos(F(1.5707964) * ((F(t) / F(steps) + F(0.008)) / F(1.008))), dtype=F)
+        alphas = [f(t) / f(0) for t in range(steps + 1)]
+        close(f"ddim {steps} alphas", got[0][1], alphas[1:], 1e-6)
+        close(f"ddim {steps} betas", got[1][1], [min(F(1) - alphas[t] / alphas[t - 1], F(0.99)) for t in range(1, steps + 1)], 1e-6)
+        rows = iter(got[2:])
+        for eta in (F(0), F(1)):
+            for t in range(1, steps + 1):
+                a, p = F(alphas[t]), F(1) if t == 1 else F(alphas[t - 1])
+                sig = eta * (np.sqrt(max(F(0), F(1) - p) / (F(1) - a)) * np.sqrt(max(F(0), F(1) - a / p)))
+                x0 = (x - np.sqrt(max(F(0), F(1) - a)) * eps) * (F(1) / np.sqrt(a))
+                want = x0 * np.sqrt(max(F(0), p)) + np.sqrt(max(F(0), F(1) - (p + sig * sig))) * eps + sig * z
+                # the top rungs divide by a tiny sqrt(abar), so the tolerance is relative there
+                close(f"ddim {steps} eta {eta} t {t}", next(rows)[1], want, 2e-5)
+    print("ddim: the cosine schedule and every step of 4 schedules, eta 0 and 1")
+
+
+GROUPS = {"metrics": metrics_cases, "prep": prep_cases, "folds": fold_cases, "grid": grid_cases, "data": data_cases, "ddim": ddim_cases}
 
 
 def main():
