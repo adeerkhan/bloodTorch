@@ -1,0 +1,374 @@
+/// Lightning-style training on top of `Trainer`: supervised datasets, deterministic batches,
+/// a model step trait, epoch metrics, validation, early stopping and best checkpoints.
+///
+/// The low-level `Trainer.step` / `accumulate` API stays available when a loop wants exact control;
+/// `fit` is the opinionated path for ordinary supervised models.
+namespace torch
+
+/// One row-major supervised dataset. `x.len() == rows * cols`; labels are in `0..classes`.
+pub struct Supervised {
+    pub x: Vec<f32>
+    pub y: Vec<u64>
+    pub rows: u64
+    pub cols: u64
+    pub classes: u64
+}
+
+pub fn Supervised.new(move x: Vec<f32>, move y: Vec<u64>, cols: u64, classes: u64) -> Supervised fails { Error } {
+    let rows = y.len()
+    if rows == 0 || cols == 0 || classes == 0 { fail Error.ZeroDim }
+    if x.len() != rows * cols { fail Error.NumelMismatch }
+    for label in y {
+        if label >= classes { fail Error.BadTarget }
+    }
+    Supervised { x, y, rows, cols, classes }
+}
+
+/// A contiguous batch copied out of a `Supervised` dataset.
+pub struct Batch {
+    pub x: Vec<f32>
+    pub y: Vec<u64>
+    pub rows: u64
+    pub cols: u64
+}
+
+/// One model step: the loss node to back-propagate and how many rows the model got right.
+@derive(Copy)
+pub struct StepOut {
+    pub loss: u64
+    pub correct: u64
+    pub rows: u64
+}
+
+/// A model Lightning can train. Implementations own parameter ids and architecture; the `Tape` owns
+/// the values and gradients.
+pub trait LightningModule {
+    /// Build the forward graph for this batch, measure training accuracy, and return the loss node.
+    fn step(model: view Self, mut tape: Tape, batch: Batch) -> StepOut fails { Error }
+    /// Return the predicted class for every batch row.
+    fn predict(model: view Self, mut tape: Tape, batch: Batch) -> Vec<u64> fails { Error }
+}
+
+/// Options for `fit`.
+@derive(Copy)
+pub struct FitConfig {
+    pub epochs: u64 = 10
+    pub batch_size: u64 = 32
+    /// Shuffle batch order with a deterministic SplitMix64 stream.
+    pub shuffle: bool = true
+    pub seed: u64 = 0
+    /// Stop after this many validation epochs without a meaningful accuracy gain. `0` disables it.
+    pub early_stopping_patience: u64 = 0
+    /// Accuracy gain that counts as improvement.
+    pub min_delta: f32 = 0.0001f32
+    /// Keep the best validation checkpoint in the report.
+    pub keep_best_checkpoint: bool = true
+}
+
+/// Metrics for one epoch. Losses are means over rows.
+@derive(Copy)
+pub struct EpochMetrics {
+    pub epoch: u64
+    pub train_loss: f32
+    pub train_accuracy: f32
+    pub train_samples: u64
+    pub val_loss: f32
+    pub val_accuracy: f32
+    pub val_samples: u64
+}
+
+/// What `fit` learned, including the best checkpoint bytes when requested.
+pub struct FitReport {
+    pub epochs: Vec<EpochMetrics>
+    pub best_epoch: u64
+    pub best_val_accuracy: f32
+    pub best_train_loss: f32
+    pub stopped_early: bool
+    pub best_checkpoint: Vec<u8>
+}
+
+/// Tab-separated epoch history, suitable for `results/lightning_*.tsv` or a training log.
+pub fn FitReport.tsv(report: FitReport) -> str {
+    let out: str = "epoch\ttrain_loss\ttrain_accuracy\ttrain_samples\tval_loss\tval_accuracy\tval_samples\n"
+    for m in report.epochs {
+        out.push("${m.epoch}\t${m.train_loss}\t${m.train_accuracy}\t${m.train_samples}\t${m.val_loss}\t${m.val_accuracy}\t${m.val_samples}\n")
+    }
+    out
+}
+
+/// A deterministic batch order. The same seed and epoch give the same batches; epoch changes the
+/// stream so successive epochs see different shuffles.
+priv fn batch_order(rows: u64, shuffle: bool, seed: u64, epoch: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..rows { order.push(i) }
+    if !shuffle || rows < 2 { return order }
+    let rng = std.rand.seeded(seed.wrapping_add(epoch.wrapping_mul(0x9e3779b97f4a7c15u64)))
+    let i: u64 = rows
+    while i > 1 {
+        let j = rng.below(i)
+        let at = i - 1
+        let tmp = order[at]
+        order[at] = order[j]
+        order[j] = tmp
+        i -= 1
+    }
+    order
+}
+
+/// Copy the rows selected by `order[start..start + rows_b]` into a batch.
+priv fn copy_batch(
+    x: [f32],
+    y: [u64],
+    order: [u64],
+    start: u64,
+    rows_b: u64,
+    cols: u64,
+) -> Batch {
+    let bx = Vec.with_capacity(rows_b * cols)
+    let by = Vec.with_capacity(rows_b)
+    for r in 0..rows_b {
+        let src = order[start + r]
+        for c in 0..cols { bx.push(x[src * cols + c]) }
+        by.push(y[src])
+    }
+    Batch { x: bx, y: by, rows: rows_b, cols }
+}
+
+/// Build every batch for one epoch.
+pub fn make_batches(
+    x: [f32],
+    y: [u64],
+    rows: u64,
+    cols: u64,
+    batch_size: u64,
+    shuffle: bool,
+    seed: u64,
+    epoch: u64,
+) -> Vec<Batch> fails { Error } {
+    if rows == 0 || cols == 0 || batch_size == 0 { fail Error.ZeroDim }
+    if x.len() != rows * cols || y.len() != rows { fail Error.NumelMismatch }
+    let order = batch_order(rows, shuffle, seed, epoch)
+    let count = (rows + batch_size - 1) / batch_size
+    let out = Vec.with_capacity(count)
+    for b in 0..count {
+        let start = b * batch_size
+        let rows_b = std.num.min(batch_size, rows - start)
+        out.push(copy_batch(x, y, order.view_of(), start, rows_b, cols))
+    }
+    out
+}
+
+/// Count correct labels from row-major logits.
+pub fn argmax_correct(logits: [f32], labels: [u64], rows: u64, classes: u64) -> u64 {
+    let correct: u64 = 0
+    for r in 0..rows {
+        let best: u64 = 0
+        let base = r * classes
+        for c in 1..classes {
+            if logits[base + c] > logits[base + best] { best = c }
+        }
+        if best == labels[r] { correct += 1 }
+    }
+    correct
+}
+
+/// Predicted labels from row-major logits.
+pub fn argmax_labels(logits: [f32], rows: u64, classes: u64) -> Vec<u64> {
+    let out = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let best: u64 = 0
+        let base = r * classes
+        for c in 1..classes {
+            if logits[base + c] > logits[base + best] { best = c }
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// Mean loss and accuracy over a loader. The tape is reset after every batch, so evaluation does not
+/// grow the graph.
+priv fn evaluate<M: LightningModule>(
+    model: view M,
+    mut tape: Tape,
+    data: view Supervised,
+    cfg: FitConfig,
+    epoch: u64,
+) -> (f64, f32, u64) fails { Error } {
+    let batches = make_batches(
+        data.x.view_of(), data.y.view_of(), data.rows, data.cols,
+        cfg.batch_size, false, cfg.seed, epoch,
+    )?
+    let loss_sum: f64 = 0.0
+    let correct: u64 = 0
+    let samples: u64 = 0
+    for batch in batches {
+        let out = model.step(mut tape, batch)?
+        let loss = tape.value_of(out.loss)[0].to_f64()
+        loss_sum += loss * out.rows.to_f64()
+        correct += out.correct
+        samples += out.rows
+        tape.reset()
+    }
+    if samples == 0 { return (0.0, 0.0, 0) }
+    (loss_sum / samples.to_f64(), correct.to_f32() / samples.to_f32(), samples)
+}
+
+/// Train `model` with `trainer`, optionally validating after every epoch.
+pub fn fit<M: LightningModule, O: Optimizer>(
+    mut trainer: Trainer<O>,
+    mut tape: Tape,
+    model: M,
+    train: Supervised,
+    move validation: Option<Supervised>,
+    cfg: FitConfig,
+) -> FitReport fails { Error } {
+    if cfg.epochs == 0 || cfg.batch_size == 0 { fail Error.BadConfig }
+    if cfg.early_stopping_patience > 0 && validation is Option.None { fail Error.BadConfig }
+    let val_data: Vec<Supervised> = Vec.new()
+    match validation {
+        Option.Some(data) => val_data.push(data),
+        Option.None => (),
+    }
+    let has_val = val_data.len() == 1
+    let history: Vec<EpochMetrics> = []
+    let best_checkpoint: Vec<u8> = []
+    let best_epoch: u64 = 0
+    let best_val: f32 = -1.0
+    let best_train_loss: f32 = std.f32.INFINITY
+    let bad_epochs: u64 = 0
+
+    for epoch in 0..cfg.epochs {
+        let batches = make_batches(
+            train.x.view_of(), train.y.view_of(), train.rows, train.cols,
+            cfg.batch_size, cfg.shuffle, cfg.seed, epoch,
+        )?
+        let train_loss_sum: f64 = 0.0
+        let train_correct: u64 = 0
+        let train_samples: u64 = 0
+        for batch in batches {
+            let out = model.step(mut tape, batch)?
+            let loss = tape.value_of(out.loss)[0]
+            train_loss_sum += loss.to_f64() * out.rows.to_f64()
+            train_correct += out.correct
+            train_samples += out.rows
+            trainer.step(mut tape, out.loss)?
+        }
+        let train_loss = (train_loss_sum / train_samples.to_f64()).to_f32()
+        let train_accuracy = train_correct.to_f32() / train_samples.to_f32()
+
+        let val_loss: f32 = 0.0
+        let val_accuracy: f32 = 0.0
+        let val_samples: u64 = 0
+        if has_val {
+            let (vl, va, vn) = evaluate(model, mut tape, val_data[0], cfg, epoch)?
+            val_loss = vl.to_f32()
+            val_accuracy = va
+            val_samples = vn
+        }
+
+        let improved = if has_val {
+            val_accuracy > best_val + cfg.min_delta
+        } else {
+            train_loss < best_train_loss
+        }
+        if improved {
+            best_epoch = epoch + 1
+            best_val = if has_val { val_accuracy } else { best_val }
+            best_train_loss = train_loss
+            bad_epochs = 0
+            if cfg.keep_best_checkpoint {
+                best_checkpoint = trainer.to_bytes(tape)?
+            }
+        } else {
+            bad_epochs += 1
+        }
+
+        history.push(EpochMetrics {
+            epoch: epoch + 1,
+            train_loss,
+            train_accuracy,
+            train_samples,
+            val_loss,
+            val_accuracy,
+            val_samples,
+        })
+
+        if cfg.early_stopping_patience > 0 && bad_epochs >= cfg.early_stopping_patience {
+            break
+        }
+    }
+    let stopped_early = cfg.early_stopping_patience > 0
+        && bad_epochs >= cfg.early_stopping_patience
+        && history.len() < cfg.epochs
+
+    FitReport {
+        epochs: history,
+        best_epoch,
+        best_val_accuracy: best_val,
+        best_train_loss,
+        stopped_early,
+        best_checkpoint,
+    }
+}
+
+/// A small row-major MLP classifier: `cols -> hidden -> classes`, or `cols -> classes` when
+/// `hidden == 0`. Parameters are created on the supplied tape in that order.
+pub struct Mlp {
+    pub cols: u64,
+    pub hidden: u64,
+    pub classes: u64,
+    pub params: Vec<u64>,
+}
+
+pub fn Mlp.build(
+    mut tape: Tape,
+    mut rng: std.rand.Rng,
+    cols: u64,
+    hidden: u64,
+    classes: u64,
+) -> Mlp fails { Error } {
+    if cols == 0 || classes == 0 { fail Error.ZeroDim }
+    let params: Vec<u64> = []
+    if hidden == 0 {
+        let (w, b) = tape.linear_params(mut rng, cols, classes)?
+        params.push(w)
+        params.push(b)
+    } else {
+        let (w1, b1) = tape.linear_params(mut rng, cols, hidden)?
+        let (w2, b2) = tape.linear_params(mut rng, hidden, classes)?
+        params.push(w1)
+        params.push(b1)
+        params.push(w2)
+        params.push(b2)
+    }
+    Mlp { cols, hidden, classes, params }
+}
+
+/// Build logits for owned row-major input.
+pub fn Mlp.logits(model: view Mlp, mut tape: Tape, x: [f32], rows: u64) -> u64 fails { Error } {
+    let input = tape.constant(x.to_vec(), [rows, model.cols])?
+    if model.hidden == 0 {
+        tape.linear(input, model.params[0], model.params[1])?
+    } else {
+        let z = tape.linear(input, model.params[0], model.params[1])?
+        let h = tape.relu(z)?
+        tape.linear(h, model.params[2], model.params[3])?
+    }
+}
+
+impl LightningModule for Mlp {
+    fn step(model: view Mlp, mut tape: Tape, batch: Batch) -> StepOut fails { Error } {
+        let logits = Mlp.logits(model, mut tape, batch.x.view_of(), batch.rows)?
+        let loss = tape.cross_entropy(logits, batch.y.view_of())?
+        let values = tape.value_of(logits)
+        let correct = argmax_correct(values, batch.y.view_of(), batch.rows, model.classes)
+        StepOut { loss, correct, rows: batch.rows }
+    }
+
+    fn predict(model: view Mlp, mut tape: Tape, batch: Batch) -> Vec<u64> fails { Error } {
+        let logits = Mlp.logits(model, mut tape, batch.x.view_of(), batch.rows)?
+        let values = tape.value_of(logits)
+        argmax_labels(values, batch.rows, model.classes)
+    }
+}

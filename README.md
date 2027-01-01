@@ -76,7 +76,7 @@ sh scripts/fetch_bendtorch_data.sh                # BendTorch init/batches (giti
 sh scripts/fetch_classical_data.sh                # iris, wine, cancer, optdigits (gitignored)
 eval "$(sh scripts/setup_cuda_deps.sh --eval)"    # LIBRARY_PATH / LD_LIBRARY_PATH for libnvrtc
 
-blood test                                         # 126 tests (104 torch + 11 learn + 9 cuda + 2 cuda_demo)
+blood test                                         # 129 tests (107 torch + 11 learn + 9 cuda + 2 cuda_demo)
 blood lint torch/ demos/ bench/ cuda/ cuda_demo/
 
 blood run --release demos.main -- --epochs 2      # MNIST MLP (parallel PoolTasks)
@@ -131,6 +131,41 @@ std.sys.Fs.write("model.ck", tr.to_bytes(tape)?)?
 To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?` for each and then
 `tr.flush(mut tape)?`.
 
+## Lightning-style fit
+
+`torch/lightning.blood` adds the opinionated loop most training scripts actually want: supervised
+datasets, deterministic mini-batches, a model trait, train/validation metrics, early stopping and a
+best checkpoint. The bundled `Mlp` is the first `LightningModule`; custom models implement the same
+two methods.
+
+```blood
+let train = torch.Supervised.new(x_train, y_train, 4, 3)?
+let valid = torch.Supervised.new(x_valid, y_valid, 4, 3)?
+let tape = torch.Tape.new()
+let rng = std.rand.seeded(123)
+let model = torch.Mlp.build(mut tape, mut rng, 4, 8, 3)?
+let trainer = torch.Trainer.new(torch.SGD.new(0.5f32), tape)?
+let report = torch.fit(
+    mut trainer, mut tape, model, train, Option.Some(valid),
+    torch.FitConfig {
+        epochs: 80, batch_size: 16, shuffle: true, seed: 7,
+        early_stopping_patience: 25, min_delta: 0.0005f32,
+        keep_best_checkpoint: true,
+    },
+)?
+```
+
+`FitReport` contains per-epoch mean loss and accuracy for train and validation, the best epoch,
+early-stop state, and checkpoint bytes from the best validation epoch. Run the Iris example with:
+
+```sh
+blood run --release demos.lightning_iris.main
+```
+
+It stops early on the 150-row Iris split (in a recent run: epoch 37, 96.7% train / 100% validation,
+360 checkpoint bytes). The low-level `Trainer` remains available for custom loops, gradient
+accumulation and exact checkpoint control.
+
 ## What is here
 
 | Path | What it is |
@@ -150,6 +185,7 @@ To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?
 | `torch/attention.blood` | causal and full attention with grouped key/value heads, 1D and 2D RoPE, forward and backward, shared by the Tape and the Llama |
 | `torch/nn.blood` | vectorized AdamW, Adam with L2 decay, and SGD with momentum (vanishing moments and velocities are stored as zero, so they never turn into slow subnormals); settings that cannot work are refused before a weight changes |
 | `torch/train.blood` | `Trainer`: one training step for any model and optimizer, gradient accumulation, clipping by global norm, warm-up and cosine learning rates, checkpoints that resume with the same bits, fan-in and norm initializers |
+| `torch/lightning.blood` | Lightning-style `Supervised`/`Batch` data, deterministic batch order, `LightningModule`, `Mlp`, epoch metrics, validation, early stopping, best-checkpoint capture and `fit` |
 | `torch/llama.blood` | BendTorch's two-layer Llama: forward/backward, AdamW, checkpoint bytes (BendTorch format), inference logits |
 | `torch/random.blood` | Bend-lab counter noise (Box-Muller), time embeddings, linear beta/alpha schedule, DDIM rungs |
 | `demos/looped_transformer.blood` | Bend-lab looped transformer (4 stored blocks, runtime passes, 16-note chain puzzle, RoPE/RMSNorm/GQA/SwiGLU) |
@@ -169,11 +205,13 @@ To spread a step over `k` small batches, call `tr.accumulate(mut tape, loss, k)?
 | `demos/attention.blood`, `demos/logistic_iris.blood`, `demos/heart_naive_bayes.blood` | ports of three Bend-lab examples; `scripts/lab_compare.py` compares them with NumPy and scikit-learn |
 | `demos/periodic_transformer.blood` | Bend-lab one-block periodic transformer with grads mode |
 | `demos/cancer_knn.blood`, `demos/wine_pca.blood`, `demos/iris_mlp.blood`, `demos/wine_kmeans.blood`, `demos/cancer_naive_bayes.blood`, `demos/iris_crossval.blood` | Bend-lab classical tasks |
+| `demos/lightning_iris.blood` | the Iris MLP trained through `torch.fit` with batches, validation, early stopping and a best checkpoint |
 | `bench/main.blood`, `torch/bench_tests.blood` | matmul, add, cross-entropy, softmax and Adam benchmarks |
 | `reference/` | BendTorch's PyTorch twin scripts (MIT, data path patched) |
 | `scripts/` | PyTorch/NumPy references, comparison harnesses, report generator (`report.py`), chart generator, data fetchers, CUDA setup |
 | `docs/case-for-blood.md` | the case so far: capabilities, results, gaps, roadmap |
 | `docs/parity.md` | what is ported from BendTorch and Bend-lab, what is missing, and how each item is checked |
+| `docs/bendtorch-lessons.md` | what makes BendTorch effective and the next BloodTorch framework/verification work |
 | `docs/cuda.md` | CUDA learning path, package API, commands and results |
 | `docs/assets/` | SVG logo and charts used in this README |
 | `results/` | saved outputs of every comparison and benchmark run, plus `report.json`, `index.md` and `summary.svg` from `scripts/report.py` |

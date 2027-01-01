@@ -1,8 +1,8 @@
 {
   "project": "bloodTorch",
-  "generated_at": "2026-12-31T10:30:05.600995+00:00",
+  "generated_at": "2027-01-01T12:57:12.982611+00:00",
   "git": {
-    "commit": "6db606f",
+    "commit": "b03081a",
     "branch": "finish-bloodtorch"
   },
   "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
@@ -92,6 +92,14 @@
       "what": "Bend-lab attention, iris logistic regression and heart naive Bayes vs NumPy and scikit-learn",
       "command": "python3 scripts/lab_compare.py",
       "last_line": "PASS"
+    },
+    {
+      "file": "lightning_iris.txt",
+      "exists": true,
+      "status": "PASS",
+      "what": "Lightning-style Iris fit: mini-batches, validation, early stopping and best checkpoint",
+      "command": "blood run --release demos.lightning_iris.main",
+      "last_line": "early stopped: true checkpoint bytes: 360"
     },
     {
       "file": "diffusion_digits_compare.txt",

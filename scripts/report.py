@@ -40,6 +40,8 @@ EVIDENCE = [
      "learn (metrics, preprocessing, folds, grid search, data files) and the DDIM step vs scikit-learn and NumPy", "PASS"),
     ("lab_compare.txt", "python3 scripts/lab_compare.py",
      "Bend-lab attention, iris logistic regression and heart naive Bayes vs NumPy and scikit-learn", "PASS"),
+    ("lightning_iris.txt", "blood run --release demos.lightning_iris.main",
+     "Lightning-style Iris fit: mini-batches, validation, early stopping and best checkpoint", "PASS"),
     ("diffusion_digits_compare.txt", "python3 scripts/diffusion_digits_compare.py",
      "Bend-lab diffusion-digits twin vs NumPy and Bend record", "PASS"),
     ("diffusion2d_compare.txt", "python3 scripts/diffusion2d_compare.py",

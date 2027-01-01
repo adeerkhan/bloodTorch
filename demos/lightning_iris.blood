@@ -1,0 +1,76 @@
+/// Lightning-style Iris MLP: the same 4 -> 8 -> 3 model as `iris_mlp`, but trained through
+/// `torch.fit` with mini-batches, a validation fold, early stopping and a best checkpoint.
+namespace demos.lightning_iris
+
+const N: u64 = 150u64
+const IN_DIM: u64 = 4u64
+const HIDDEN: u64 = 8u64
+const CLASSES: u64 = 3u64
+
+/// Standardise each column in place, matching the other Iris demos.
+fn standardise(mut xs: Vec<f32>) {
+    let xv = xs.view_of_mut()
+    for j in 0..IN_DIM {
+        let sum: f32 = 0.0f32
+        for i in 0..N { sum += xv[i * IN_DIM + j] }
+        let mu = sum / N.to_f32()
+        let variance: f32 = 0.0f32
+        for i in 0..N {
+            let d = xv[i * IN_DIM + j] - mu
+            variance += d * d
+        }
+        let inv = 1.0f32 / std.f32.sqrt(variance / N.to_f32() + 0.00000001f32)
+        for i in 0..N { xv[i * IN_DIM + j] = (xv[i * IN_DIM + j] - mu) * inv }
+    }
+}
+
+fn subset(xs: [f32], labels: [u64], rows: [u64]) -> torch.Supervised fails { torch.Error } {
+    let x: Vec<f32> = Vec.with_capacity(rows.len() * IN_DIM)
+    let y: Vec<u64> = Vec.with_capacity(rows.len())
+    for row in rows {
+        for j in 0..IN_DIM { x.push(xs[row * IN_DIM + j]) }
+        y.push(labels[row])
+    }
+    torch.Supervised.new(x, y, IN_DIM, CLASSES)?
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, learn.Error, torch.Error } {
+    let table = learn.Dataset.Iris.load("data/bendtorch/classical")?
+    let xs: Vec<f32> = Vec.with_capacity(N * IN_DIM)
+    for v in table.features { xs.push(v.to_f32()) }
+    standardise(mut xs)
+
+    let folds = learn.stratified_shuffled(table.labels.view_of(), CLASSES, 5, 42)?
+    let sides = learn.sides(folds.view_of(), 0)
+    let train = subset(xs.view_of(), table.labels.view_of(), sides.train.view_of())?
+    let validation = subset(xs.view_of(), table.labels.view_of(), sides.held.view_of())?
+
+    let tape = torch.Tape.new()
+    let rng = std.rand.seeded(123)
+    let model = torch.Mlp.build(mut tape, mut rng, IN_DIM, HIDDEN, CLASSES)?
+    let trainer = torch.Trainer.new(torch.SGD.new(0.5f32), tape)?
+    let cfg = torch.FitConfig {
+        epochs: 80,
+        batch_size: 16,
+        shuffle: true,
+        seed: 7,
+        early_stopping_patience: 25,
+        min_delta: 0.0005f32,
+        keep_best_checkpoint: true,
+    }
+    let report = torch.fit(mut trainer, mut tape, model, train, Option.Some(validation), cfg)?
+    let last = report.epochs[report.epochs.len() - 1]
+    std.sys.Stdio.write_out("lightning iris epochs: ${report.epochs.len()}\n")?
+    std.sys.Stdio.write_out("final train loss: ${last.train_loss} accuracy: ${last.train_accuracy}\n")?
+    std.sys.Stdio.write_out("final val loss: ${last.val_loss} accuracy: ${last.val_accuracy}\n")?
+    std.sys.Stdio.write_out("best epoch: ${report.best_epoch} val accuracy: ${report.best_val_accuracy}\n")?
+    std.sys.Stdio.write_out("early stopped: ${report.stopped_early} checkpoint bytes: ${report.best_checkpoint.len()}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, learn.Error, torch.Error } {
+    provide { std.sys.Host } {
+        run()?
+    }
+    0
+}

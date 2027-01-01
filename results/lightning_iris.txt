@@ -1,0 +1,5 @@
+lightning iris epochs: 37
+final train loss: 0.07034003 accuracy: 0.96666664
+final val loss: 0.04304738 accuracy: 1.0
+best epoch: 12 val accuracy: 1.0
+early stopped: true checkpoint bytes: 360
